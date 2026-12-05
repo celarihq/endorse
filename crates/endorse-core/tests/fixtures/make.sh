@@ -1,0 +1,80 @@
+#!/bin/sh
+# Regenerates the test fixtures in this folder. Needs OpenSSL 3+ and the MSVC
+# linker, so run it on Windows. The keys and certificates are for tests only
+# and sign nothing real.
+#   sh make.sh
+set -eu
+# Git Bash would otherwise rewrite "/CN=..." and linker options as paths.
+export MSYS_NO_PATHCONV=1
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# Native Windows programs need a Windows path to the temporary folder.
+if command -v cygpath > /dev/null; then tmpw=$(cygpath -m "$tmp"); else tmpw=$tmp; fi
+
+# --- A tiny Windows executable: no_std, no C runtime, one function and one
+# read-only string. Built with the project's own Rust and the MSVC linker. ---
+cat > "$tmp/tiny.rs" <<'RS'
+#![no_std]
+#![no_main]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {}
+}
+static MESSAGE: &[u8] = b"endorse test executable";
+#[unsafe(no_mangle)]
+pub extern "system" fn entry() -> i32 {
+    i32::from(MESSAGE[0]) - i32::from(b'e')
+}
+RS
+rustc --edition 2024 --target x86_64-pc-windows-msvc -C panic=abort -C opt-level=z \
+    -C link-arg=/ENTRY:entry -C link-arg=/SUBSYSTEM:CONSOLE -C link-arg=/NODEFAULTLIB \
+    -C link-arg=/Brepro -C debuginfo=0 -o tiny-x86_64.exe "$tmpw/tiny.rs"
+rm -f tiny-x86_64.pdb
+
+# --- A three-level test PKI: root CA, intermediate CA, code-signing leaf. ---
+days=36500
+cat > "$tmp/ext.cnf" <<'CNF'
+[root]
+basicConstraints = critical, CA:true
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+[intermediate]
+basicConstraints = critical, CA:true, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+[leaf]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = codeSigning
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+CNF
+cnf="$tmpw/ext.cnf"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tmpw/root.key" 2> /dev/null
+openssl req -x509 -new -key "$tmpw/root.key" -subj "/CN=endorse Test Root CA" -days $days \
+    -sha256 -extensions root -config "$cnf" -out root.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tmpw/int.key" 2> /dev/null
+openssl req -new -key "$tmpw/int.key" -subj "/CN=endorse Test Intermediate CA" -out "$tmpw/int.csr"
+openssl x509 -req -in "$tmpw/int.csr" -CA root.pem -CAkey "$tmpw/root.key" -set_serial 0x1001 \
+    -days $days -sha256 -extfile "$cnf" -extensions intermediate -out intermediate.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out leaf.key 2> /dev/null
+openssl rsa -in leaf.key -traditional -out leaf-pkcs1.key 2> /dev/null
+openssl req -new -key leaf.key -subj "/CN=endorse Test Signer/O=endorse tests" -out "$tmpw/leaf.csr"
+openssl x509 -req -in "$tmpw/leaf.csr" -CA intermediate.pem -CAkey "$tmpw/int.key" -set_serial 0x2002 \
+    -days $days -sha256 -extfile "$cnf" -extensions leaf -out leaf.pem
+cat leaf.pem intermediate.pem > chain.pem
+
+# PFX files with the password "test-password": modern (AES-256, PBKDF2,
+# SHA-256 MAC) and legacy (3DES, SHA-1 MAC), as older Windows exports are.
+openssl pkcs12 -export -inkey leaf.key -in leaf.pem -certfile intermediate.pem \
+    -name "endorse test" -passout pass:test-password -out leaf-aes.pfx
+openssl pkcs12 -export -inkey leaf.key -in leaf.pem -certfile intermediate.pem \
+    -name "endorse test" -passout pass:test-password \
+    -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -out leaf-3des.pfx
+
+# A self-signed TLS server certificate (EKU serverAuth only), which must be
+# refused for code signing.
+openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -subj "/CN=endorse Test TLS" -days $days \
+    -sha256 -addext "extendedKeyUsage = serverAuth" -out tls.pem 2> /dev/null

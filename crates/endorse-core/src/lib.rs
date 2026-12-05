@@ -4,6 +4,19 @@
 //! A [`KeySource`] hands out a certificate chain and signs digests. Files,
 //! PKCS#11 modules, CNG and cloud services such as Certum SimplySign each
 //! implement it, so the file formats never need to know where the key lives.
+//! Hashing and signature checks go through a [`backend::CryptoBackend`].
+
+pub mod authenticode;
+pub mod backend;
+mod der_util;
+mod error;
+#[cfg(feature = "rustcrypto")]
+pub mod file_key;
+pub mod pe;
+
+use der::asn1::ObjectIdentifier;
+pub use error::Error;
+use x509_cert::Certificate;
 
 /// Digest algorithms a key source may be asked to sign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,41 +36,70 @@ impl DigestAlgorithm {
             Self::Sha512 => 64,
         }
     }
-}
 
-/// A signing key and its certificate chain.
-pub trait KeySource {
-    /// DER-encoded certificates, signing certificate first, then
-    /// intermediates. The root may be left out.
-    fn certificate_chain(&self) -> Result<Vec<Vec<u8>>, Error>;
-
-    /// Sign a precomputed digest. RSA keys return a PKCS#1 v1.5 signature;
-    /// EC keys return a DER-encoded ECDSA signature.
-    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error>;
-}
-
-/// Errors from a key source.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum Error {
-    /// The digest length doesn't match the algorithm.
-    DigestLength { expected: usize, actual: usize },
-    /// The key source refused or failed; the message comes from it.
-    Provider(String),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    /// The algorithm's object identifier, as used in signatures.
+    pub fn oid(self) -> ObjectIdentifier {
         match self {
-            Self::DigestLength { expected, actual } => {
-                write!(f, "digest is {actual} bytes, expected {expected}")
-            }
-            Self::Provider(msg) => f.write_str(msg),
+            Self::Sha256 => oids::SHA256,
+            Self::Sha384 => oids::SHA384,
+            Self::Sha512 => oids::SHA512,
+        }
+    }
+
+    /// Parses `sha256`, `SHA-384` and similar names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().replace('-', "").as_str() {
+            "sha256" => Some(Self::Sha256),
+            "sha384" => Some(Self::Sha384),
+            "sha512" => Some(Self::Sha512),
+            _ => None,
         }
     }
 }
 
-impl std::error::Error for Error {}
+/// The kind of key a source signs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyAlgorithm {
+    /// RSA with PKCS#1 v1.5 signatures.
+    Rsa,
+}
+
+/// A signing key and its certificate chain.
+pub trait KeySource {
+    /// The signing certificate first, then intermediates in order. The root
+    /// is left out.
+    fn certificates(&self) -> &[Certificate];
+
+    fn key_algorithm(&self) -> KeyAlgorithm;
+
+    /// Signs a precomputed digest. RSA keys return a PKCS#1 v1.5 signature.
+    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error>;
+}
+
+/// Object identifiers used across the crate.
+pub(crate) mod oids {
+    use der::asn1::ObjectIdentifier as Oid;
+
+    pub const SHA256: Oid = Oid::new_unwrap("2.16.840.1.101.3.4.2.1");
+    pub const SHA384: Oid = Oid::new_unwrap("2.16.840.1.101.3.4.2.2");
+    pub const SHA512: Oid = Oid::new_unwrap("2.16.840.1.101.3.4.2.3");
+    pub const RSA_ENCRYPTION: Oid = Oid::new_unwrap("1.2.840.113549.1.1.1");
+
+    pub const SIGNED_DATA: Oid = Oid::new_unwrap("1.2.840.113549.1.7.2");
+    pub const CONTENT_TYPE: Oid = Oid::new_unwrap("1.2.840.113549.1.9.3");
+    pub const MESSAGE_DIGEST: Oid = Oid::new_unwrap("1.2.840.113549.1.9.4");
+
+    pub const SPC_INDIRECT_DATA: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.4");
+    pub const SPC_STATEMENT_TYPE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.11");
+    pub const SPC_SP_OPUS_INFO: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.12");
+    pub const SPC_PE_IMAGE_DATA: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.15");
+    pub const SPC_INDIVIDUAL_SP_KEY_PURPOSE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.21");
+
+    pub const EKU: Oid = Oid::new_unwrap("2.5.29.37");
+    pub const EKU_CODE_SIGNING: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.3.3");
+    pub const EKU_ANY: Oid = Oid::new_unwrap("2.5.29.37.0");
+}
 
 #[cfg(test)]
 mod tests {
@@ -68,5 +110,18 @@ mod tests {
         assert_eq!(DigestAlgorithm::Sha256.output_len(), 32);
         assert_eq!(DigestAlgorithm::Sha384.output_len(), 48);
         assert_eq!(DigestAlgorithm::Sha512.output_len(), 64);
+    }
+
+    #[test]
+    fn digest_names() {
+        assert_eq!(
+            DigestAlgorithm::from_name("SHA-256"),
+            Some(DigestAlgorithm::Sha256)
+        );
+        assert_eq!(
+            DigestAlgorithm::from_name("sha512"),
+            Some(DigestAlgorithm::Sha512)
+        );
+        assert_eq!(DigestAlgorithm::from_name("md5"), None);
     }
 }

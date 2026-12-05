@@ -4,6 +4,20 @@ description = "Key sources and signature building for endorse"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["rustcrypto"]
+# Hashing, signature checks and file keys with the RustCrypto crates.
+rustcrypto = ["dep:rsa", "dep:sha2"]
+
+[dependencies]
+der = { version = "0.8.3", features = ["alloc", "oid", "pem", "std"] }
+p12-keystore = "0.4.2"
+rsa = { version = "0.10.0", optional = true, features = ["pkcs1v15"] }
+sha2 = { version = "0.11.3", optional = true }
+x509-cert = { version = "0.3.1", features = ["pem"] }
+zeroize = "1.9.2"
 
 [lints]
 workspace = true

@@ -1,0 +1,64 @@
+use std::fmt;
+
+/// Errors from signing, key loading and file handling.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Reading or writing a file failed.
+    Io {
+        context: String,
+        source: std::io::Error,
+    },
+    /// The file isn't a valid PE image, or has a layout we don't handle.
+    Pe(String),
+    /// A key or certificate couldn't be loaded or doesn't fit.
+    Key(String),
+    /// The digest length doesn't match the algorithm.
+    DigestLength { expected: usize, actual: usize },
+    /// The key source refused or failed; the message comes from it.
+    Provider(String),
+    /// A signature didn't verify against the signing certificate.
+    BadSignature(String),
+    /// Encoding the signature structure failed.
+    Encoding(String),
+}
+
+impl Error {
+    pub(crate) fn io(context: impl Into<String>, source: std::io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { context, source } => write!(f, "{context}: {source}"),
+            Self::Pe(msg) => write!(f, "not a signable PE file: {msg}"),
+            Self::Key(msg) => f.write_str(msg),
+            Self::DigestLength { expected, actual } => {
+                write!(f, "digest is {actual} bytes, expected {expected}")
+            }
+            Self::Provider(msg) => f.write_str(msg),
+            Self::BadSignature(msg) => write!(f, "signature check failed: {msg}"),
+            Self::Encoding(msg) => write!(f, "encoding the signature failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<der::Error> for Error {
+    fn from(e: der::Error) -> Self {
+        Self::Encoding(e.to_string())
+    }
+}
