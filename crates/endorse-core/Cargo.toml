@@ -1,0 +1,9 @@
+[package]
+name = "endorse-core"
+description = "Key sources and signature building for endorse"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
