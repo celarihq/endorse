@@ -187,7 +187,7 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 
 1. ~~PE Authenticode with a file key (PFX or PEM), checked against `signtool`, with RFC 3161 timestamps.~~
 2. ~~Profiles in a TOML file, with inputs that come from flags, environment variables or a prompt.~~
-3. ~~PKCS#11 and EC keys, tested against SoftHSM~~; real tokens (YubiKey, pico-hsm) still to try.
-4. ~~Certum SimplySign login and signing~~, tested against a fake service; a first live run, and sessions shared between runs, still to do.
+3. ~~PKCS#11 and EC keys, tested against SoftHSM and a YubiKey 4~~; other tokens still to try.
+4. ~~Certum SimplySign login and signing, tested against a fake service and live, with sessions shared between runs (cache or agent)~~.
 5. A PKCS#11 module backed by any key source, so other tools can use it.
 6. ~~MSI~~, checked against signtool, then CNG and other cloud services as needed.
