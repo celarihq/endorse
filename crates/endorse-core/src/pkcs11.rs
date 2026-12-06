@@ -80,9 +80,11 @@ pub(crate) struct TokenEntry {
 pub(crate) struct KeyEntry {
     pub label: String,
     pub id: Vec<u8>,
-    pub rsa: bool,
-    /// The RSA modulus, when the token shows it, without leading zeros.
-    pub modulus: Option<Vec<u8>>,
+    /// RSA, P-256 or P-384; `None` for key types we can't use.
+    pub algorithm: Option<KeyAlgorithm>,
+    /// The public key as the token shows it, for matching certificates:
+    /// the RSA modulus without leading zeros, or the EC point.
+    pub public: Option<Vec<u8>>,
 }
 
 /// A certificate on the token.
@@ -164,8 +166,8 @@ pub(crate) fn choose_key(
     match found.as_slice() {
         [] if keys.is_empty() => Err(key_err("the token has no signing keys (is the PIN right?)")),
         [] => Err(key_err(format!("no key matches; on the token: {}", list()))),
-        [one] if !keys[*one].rsa => Err(key_err(format!(
-            "key \"{}\" isn't RSA; EC keys aren't supported yet",
+        [one] if keys[*one].algorithm.is_none() => Err(key_err(format!(
+            "key \"{}\" isn't RSA, P-256 or P-384",
             keys[*one].label
         ))),
         [one] => Ok(*one),
@@ -176,14 +178,29 @@ pub(crate) fn choose_key(
     }
 }
 
-fn rsa_modulus(cert: &Certificate) -> Option<Vec<u8>> {
-    let spki = cert
-        .tbs_certificate()
-        .subject_public_key_info()
-        .to_der()
-        .ok()?;
-    let key = rsa::PublicKey::from_public_key_der(&spki).ok()?;
-    Some(strip_zeros(&key.n().to_be_bytes()))
+/// A certificate's public key in the form tokens show it: the RSA modulus
+/// without leading zeros, or the uncompressed EC point.
+fn public_material(cert: &Certificate) -> Option<Vec<u8>> {
+    let info = cert.tbs_certificate().subject_public_key_info();
+    let spki = info.to_der().ok()?;
+    match KeyAlgorithm::of_spki(&spki)? {
+        KeyAlgorithm::Rsa => {
+            let key = rsa::PublicKey::from_public_key_der(&spki).ok()?;
+            Some(strip_zeros(&key.n().to_be_bytes()))
+        }
+        KeyAlgorithm::EcP256 | KeyAlgorithm::EcP384 => {
+            info.subject_public_key.as_bytes().map(<[u8]>::to_vec)
+        }
+    }
+}
+
+/// CKA_EC_POINT is meant to be a DER OCTET STRING holding the point, but
+/// some tokens give the bare point. Either way, return the bare point.
+fn bare_ec_point(value: &[u8]) -> Vec<u8> {
+    match crate::asn1::read_single(value) {
+        Ok(t) if t.tag == OCTET_STRING && t.content.first() == Some(&0x04) => t.content.to_vec(),
+        _ => value.to_vec(),
+    }
 }
 
 fn strip_zeros(bytes: &[u8]) -> Vec<u8> {
@@ -203,11 +220,11 @@ pub(crate) fn find_certificate(
     {
         return Ok(c.cert.clone());
     }
-    if let Some(modulus) = &key.modulus {
+    if let Some(public) = &key.public {
         let all = token_certs.iter().map(|c| &c.cert).chain(extra);
         if let Some(c) = all
             .into_iter()
-            .find(|c| rsa_modulus(c).as_ref() == Some(modulus))
+            .find(|c| public_material(c).as_ref() == Some(public))
         {
             return Ok(c.clone());
         }
@@ -280,6 +297,7 @@ pub struct Pkcs11Key {
     // `None` only while being dropped.
     session: Mutex<Option<Session>>,
     key: ObjectHandle,
+    algorithm: KeyAlgorithm,
     chain: Vec<Certificate>,
     always_authenticate: bool,
     pin: Option<AuthPin>,
@@ -377,26 +395,63 @@ impl Pkcs11Key {
                         AttributeType::KeyType,
                         AttributeType::AlwaysAuthenticate,
                         AttributeType::Modulus,
+                        AttributeType::EcParams,
                     ],
                 )
                 .map_err(ck("reading a key"))?;
             let mut entry = KeyEntry {
                 label: label_of(&attrs),
                 id: id_of(&attrs),
-                rsa: false,
-                modulus: None,
+                algorithm: None,
+                public: None,
             };
             let mut always_auth = false;
+            let mut key_type = None;
+            let mut curve = None;
             for a in &attrs {
                 match a {
-                    Attribute::KeyType(t) => entry.rsa = *t == KeyType::RSA,
+                    Attribute::KeyType(t) => key_type = Some(*t),
                     Attribute::AlwaysAuthenticate(b) => always_auth = *b,
-                    Attribute::Modulus(m) => entry.modulus = Some(strip_zeros(m)),
+                    Attribute::Modulus(m) => entry.public = Some(strip_zeros(m)),
+                    Attribute::EcParams(p) => {
+                        curve = crate::asn1::read_single(p)
+                            .ok()
+                            .filter(|t| t.tag == crate::asn1::OID)
+                            .and_then(|t| crate::asn1::parse_oid(t.content).ok());
+                    }
                     _ => {}
                 }
             }
+            entry.algorithm = match key_type {
+                Some(KeyType::RSA) => Some(KeyAlgorithm::Rsa),
+                Some(KeyType::EC) => curve.and_then(KeyAlgorithm::of_curve),
+                _ => None,
+            };
             keys.push(entry);
             always.push(always_auth);
+        }
+
+        // EC private keys rarely show their point; the public key object
+        // with the same ID does.
+        let public_handles = session
+            .find_objects(&[Attribute::Class(ObjectClass::PUBLIC_KEY)])
+            .map_err(ck("listing public keys"))?;
+        for handle in &public_handles {
+            let attrs = session
+                .get_attributes(*handle, &[AttributeType::Id, AttributeType::EcPoint])
+                .map_err(ck("reading a public key"))?;
+            let id = id_of(&attrs);
+            let point = attrs.iter().find_map(|a| match a {
+                Attribute::EcPoint(p) => Some(bare_ec_point(p)),
+                _ => None,
+            });
+            if let Some(point) = point
+                && !id.is_empty()
+            {
+                for k in keys.iter_mut().filter(|k| k.id == id && k.public.is_none()) {
+                    k.public = Some(point.clone());
+                }
+            }
         }
 
         let cert_handles = session
@@ -434,10 +489,12 @@ impl Pkcs11Key {
         let index = choose_key(&keys, &certs, &options.key)?;
         let leaf = find_certificate(&keys[index], &certs, &options.extra_certificates)?;
         let chain = build_chain(leaf, &certs, &options.extra_certificates)?;
+        let algorithm = keys[index].algorithm.expect("checked by choose_key");
         Ok(Self {
             module,
             session: Mutex::new(Some(session)),
             key: key_handles[index],
+            algorithm,
             chain,
             always_authenticate: always[index],
             pin,
@@ -465,7 +522,7 @@ impl KeySource for Pkcs11Key {
     }
 
     fn key_algorithm(&self) -> KeyAlgorithm {
-        KeyAlgorithm::Rsa
+        self.algorithm
     }
 
     fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error> {
@@ -475,7 +532,11 @@ impl KeySource for Pkcs11Key {
                 actual: digest.len(),
             });
         }
-        let data = digest_info(algorithm, digest)?;
+        // RSA signs a DigestInfo; ECDSA signs the bare digest.
+        let (mechanism, data) = match self.algorithm {
+            KeyAlgorithm::Rsa => (Mechanism::RsaPkcs, digest_info(algorithm, digest)?),
+            KeyAlgorithm::EcP256 | KeyAlgorithm::EcP384 => (Mechanism::Ecdsa, digest.to_vec()),
+        };
         let guard = self
             .session
             .lock()
@@ -483,28 +544,48 @@ impl KeySource for Pkcs11Key {
         let session = guard
             .as_ref()
             .ok_or_else(|| Error::Provider("the token session is closed".into()))?;
-        if !self.always_authenticate {
-            return session
-                .sign(&Mechanism::RsaPkcs, self.key, &data)
-                .map_err(ck("signing on the token"));
-        }
-        // Keys that want the PIN for every signature (YubiKey's signature
-        // slot): the login has to come between starting and finishing the
-        // signature, which cryptoki only allows through its multi-part calls.
-        let pin = self
-            .pin
-            .as_ref()
-            .ok_or_else(|| key_err("this key needs the PIN for every signature; give the PIN"))?;
-        session
-            .sign_init(&Mechanism::RsaPkcs, self.key)
-            .map_err(ck("starting a signature"))?;
-        session
-            .login(UserType::ContextSpecific, Some(pin))
-            .map_err(ck("giving the PIN for this signature"))?;
-        session
-            .sign_update(&data)
-            .map_err(ck("signing on the token"))?;
-        session.sign_final().map_err(ck("signing on the token"))
+        let raw = if self.always_authenticate {
+            // Keys that want the PIN for every signature (YubiKey's
+            // signature slot): the login has to come between starting and
+            // finishing the signature, which cryptoki only allows through
+            // its multi-part calls.
+            let pin = self.pin.as_ref().ok_or_else(|| {
+                key_err("this key needs the PIN for every signature; give the PIN")
+            })?;
+            session
+                .sign_init(&mechanism, self.key)
+                .map_err(ck("starting a signature"))?;
+            session
+                .login(UserType::ContextSpecific, Some(pin))
+                .map_err(ck("giving the PIN for this signature"))?;
+            session
+                .sign_update(&data)
+                .map_err(ck("signing on the token"))?;
+            session.sign_final().map_err(ck("signing on the token"))?
+        } else {
+            session
+                .sign(&mechanism, self.key, &data)
+                .map_err(ck("signing on the token"))?
+        };
+        ecdsa_to_der(self.algorithm, raw)
+    }
+}
+
+/// Tokens return ECDSA signatures as r||s; CMS wants DER. RSA passes through.
+fn ecdsa_to_der(algorithm: KeyAlgorithm, raw: Vec<u8>) -> Result<Vec<u8>, Error> {
+    let bad = |e: p256::ecdsa::Error| Error::Provider(format!("the token's ECDSA signature: {e}"));
+    match algorithm {
+        KeyAlgorithm::Rsa => Ok(raw),
+        KeyAlgorithm::EcP256 => Ok(p256::ecdsa::Signature::from_slice(&raw)
+            .map_err(bad)?
+            .to_der()
+            .as_bytes()
+            .to_vec()),
+        KeyAlgorithm::EcP384 => Ok(p384::ecdsa::Signature::from_slice(&raw)
+            .map_err(bad)?
+            .to_der()
+            .as_bytes()
+            .to_vec()),
     }
 }
 
@@ -531,8 +612,8 @@ mod tests {
         KeyEntry {
             label: label.into(),
             id: id.to_vec(),
-            rsa: true,
-            modulus: None,
+            algorithm: Some(KeyAlgorithm::Rsa),
+            public: None,
         }
     }
 
@@ -618,13 +699,13 @@ mod tests {
     }
 
     #[test]
-    fn ec_keys_are_refused_for_now() {
-        let mut k = key("EC key", &[1]);
-        k.rsa = false;
+    fn unsupported_key_types_are_refused() {
+        let mut k = key("Ed25519 key", &[1]);
+        k.algorithm = None;
         let err = choose_key(&[k], &[], &KeySelector::default())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("isn't RSA"), "{err}");
+        assert!(err.contains("isn't RSA, P-256 or P-384"), "{err}");
     }
 
     #[test]
@@ -643,7 +724,7 @@ mod tests {
         // No matching id (or none at all), but the same public key, from
         // the extra certificates given in the profile.
         let mut k = key("k", &[]);
-        k.modulus = rsa_modulus(&leaf);
+        k.public = public_material(&leaf);
         let extra = [cert("intermediate.pem"), leaf.clone()];
         assert_eq!(find_certificate(&k, &[], &extra).unwrap(), leaf);
 
@@ -670,6 +751,40 @@ mod tests {
         assert!(
             build_chain(cert("tls.pem"), &[], &[]).is_err(),
             "not for code signing"
+        );
+    }
+
+    #[test]
+    fn ec_certificate_by_public_key_point() {
+        let ec = cert("ec256.pem");
+        let point = public_material(&ec).unwrap();
+        assert_eq!(point.len(), 65, "uncompressed P-256 point");
+        assert_eq!(point[0], 0x04);
+        // Both forms of CKA_EC_POINT: DER-wrapped and bare.
+        let wrapped = tlv(OCTET_STRING, &point);
+        assert_eq!(bare_ec_point(&wrapped), point);
+        assert_eq!(bare_ec_point(&point), point);
+
+        let mut k = key("ec", &[]);
+        k.algorithm = Some(KeyAlgorithm::EcP256);
+        k.public = Some(point);
+        let extra = [cert("leaf.pem"), cert("ec384.pem"), ec.clone()];
+        assert_eq!(find_certificate(&k, &[], &extra).unwrap(), ec);
+    }
+
+    #[test]
+    fn raw_ecdsa_signatures_become_der() {
+        let raw = vec![0x11; 64];
+        let der = ecdsa_to_der(KeyAlgorithm::EcP256, raw).unwrap();
+        assert_eq!(&der[..2], &[0x30, 0x44]);
+        assert!(ecdsa_to_der(KeyAlgorithm::EcP256, vec![0; 63]).is_err());
+        assert_eq!(
+            ecdsa_to_der(KeyAlgorithm::EcP384, vec![0x22; 96]).unwrap()[0],
+            0x30
+        );
+        assert_eq!(
+            ecdsa_to_der(KeyAlgorithm::Rsa, vec![1, 2, 3]).unwrap(),
+            [1, 2, 3]
         );
     }
 

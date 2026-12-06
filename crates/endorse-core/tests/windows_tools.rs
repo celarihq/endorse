@@ -284,3 +284,86 @@ fn timestamping_a_file_signtool_signed() {
     );
     let _ = fs::remove_dir_all(dir);
 }
+
+/// The SignerInfo's signatureAlgorithm, as raw DER, from a signed file.
+fn signer_signature_algorithm(file: &Path) -> Vec<u8> {
+    use endorse_core::asn1::{Reader, read_single, read_tlv};
+    let bytes = fs::read(file).unwrap();
+    let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let dir = pe + 24 + 112 + 32;
+    let table = u32::from_le_bytes(bytes[dir..dir + 4].try_into().unwrap()) as usize;
+    let pkcs7 = read_tlv(&bytes[table + 8..]).unwrap().0;
+    let mut r = Reader::new(pkcs7.content);
+    r.any().unwrap();
+    let sd = read_single(r.any().unwrap().content).unwrap();
+    let mut r = Reader::new(sd.content);
+    let mut last = None;
+    while !r.is_empty() {
+        last = Some(r.any().unwrap());
+    }
+    let signer = Reader::new(last.unwrap().content).any().unwrap();
+    let mut s = Reader::new(signer.content);
+    for _ in 0..4 {
+        s.any().unwrap(); // version, sid, digestAlgorithm, signedAttrs
+    }
+    s.any().unwrap().encoded.to_vec()
+}
+
+#[test]
+fn ec_signatures_match_signtool() {
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("ec");
+    for (curve, digest) in [
+        ("256", DigestAlgorithm::Sha256),
+        ("384", DigestAlgorithm::Sha384),
+    ] {
+        let key = FileKey::from_pfx(
+            &fs::read(fixture(&format!("ec{curve}.pfx"))).unwrap(),
+            "test-password",
+        )
+        .unwrap();
+        let ours = dir.join(format!("ours-ec{curve}.exe"));
+        sign(&fixture("tiny-x86_64.exe"), &ours, digest, &key);
+        let (hash, code) = verify(&signtool, &ours);
+        assert_eq!(
+            code, UNTRUSTED_ROOT,
+            "ec{curve}: only the untrusted test root may fail"
+        );
+        assert!(!hash.is_empty(), "ec{curve}: signtool read the signature");
+
+        let theirs = dir.join(format!("signtool-ec{curve}.exe"));
+        fs::copy(fixture("tiny-x86_64.exe"), &theirs).unwrap();
+        let fd = if curve == "256" { "sha256" } else { "sha384" };
+        let status = Command::new(&signtool)
+            .args(["sign", "/q", "/fd", fd, "/f"])
+            .arg(fixture(&format!("ec{curve}.pfx")))
+            .args(["/p", "test-password"])
+            .arg(&theirs)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            verify(&signtool, &theirs).0,
+            hash,
+            "ec{curve}: same file hash as signtool"
+        );
+        assert_eq!(
+            signer_signature_algorithm(&ours),
+            signer_signature_algorithm(&theirs),
+            "ec{curve}: signatureAlgorithm written as signtool writes it"
+        );
+
+        let path = ours.display().to_string().replace('\'', "''");
+        let status = powershell(&format!(
+            "$s = Get-AuthenticodeSignature -LiteralPath '{path}'; \"$($s.Status)|$($s.SignerCertificate.Subject)\""
+        ));
+        assert_eq!(
+            status,
+            format!("UnknownError|O=endorse tests, CN=endorse Test EC{curve} Signer")
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}

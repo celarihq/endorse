@@ -1,27 +1,98 @@
-//! A signing key held in a file: PEM (PKCS#8 or PKCS#1 key plus
-//! certificates) or PFX/PKCS#12.
+//! A signing key held in a file: PEM (PKCS#8, PKCS#1 or SEC1 key plus
+//! certificates) or PFX/PKCS#12. RSA, P-256 or P-384.
 
 use der::{Decode, Encode};
 use rsa::pkcs1::DecodeRsaPrivateKey;
-use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
 use rsa::signature::SignatureEncoding;
 use rsa::signature::hazmat::PrehashSigner;
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, asn1, oids};
 
-/// An RSA key from a file, with its certificate chain (signing certificate
+/// The private key. Each type zeroizes itself when dropped.
+enum PrivateKey {
+    Rsa(rsa::PrivateKey),
+    P256(p256::ecdsa::SigningKey),
+    P384(p384::ecdsa::SigningKey),
+}
+
+impl PrivateKey {
+    /// From PKCS#8 DER, whichever algorithm it holds.
+    fn from_pkcs8(der: &[u8]) -> Result<Self, String> {
+        match pkcs8_algorithm(der) {
+            Some(KeyAlgorithm::Rsa) => rsa::PrivateKey::from_pkcs8_der(der)
+                .map(Self::Rsa)
+                .map_err(|e| e.to_string()),
+            Some(KeyAlgorithm::EcP256) => p256::ecdsa::SigningKey::from_pkcs8_der(der)
+                .map(Self::P256)
+                .map_err(|e| e.to_string()),
+            Some(KeyAlgorithm::EcP384) => p384::ecdsa::SigningKey::from_pkcs8_der(der)
+                .map(Self::P384)
+                .map_err(|e| e.to_string()),
+            None => Err("not an RSA, P-256 or P-384 key".into()),
+        }
+    }
+
+    /// From SEC1 DER ("EC PRIVATE KEY"), trying each supported curve.
+    fn from_sec1(der: &[u8]) -> Result<Self, String> {
+        if let Ok(k) = p256::SecretKey::from_sec1_der(der) {
+            return Ok(Self::P256(k.into()));
+        }
+        if let Ok(k) = p384::SecretKey::from_sec1_der(der) {
+            return Ok(Self::P384(k.into()));
+        }
+        Err("not a P-256 or P-384 key".into())
+    }
+
+    fn algorithm(&self) -> KeyAlgorithm {
+        match self {
+            Self::Rsa(_) => KeyAlgorithm::Rsa,
+            Self::P256(_) => KeyAlgorithm::EcP256,
+            Self::P384(_) => KeyAlgorithm::EcP384,
+        }
+    }
+
+    fn public_key_der(&self) -> Result<Vec<u8>, String> {
+        let der = match self {
+            Self::Rsa(k) => k.to_public_key().to_public_key_der(),
+            Self::P256(k) => k.verifying_key().to_public_key_der(),
+            Self::P384(k) => k.verifying_key().to_public_key_der(),
+        };
+        der.map(|d| d.as_bytes().to_vec())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The algorithm in a PKCS#8 PrivateKeyInfo, read without decoding the key.
+fn pkcs8_algorithm(der: &[u8]) -> Option<KeyAlgorithm> {
+    let top = asn1::read_single(der).ok()?;
+    let mut r = asn1::Reader::new(top.content);
+    r.expect(asn1::INTEGER, "").ok()?;
+    let alg = r.expect(asn1::SEQUENCE, "").ok()?;
+    let mut a = asn1::Reader::new(alg.content);
+    let id = asn1::parse_oid(a.expect(asn1::OID, "").ok()?.content).ok()?;
+    if id == oids::RSA_ENCRYPTION {
+        return Some(KeyAlgorithm::Rsa);
+    }
+    if id != oids::EC_PUBLIC_KEY {
+        return None;
+    }
+    KeyAlgorithm::of_curve(asn1::parse_oid(a.expect(asn1::OID, "").ok()?.content).ok()?)
+}
+
+/// A key from a file, with its certificate chain (signing certificate
 /// first). The private key is zeroized when dropped.
 pub struct FileKey {
-    key: rsa::PrivateKey,
+    key: PrivateKey,
     chain: Vec<Certificate>,
 }
 
 impl std::fmt::Debug for FileKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileKey")
+            .field("algorithm", &self.key.algorithm())
             .field("certificates", &self.chain.len())
             .finish_non_exhaustive()
     }
@@ -32,20 +103,17 @@ impl FileKey {
     /// the same text. Encrypted PEM keys aren't supported yet.
     pub fn from_pem(key_pem: &str, certs_pem: &str) -> Result<Self, Error> {
         let mut key = None;
-        for block in pem_blocks(key_pem)? {
-            let (label, der) = block;
+        for (label, der) in pem_blocks(key_pem)? {
             let parsed = match label.as_str() {
-                "PRIVATE KEY" => rsa::PrivateKey::from_pkcs8_der(&der).map_err(|e| e.to_string()),
-                "RSA PRIVATE KEY" => {
-                    rsa::PrivateKey::from_pkcs1_der(&der).map_err(|e| e.to_string())
-                }
+                "PRIVATE KEY" => PrivateKey::from_pkcs8(&der),
+                "RSA PRIVATE KEY" => rsa::PrivateKey::from_pkcs1_der(&der)
+                    .map(PrivateKey::Rsa)
+                    .map_err(|e| e.to_string()),
+                "EC PRIVATE KEY" => PrivateKey::from_sec1(&der),
                 "ENCRYPTED PRIVATE KEY" => {
                     return Err(Error::Key(
                         "encrypted PEM keys aren't supported yet; use a PFX file".into(),
                     ));
-                }
-                "EC PRIVATE KEY" => {
-                    return Err(Error::Key("EC keys aren't supported yet; only RSA".into()));
                 }
                 _ => continue,
             };
@@ -67,7 +135,7 @@ impl FileKey {
                 );
             }
         }
-        Self::new(key, certs)
+        Self::with_certificates(key, certs)
     }
 
     /// Loads a PFX/PKCS#12 file. Modern (AES, PBKDF2) and legacy (3DES,
@@ -83,11 +151,8 @@ impl FileKey {
             Error::Key("the PFX file has no private key with a certificate".into())
         })?;
         let key_der = Zeroizing::new(chain.key().as_der().to_vec());
-        let key = rsa::PrivateKey::from_pkcs8_der(&key_der).map_err(|e| {
-            Error::Key(format!(
-                "the PFX file's key isn't an RSA key we can read: {e}"
-            ))
-        })?;
+        let key = PrivateKey::from_pkcs8(&key_der)
+            .map_err(|e| Error::Key(format!("the PFX file's key: {e}")))?;
         let certs = chain
             .certs()
             .iter()
@@ -96,20 +161,19 @@ impl FileKey {
                     .map_err(|e| Error::Key(format!("reading a certificate: {e}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Self::new(key, certs)
+        Self::with_certificates(key, certs)
     }
 
     /// Pairs a key with certificates: finds the certificate for the key,
     /// orders the chain up from it, drops roots, and checks it may sign code.
-    pub fn new(key: rsa::PrivateKey, certs: Vec<Certificate>) -> Result<Self, Error> {
+    fn with_certificates(key: PrivateKey, certs: Vec<Certificate>) -> Result<Self, Error> {
         let public = key
-            .to_public_key()
-            .to_public_key_der()
+            .public_key_der()
             .map_err(|e| Error::Key(format!("encoding the public key: {e}")))?;
         let spki = |c: &Certificate| c.tbs_certificate().subject_public_key_info().to_der().ok();
         let leaf_index = certs
             .iter()
-            .position(|c| spki(c).as_deref() == Some(public.as_bytes()))
+            .position(|c| spki(c).as_deref() == Some(public.as_slice()))
             .ok_or_else(|| Error::Key("none of the certificates matches the private key".into()))?;
         let chain = crate::chain::order_chain(certs, leaf_index);
         crate::chain::check_code_signing(&chain[0])?;
@@ -123,7 +187,7 @@ impl KeySource for FileKey {
     }
 
     fn key_algorithm(&self) -> KeyAlgorithm {
-        KeyAlgorithm::Rsa
+        self.key.algorithm()
     }
 
     fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error> {
@@ -133,14 +197,34 @@ impl KeySource for FileKey {
                 actual: digest.len(),
             });
         }
-        let key = self.key.clone();
-        let sig = match algorithm {
-            DigestAlgorithm::Sha256 => SigningKey::<sha2::Sha256>::new(key).sign_prehash(digest),
-            DigestAlgorithm::Sha384 => SigningKey::<sha2::Sha384>::new(key).sign_prehash(digest),
-            DigestAlgorithm::Sha512 => SigningKey::<sha2::Sha512>::new(key).sign_prehash(digest),
-        };
-        sig.map(|s| s.to_vec())
-            .map_err(|e| Error::Provider(format!("RSA signing failed: {e}")))
+        let failed = |e: rsa::signature::Error| Error::Provider(format!("signing failed: {e}"));
+        match &self.key {
+            PrivateKey::Rsa(key) => {
+                use rsa::pkcs1v15::SigningKey;
+                let key = key.clone();
+                let sig = match algorithm {
+                    DigestAlgorithm::Sha256 => {
+                        SigningKey::<sha2::Sha256>::new(key).sign_prehash(digest)
+                    }
+                    DigestAlgorithm::Sha384 => {
+                        SigningKey::<sha2::Sha384>::new(key).sign_prehash(digest)
+                    }
+                    DigestAlgorithm::Sha512 => {
+                        SigningKey::<sha2::Sha512>::new(key).sign_prehash(digest)
+                    }
+                };
+                sig.map(|s| s.to_vec()).map_err(failed)
+            }
+            // ECDSA with RFC 6979 nonces, DER-encoded as CMS requires.
+            PrivateKey::P256(key) => {
+                let sig: p256::ecdsa::Signature = key.sign_prehash(digest).map_err(failed)?;
+                Ok(sig.to_der().to_vec())
+            }
+            PrivateKey::P384(key) => {
+                let sig: p384::ecdsa::Signature = key.sign_prehash(digest).map_err(failed)?;
+                Ok(sig.to_der().to_vec())
+            }
+        }
     }
 }
 
@@ -253,13 +337,71 @@ mod tests {
             .subject_public_key_info()
             .to_der()
             .unwrap();
-        RustCrypto::verify_rsa_pkcs1v15(&spki, DigestAlgorithm::Sha256, digest.as_bytes(), &sig)
-            .unwrap();
+        RustCrypto::verify(&spki, DigestAlgorithm::Sha256, digest.as_bytes(), &sig).unwrap();
         let other = RustCrypto::digest(DigestAlgorithm::Sha256, b"other");
         assert!(
-            RustCrypto::verify_rsa_pkcs1v15(&spki, DigestAlgorithm::Sha256, other.as_bytes(), &sig)
-                .is_err()
+            RustCrypto::verify(&spki, DigestAlgorithm::Sha256, other.as_bytes(), &sig).is_err()
         );
+    }
+
+    #[test]
+    fn ec_keys_from_pem_sec1_and_pfx() {
+        use crate::backend::{CryptoBackend, RustCrypto};
+        let pfx = |name: &str| std::fs::read(format!("{FIXTURES}/{name}")).unwrap();
+        let cases = [
+            (
+                FileKey::from_pem(&read("ec256.key"), &read("ec256.pem")).unwrap(),
+                KeyAlgorithm::EcP256,
+            ),
+            (
+                FileKey::from_pem(&read("ec256-sec1.key"), &read("ec256.pem")).unwrap(),
+                KeyAlgorithm::EcP256,
+            ),
+            (
+                FileKey::from_pem(&read("ec384.key"), &read("ec384.pem")).unwrap(),
+                KeyAlgorithm::EcP384,
+            ),
+            (
+                FileKey::from_pfx(&pfx("ec256.pfx"), "test-password").unwrap(),
+                KeyAlgorithm::EcP256,
+            ),
+            (
+                FileKey::from_pfx(&pfx("ec384.pfx"), "test-password").unwrap(),
+                KeyAlgorithm::EcP384,
+            ),
+        ];
+        for (key, algorithm) in cases {
+            assert_eq!(key.key_algorithm(), algorithm);
+            let spki = key.certificates()[0]
+                .tbs_certificate()
+                .subject_public_key_info()
+                .to_der()
+                .unwrap();
+            for digest_algorithm in [
+                DigestAlgorithm::Sha256,
+                DigestAlgorithm::Sha384,
+                DigestAlgorithm::Sha512,
+            ] {
+                let digest = RustCrypto::digest(digest_algorithm, b"hello");
+                let sig = key
+                    .sign_digest(digest_algorithm, digest.as_bytes())
+                    .unwrap();
+                assert_eq!(sig[0], 0x30, "DER-encoded ECDSA signature");
+                RustCrypto::verify(&spki, digest_algorithm, digest.as_bytes(), &sig).unwrap();
+                // RFC 6979: the same digest gives the same signature.
+                assert_eq!(
+                    sig,
+                    key.sign_digest(digest_algorithm, digest.as_bytes())
+                        .unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_ec_key_with_another_certificate_is_refused() {
+        let err = FileKey::from_pem(&read("ec256.key"), &read("ec384.pem")).unwrap_err();
+        assert!(err.to_string().contains("matches the private key"), "{err}");
     }
 
     #[test]

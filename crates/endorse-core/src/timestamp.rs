@@ -252,8 +252,8 @@ pub struct TokenInfo {
     /// The time, as the GeneralizedTime text (e.g. `20261206101500Z`).
     pub gen_time: String,
     /// Whether the token's signature was checked here. It isn't for
-    /// algorithms this crate can't verify (SHA-1, ECDSA); Windows still
-    /// checks those.
+    /// algorithms this crate can't verify (SHA-1 digests, curves other than
+    /// P-256 and P-384); Windows still checks those.
     pub signature_checked: bool,
 }
 
@@ -428,13 +428,19 @@ fn digest_from_oid(id: der::asn1::ObjectIdentifier) -> Option<DigestAlgorithm> {
     .find(|a| a.oid() == id)
 }
 
-/// RSA signature algorithm OIDs: rsaEncryption and sha*WithRSAEncryption.
-fn is_rsa_signature(id: der::asn1::ObjectIdentifier) -> bool {
+/// Signature algorithms we can check: rsaEncryption and
+/// sha*WithRSAEncryption, id-ecPublicKey and ecdsa-with-SHA*. Which key
+/// type it is comes from the certificate.
+fn is_supported_signature(id: der::asn1::ObjectIdentifier) -> bool {
     id == oids::RSA_ENCRYPTION
+        || id == oids::EC_PUBLIC_KEY
         || [
             "1.2.840.113549.1.1.11",
             "1.2.840.113549.1.1.12",
             "1.2.840.113549.1.1.13",
+            "1.2.840.10045.4.3.2",
+            "1.2.840.10045.4.3.3",
+            "1.2.840.10045.4.3.4",
         ]
         .iter()
         .any(|s| der::asn1::ObjectIdentifier::new(s).is_ok_and(|o| o == id))
@@ -493,7 +499,7 @@ fn verify_signer<B: CryptoBackend>(
             "the token's message digest doesn't match its content".into(),
         ));
     }
-    if !is_rsa_signature(sig_oid) {
+    if !is_supported_signature(sig_oid) {
         return Ok(false);
     }
 
@@ -503,13 +509,14 @@ fn verify_signer<B: CryptoBackend>(
     attrs_set[0] = SET;
     let attrs_digest = B::digest(algorithm, &attrs_set);
     let spki = cert.tbs_certificate().subject_public_key_info().to_der()?;
-    B::verify_rsa_pkcs1v15(&spki, algorithm, attrs_digest.as_bytes(), signature.content).map_err(
-        |_| {
-            Error::Timestamp(
-                "the token's signature doesn't verify against the server's certificate".into(),
-            )
-        },
-    )?;
+    if crate::KeyAlgorithm::of_spki(&spki).is_none() {
+        return Ok(false); // a key type we can't check; Windows still does
+    }
+    B::verify(&spki, algorithm, attrs_digest.as_bytes(), signature.content).map_err(|_| {
+        Error::Timestamp(
+            "the token's signature doesn't verify against the server's certificate".into(),
+        )
+    })?;
     Ok(true)
 }
 

@@ -84,3 +84,30 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -subj "/CN=endorse Tes
 openssl req -x509 -newkey rsa:2048 -nodes -keyout tsa.key -subj "/CN=endorse Test TSA" -days $days \
     -sha256 -addext "extendedKeyUsage = critical, timeStamping" \
     -addext "keyUsage = critical, digitalSignature" -out tsa.pem 2> /dev/null
+
+# --- An EC test chain, separate from the RSA one so its fixtures stay as
+# they are: an EC root, and P-256 and P-384 code-signing leaves. ---
+cat > "$tmp/ec.cnf" <<'CNF'
+[root]
+basicConstraints = critical, CA:true
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+[leaf]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = codeSigning
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+CNF
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$tmpw/ec-root.key" 2> /dev/null
+openssl req -x509 -new -key "$tmpw/ec-root.key" -subj "/CN=endorse Test EC Root" -days $days \
+    -sha384 -extensions root -config "$tmpw/ec.cnf" -out ec-root.pem
+for curve in 256 384; do
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-$curve -out ec$curve.key 2> /dev/null
+    openssl req -new -key ec$curve.key -subj "/CN=endorse Test EC$curve Signer/O=endorse tests" -out "$tmpw/ec$curve.csr"
+    openssl x509 -req -in "$tmpw/ec$curve.csr" -CA ec-root.pem -CAkey "$tmpw/ec-root.key" -set_serial 0x30$curve \
+        -days $days -sha384 -extfile "$tmpw/ec.cnf" -extensions leaf -out ec$curve.pem
+    openssl pkcs12 -export -inkey ec$curve.key -in ec$curve.pem -name "endorse ec$curve" \
+        -passout pass:test-password -out ec$curve.pfx
+done
+openssl ec -in ec256.key -out ec256-sec1.key 2> /dev/null

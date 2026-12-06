@@ -59,9 +59,10 @@ pub trait CryptoBackend {
         h.finish()
     }
 
-    /// Checks an RSA PKCS#1 v1.5 signature over `digest` against the
-    /// DER-encoded SubjectPublicKeyInfo `spki`.
-    fn verify_rsa_pkcs1v15(
+    /// Checks a signature over `digest` against the DER-encoded
+    /// SubjectPublicKeyInfo `spki`: RSA PKCS#1 v1.5, or ECDSA (P-256,
+    /// P-384) with a DER-encoded signature, as the key's type says.
+    fn verify(
         spki: &[u8],
         algorithm: DigestAlgorithm,
         digest: &[u8],
@@ -80,9 +81,50 @@ mod rustcrypto {
     use sha2::Digest as _;
 
     use super::{CryptoBackend, Digest, Hasher};
-    use crate::{DigestAlgorithm, Error};
+    use crate::{DigestAlgorithm, Error, KeyAlgorithm};
 
-    /// The RustCrypto backend: `sha2` for hashing, `rsa` for checks.
+    fn mismatch() -> Error {
+        Error::BadSignature(
+            "the signature doesn't match the signing certificate's public key".into(),
+        )
+    }
+
+    fn verify_rsa(
+        spki: &[u8],
+        algorithm: DigestAlgorithm,
+        digest: &[u8],
+        signature: &[u8],
+    ) -> Result<(), Error> {
+        let key = rsa::PublicKey::from_public_key_der(spki)
+            .map_err(|e| Error::BadSignature(format!("certificate's RSA key: {e}")))?;
+        let sig = Signature::try_from(signature)
+            .map_err(|e| Error::BadSignature(format!("malformed signature: {e}")))?;
+        let result = match algorithm {
+            DigestAlgorithm::Sha256 => {
+                VerifyingKey::<sha2::Sha256>::new(key).verify_prehash(digest, &sig)
+            }
+            DigestAlgorithm::Sha384 => {
+                VerifyingKey::<sha2::Sha384>::new(key).verify_prehash(digest, &sig)
+            }
+            DigestAlgorithm::Sha512 => {
+                VerifyingKey::<sha2::Sha512>::new(key).verify_prehash(digest, &sig)
+            }
+        };
+        result.map_err(|_| mismatch())
+    }
+
+    macro_rules! verify_ecdsa {
+        ($curve:ident, $spki:expr, $digest:expr, $signature:expr) => {{
+            let key = $curve::ecdsa::VerifyingKey::from_public_key_der($spki)
+                .map_err(|e| Error::BadSignature(format!("certificate's EC key: {e}")))?;
+            let sig = $curve::ecdsa::Signature::from_der($signature)
+                .map_err(|e| Error::BadSignature(format!("malformed ECDSA signature: {e}")))?;
+            key.verify_prehash($digest, &sig).map_err(|_| mismatch())
+        }};
+    }
+
+    /// The RustCrypto backend: `sha2` for hashing; `rsa`, `p256` and
+    /// `p384` for checks.
     pub struct RustCrypto;
 
     pub enum RustCryptoHasher {
@@ -120,32 +162,20 @@ mod rustcrypto {
             }
         }
 
-        fn verify_rsa_pkcs1v15(
+        fn verify(
             spki: &[u8],
             algorithm: DigestAlgorithm,
             digest: &[u8],
             signature: &[u8],
         ) -> Result<(), Error> {
-            let key = rsa::PublicKey::from_public_key_der(spki)
-                .map_err(|e| Error::BadSignature(format!("certificate's RSA key: {e}")))?;
-            let sig = Signature::try_from(signature)
-                .map_err(|e| Error::BadSignature(format!("malformed signature: {e}")))?;
-            let result = match algorithm {
-                DigestAlgorithm::Sha256 => {
-                    VerifyingKey::<sha2::Sha256>::new(key).verify_prehash(digest, &sig)
-                }
-                DigestAlgorithm::Sha384 => {
-                    VerifyingKey::<sha2::Sha384>::new(key).verify_prehash(digest, &sig)
-                }
-                DigestAlgorithm::Sha512 => {
-                    VerifyingKey::<sha2::Sha512>::new(key).verify_prehash(digest, &sig)
-                }
-            };
-            result.map_err(|_| {
-                Error::BadSignature(
-                    "the signature doesn't match the signing certificate's public key".into(),
-                )
-            })
+            match KeyAlgorithm::of_spki(spki) {
+                Some(KeyAlgorithm::Rsa) => verify_rsa(spki, algorithm, digest, signature),
+                Some(KeyAlgorithm::EcP256) => verify_ecdsa!(p256, spki, digest, signature),
+                Some(KeyAlgorithm::EcP384) => verify_ecdsa!(p384, spki, digest, signature),
+                None => Err(Error::BadSignature(
+                    "the certificate's key type isn't supported (RSA, P-256 and P-384 are)".into(),
+                )),
+            }
         }
     }
 

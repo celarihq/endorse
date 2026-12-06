@@ -2,7 +2,7 @@
 
 Sign Windows binaries and other files from Linux, macOS or Windows, with the key wherever it lives: a file, a PKCS#11 token (YubiKey, Nitrokey, pico-hsm, SafeNet, Certum cards), or a cloud service such as Certum SimplySign.
 
-Work in progress. It can sign PE files (EXE, DLL, SYS, ...) with an RSA key from a PEM or PFX file or a PKCS#11 token, with an RFC 3161 timestamp. The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
+Work in progress. It can sign PE files (EXE, DLL, SYS, ...) with an RSA, P-256 or P-384 key from a PEM or PFX file or a PKCS#11 token, with an RFC 3161 timestamp. The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
 
 ## Signing
 
@@ -11,7 +11,8 @@ endorse sign --key signer.key --cert chain.pem app.exe
 ENDORSE_KEY_PASSWORD=... endorse sign --key signer.pfx --digest sha384 -o signed.exe app.exe
 ```
 
-- PEM keys: PKCS#8 or PKCS#1, unencrypted. `--cert` names a PEM file with the signing certificate and its intermediates; without it they're read from the key file.
+- Keys: RSA, or ECDSA on P-256 or P-384.
+- PEM keys: PKCS#8, PKCS#1 (RSA) or SEC1 (`EC PRIVATE KEY`), unencrypted. `--cert` names a PEM file with the signing certificate and its intermediates; without it they're read from the key file.
 - PFX files: modern (AES) or legacy (3DES, RC2). The password comes from `ENDORSE_KEY_PASSWORD`, or the variable `--password-env` names.
 - `--description` and `--url` set what Windows shows for the program, as signtool's `/d` and `/du` do.
 - Files are signed in place unless `-o` is given. An existing signature is replaced.
@@ -88,7 +89,7 @@ prompt = "YubiKey PIN"
 secret = true
 ```
 
-The token's module is loaded at runtime, so nothing extra is needed to build endorse. The file is hashed here and only the hash goes to the token, which signs it with `CKM_RSA_PKCS`. A `key` label can name the key or its certificate (YubiKey labels them differently). The certificate comes from the token by ID, or from `cert` by matching public key. Keys that need the PIN before every signature, such as YubiKey's signature slot, get it each time. Only RSA keys so far; EC comes next.
+The token's module is loaded at runtime, so nothing extra is needed to build endorse. The file is hashed here and only the hash goes to the token: RSA keys sign it with `CKM_RSA_PKCS`, P-256 and P-384 keys with `CKM_ECDSA`. A `key` label can name the key or its certificate (YubiKey labels them differently). The certificate comes from the token by ID, or from `cert` by matching public key (the RSA modulus, or the EC point from the token's public key object). Keys that need the PIN before every signature, such as YubiKey's signature slot, get it each time.
 
 Certum SimplySign is the next provider.
 
@@ -116,7 +117,7 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 
 1. ~~PE Authenticode with a file key (PFX or PEM), checked against `signtool`, with RFC 3161 timestamps.~~
 2. ~~Profiles in a TOML file, with inputs that come from flags, environment variables or a prompt.~~
-3. ~~PKCS#11, tested against SoftHSM~~; real tokens and EC keys next.
+3. ~~PKCS#11 and EC keys, tested against SoftHSM~~; real tokens (YubiKey, pico-hsm) still to try.
 4. Certum SimplySign: both login flows and both signing APIs, with sessions shared between runs.
 5. A PKCS#11 module backed by any key source, so other tools can use it.
 6. MSI, Velopack support, then CNG and other cloud services as needed.

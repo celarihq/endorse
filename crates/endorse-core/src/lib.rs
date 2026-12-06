@@ -69,6 +69,51 @@ impl DigestAlgorithm {
 pub enum KeyAlgorithm {
     /// RSA with PKCS#1 v1.5 signatures.
     Rsa,
+    /// ECDSA on NIST P-256.
+    EcP256,
+    /// ECDSA on NIST P-384.
+    EcP384,
+}
+
+impl KeyAlgorithm {
+    /// The key type of a DER SubjectPublicKeyInfo, if supported.
+    pub fn of_spki(spki: &[u8]) -> Option<Self> {
+        let top = asn1::read_single(spki).ok()?;
+        let alg = asn1::Reader::new(top.content)
+            .expect(asn1::SEQUENCE, "")
+            .ok()?;
+        let mut r = asn1::Reader::new(alg.content);
+        let id = asn1::parse_oid(r.expect(asn1::OID, "").ok()?.content).ok()?;
+        if id == oids::RSA_ENCRYPTION {
+            return Some(Self::Rsa);
+        }
+        if id != oids::EC_PUBLIC_KEY {
+            return None;
+        }
+        let curve = asn1::parse_oid(r.expect(asn1::OID, "").ok()?.content).ok()?;
+        Self::of_curve(curve)
+    }
+
+    /// The EC key type for a named curve's OID.
+    pub fn of_curve(curve: ObjectIdentifier) -> Option<Self> {
+        if curve == oids::P256 {
+            Some(Self::EcP256)
+        } else if curve == oids::P384 {
+            Some(Self::EcP384)
+        } else {
+            None
+        }
+    }
+
+    /// The signatureAlgorithm in an Authenticode SignerInfo, as signtool
+    /// writes it: rsaEncryption, or id-ecPublicKey (both with NULL
+    /// parameters), whatever the digest.
+    pub(crate) fn signer_info_oid(self) -> ObjectIdentifier {
+        match self {
+            Self::Rsa => oids::RSA_ENCRYPTION,
+            Self::EcP256 | Self::EcP384 => oids::EC_PUBLIC_KEY,
+        }
+    }
 }
 
 /// A signing key and its certificate chain.
@@ -91,6 +136,9 @@ pub(crate) mod oids {
     pub const SHA384: Oid = Oid::new_unwrap("2.16.840.1.101.3.4.2.2");
     pub const SHA512: Oid = Oid::new_unwrap("2.16.840.1.101.3.4.2.3");
     pub const RSA_ENCRYPTION: Oid = Oid::new_unwrap("1.2.840.113549.1.1.1");
+    pub const EC_PUBLIC_KEY: Oid = Oid::new_unwrap("1.2.840.10045.2.1");
+    pub const P256: Oid = Oid::new_unwrap("1.2.840.10045.3.1.7");
+    pub const P384: Oid = Oid::new_unwrap("1.3.132.0.34");
 
     pub const SIGNED_DATA: Oid = Oid::new_unwrap("1.2.840.113549.1.7.2");
     pub const CONTENT_TYPE: Oid = Oid::new_unwrap("1.2.840.113549.1.9.3");

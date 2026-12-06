@@ -18,11 +18,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use common::{Scratch, fixture, test_key};
-use der::DecodePem;
+use der::{DecodePem, Encode};
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
 use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector};
-use endorse_core::{DigestAlgorithm, Error, KeySource, pe};
+use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, pe};
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
@@ -42,9 +42,28 @@ struct Token {
 }
 
 impl Token {
-    /// A token labelled `label` holding the test key, and its certificate
-    /// unless `with_cert` is false.
+    /// A token labelled `label` holding the RSA test key, and its
+    /// certificate unless `with_cert` is false.
     fn new(name: &str, label: &str, with_cert: bool) -> Self {
+        Self::with_key(
+            name,
+            label,
+            "leaf.key",
+            with_cert.then_some("leaf.pem"),
+            None,
+        )
+    }
+
+    /// A token holding the key in fixture `key`, optionally the certificate
+    /// in `cert`, and optionally a public key object made from the
+    /// certificate in `public_from` (as tokens that keep no certificate do).
+    fn with_key(
+        name: &str,
+        label: &str,
+        key: &str,
+        cert: Option<&str>,
+        public_from: Option<&str>,
+    ) -> Self {
         let module = module().expect("checked by the caller");
         let dir = Scratch::new(&format!("softhsm-{name}"));
         let tokens = dir.path("tokens");
@@ -74,7 +93,7 @@ impl Token {
         );
         // pkcs11-tool imports DER objects.
         let key_der = token.dir.path("key.der");
-        let pem = fs::read_to_string(fixture("leaf.key")).unwrap();
+        let pem = fs::read_to_string(fixture(key)).unwrap();
         fs::write(
             &key_der,
             der::pem::decode_vec(pem.trim().as_bytes()).unwrap().1,
@@ -94,9 +113,34 @@ impl Token {
                 "--usage-sign",
             ],
         );
-        if with_cert {
+        if let Some(public_from) = public_from {
+            let cert = Certificate::from_pem(fs::read(fixture(public_from)).unwrap()).unwrap();
+            let spki = token.dir.path("public.der");
+            fs::write(
+                &spki,
+                cert.tbs_certificate()
+                    .subject_public_key_info()
+                    .to_der()
+                    .unwrap(),
+            )
+            .unwrap();
+            token.pkcs11_tool(
+                label,
+                &[
+                    "--write-object",
+                    spki.to_str().unwrap(),
+                    "--type",
+                    "pubkey",
+                    "--id",
+                    "01",
+                    "--label",
+                    "endorse public",
+                ],
+            );
+        }
+        if let Some(cert) = cert {
             let cert_der = token.dir.path("cert.der");
-            let pem = fs::read_to_string(fixture("leaf.pem")).unwrap();
+            let pem = fs::read_to_string(fixture(cert)).unwrap();
             fs::write(
                 &cert_der,
                 der::pem::decode_vec(pem.trim().as_bytes()).unwrap().1,
@@ -270,4 +314,54 @@ fn selection_and_pin_errors() {
         err.contains("no token matches") && err.contains("endorse-errors"),
         "{err}"
     );
+}
+
+#[test]
+fn ec_keys_on_the_token() {
+    let Some(_) = module() else { return };
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (curve, key, cert) in [
+        ("256", "ec256.key", "ec256.pem"),
+        ("384", "ec384.key", "ec384.pem"),
+    ] {
+        // With its certificate on the token, found by ID.
+        let label = format!("endorse-ec{curve}");
+        let token = Token::with_key(&format!("ec{curve}"), &label, key, Some(cert), None);
+        use_conf(&token);
+        let mut options = token.options(&label);
+        options.extra_certificates =
+            vec![Certificate::from_pem(fs::read(fixture("ec-root.pem")).unwrap()).unwrap()];
+        let opened = Pkcs11Key::open(&options).unwrap();
+        let expected = if curve == "256" {
+            KeyAlgorithm::EcP256
+        } else {
+            KeyAlgorithm::EcP384
+        };
+        assert_eq!(opened.key_algorithm(), expected);
+        // Signing checks the token's signature against the certificate, so
+        // a bad r||s conversion would fail here.
+        sign(&token.dir, "app.exe", &opened);
+        drop(opened);
+
+        // Without a certificate on the token: matched by the public key
+        // object's point against the certificates in the profile.
+        let label = format!("endorse-ec{curve}-point");
+        let token = Token::with_key(&format!("ec{curve}-point"), &label, key, None, Some(cert));
+        use_conf(&token);
+        let mut options = token.options(&label);
+        options.extra_certificates = vec![
+            Certificate::from_pem(fs::read(fixture("leaf.pem")).unwrap()).unwrap(),
+            Certificate::from_pem(fs::read(fixture(cert)).unwrap()).unwrap(),
+        ];
+        let opened = Pkcs11Key::open(&options).unwrap();
+        let subject = opened.certificates()[0]
+            .tbs_certificate()
+            .subject()
+            .to_string();
+        assert!(
+            subject.contains(&format!("endorse Test EC{curve} Signer")),
+            "{subject}"
+        );
+        sign(&token.dir, "app.exe", &opened);
+    }
 }

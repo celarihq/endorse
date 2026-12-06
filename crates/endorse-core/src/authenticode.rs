@@ -13,7 +13,7 @@ use crate::asn1::{
 use crate::asn1::{INTEGER, OID, Reader, SEQUENCE, SET, Tlv, parse_oid, read_single};
 use crate::backend::CryptoBackend;
 use crate::timestamp::{Stamp, Timestamper, counter_signature_attribute};
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, oids};
+use crate::{DigestAlgorithm, Error, KeySource, oids};
 
 /// What the signature says about the signed content, shown by Windows in
 /// the UAC prompt and the file's properties.
@@ -70,7 +70,6 @@ pub fn sign<B: CryptoBackend>(
     let leaf = certs
         .first()
         .ok_or_else(|| Error::Key("the key source has no certificate".into()))?;
-    let KeyAlgorithm::Rsa = key.key_algorithm();
 
     let digest_alg = algorithm(digest_algorithm.oid())?;
     let indirect = indirect_data(subject, &digest_alg, file_digest)?;
@@ -85,7 +84,7 @@ pub fn sign<B: CryptoBackend>(
     let signature_value = key.sign_digest(digest_algorithm, attrs_digest.as_bytes())?;
 
     let spki = leaf.tbs_certificate().subject_public_key_info().to_der()?;
-    B::verify_rsa_pkcs1v15(
+    B::verify(
         &spki,
         digest_algorithm,
         attrs_digest.as_bytes(),
@@ -115,7 +114,7 @@ pub fn sign<B: CryptoBackend>(
         }
         None => None,
     };
-    let rsa = algorithm(oids::RSA_ENCRYPTION)?;
+    let sig_alg = algorithm(key.key_algorithm().signer_info_oid())?;
     let sig_octets = tlv(OCTET_STRING, &signature_value);
     let version = small_integer(1);
     let mut parts: Vec<&[u8]> = vec![
@@ -123,7 +122,7 @@ pub fn sign<B: CryptoBackend>(
         &issuer_and_serial,
         &digest_alg,
         &attrs_implicit,
-        &rsa,
+        &sig_alg,
         &sig_octets,
     ];
     if let Some(u) = &unsigned {
