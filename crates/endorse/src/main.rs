@@ -121,7 +121,7 @@ struct TimestampCommandArgs {
 
 #[derive(Args)]
 struct TimestampArgs {
-    /// RFC 3161 timestamp server, plain HTTP. Repeat to give fallbacks,
+    /// RFC 3161 timestamp server, HTTP or HTTPS. Repeat to give fallbacks,
     /// tried in order; replaces the profile's servers. Default: the
     /// profile's, or Certum, then DigiCert, then Sectigo.
     #[arg(long, value_name = "URL")]
