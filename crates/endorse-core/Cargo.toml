@@ -14,10 +14,14 @@ rustcrypto = ["dep:p12-keystore", "dep:p256", "dep:p384", "dep:pkcs8", "dep:rsa"
 pkcs11 = ["dep:cryptoki", "rustcrypto"]
 # Certum SimplySign cloud certificates, over an HTTP client the caller gives.
 certum = ["dep:hmac", "dep:serde_json", "dep:sha1", "rustcrypto"]
+# Azure Artifact Signing, over an HTTP client the caller gives.
+azure = ["dep:base64ct", "dep:serde_json", "rustcrypto"]
 # Windows Installer files (MSI, MSP, MST), which are OLE compound files.
 msi = ["dep:cfb"]
 
 [dependencies]
+# Already in the tree through der's PEM support.
+base64ct = { version = "1.8.3", features = ["alloc"], optional = true }
 cfb = { version = "=0.16.0", optional = true }
 cryptoki = { version = "0.12.1", optional = true }
 der = { version = "0.8.3", features = ["alloc", "oid", "pem", "std"] }

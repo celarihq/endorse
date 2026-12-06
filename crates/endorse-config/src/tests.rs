@@ -686,7 +686,7 @@ fn certum_mistakes() {
         (format!("{full}otp = \"1\"\nseed = \"S\"\n"), "one of `otp`"),
         (
             format!("{full}otp = \"1\"\npin = \"1\"\nkey = \"k\"\n"),
-            "`key` is for the file and pkcs11 provider; `pin` is for the pkcs11 provider, not certum",
+            "`key` is for the file and pkcs11 providers; `pin` is for the pkcs11 provider, not certum",
         ),
         (
             "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nseed = \"S\"\n".to_string(),
@@ -710,6 +710,111 @@ fn certum_mistakes() {
         let err = config(&text).unwrap_err().to_string();
         assert!(err.contains(expected), "expected {expected:?} in: {err}");
     }
+}
+
+const AZURE: &str = r#"
+[profiles.azure]
+provider = "azure"
+endpoint = "https://eus.codesigning.azure.net"
+account = "contoso"
+certificate_profile = "public-trust"
+tenant_id = "${env.AZURE_TENANT_ID}"
+client_id = "${env.AZURE_CLIENT_ID}"
+client_secret = "${input.secret}"
+
+[profiles.azure.inputs.secret]
+env = "AZURE_CLIENT_SECRET"
+secret = true
+"#;
+
+#[test]
+fn azure_profiles_resolve() {
+    let cfg = config(AZURE).unwrap();
+    let fake = Fake::new(&[
+        ("AZURE_TENANT_ID", "tenant"),
+        ("AZURE_CLIENT_ID", "client"),
+        ("AZURE_CLIENT_SECRET", "secret"),
+    ]);
+    let var = |n: &str| fake.var(n);
+    let overrides = BTreeMap::new();
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let r = cfg.profile(Some("azure")).unwrap().resolve(&env).unwrap();
+    let Provider::Azure {
+        endpoint,
+        account,
+        certificate_profile,
+        tenant_id,
+        client_id,
+        client_secret,
+    } = &r.provider
+    else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(endpoint, "https://eus.codesigning.azure.net");
+    assert_eq!(account, "contoso");
+    assert_eq!(certificate_profile, "public-trust");
+    assert_eq!(tenant_id, "tenant");
+    assert_eq!(client_id, "client");
+    assert_eq!(client_secret.as_str(), "secret");
+    assert!(r.timestamp.enabled);
+
+    // With nothing set, every missing value is named at once.
+    let empty = Fake::new(&[]);
+    let var = |n: &str| empty.var(n);
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let err = cfg
+        .profile(Some("azure"))
+        .unwrap()
+        .resolve(&env)
+        .unwrap_err()
+        .to_string();
+    for var in ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"] {
+        assert!(err.contains(var), "{var} in: {err}");
+    }
+}
+
+#[test]
+fn azure_mistakes() {
+    let base = "[profiles.p]\nprovider = \"azure\"\n";
+    let full = format!(
+        "{base}endpoint = \"https://eus.codesigning.azure.net\"\naccount = \"a\"\n\
+         certificate_profile = \"p\"\ntenant_id = \"t\"\nclient_id = \"i\"\nclient_secret = \"s\"\n"
+    );
+    let cases = [
+        (
+            format!("{base}account = \"a\"\n"),
+            "needs `endpoint`, `certificate_profile`, `tenant_id`, `client_id`, `client_secret`",
+        ),
+        (format!("{full}timestamp = false\n"), "needs timestamps"),
+        (
+            format!("{full}cert = \"c.pem\"\ncard = \"1\"\n"),
+            "`card` is for the certum provider; `cert` is for the file, pkcs11 and certum providers, not azure",
+        ),
+        (
+            "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\ntenant_id = \"t\"\n".to_string(),
+            "`tenant_id` is for the azure provider, not file",
+        ),
+        (
+            format!("{full}session = \"cache\"\n"),
+            "`session = \"cache\"` is for the certum provider, not azure",
+        ),
+    ];
+    for (text, expected) in cases {
+        let err = config(&text).unwrap_err().to_string();
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    }
+    // The agent can hold an Azure login.
+    assert!(config(&format!("{full}session = \"agent\"\n")).is_ok());
 }
 
 #[test]

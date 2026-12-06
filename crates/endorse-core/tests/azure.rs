@@ -1,0 +1,513 @@
+//! The Azure Artifact Signing client against a fake service: an Entra
+//! token endpoint, the certificate chain, and signing as a long-running
+//! operation. The fake signs with the test key, so a file signed through
+//! it must match the same file signed from PEM byte for byte.
+#![cfg(feature = "azure")]
+
+mod common;
+
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::time::Duration;
+
+use base64ct::{Base64, Encoding};
+use common::{Scratch, fixture, test_key};
+use der::Encode;
+use endorse_core::asn1::{self, constructed, context, sequence, small_integer};
+use endorse_core::authenticode::SignOptions;
+use endorse_core::azure::{AzureKey, AzureOptions, Credential};
+use endorse_core::backend::RustCrypto;
+use endorse_core::web::{Method, Request, Response, Web};
+use endorse_core::{DigestAlgorithm, Error, KeySource, pe};
+use serde_json::{Value, json};
+use x509_cert::Certificate;
+use zeroize::Zeroizing;
+
+const ENDPOINT: &str = "https://eus.codesigning.test";
+const AUTHORITY: &str = "https://login.test";
+const TENANT: &str = "tenant-1";
+const CLIENT_ID: &str = "client-1";
+const SECRET: &str = "s3cret~value";
+const TOKEN: &str = "eyJ0eXAi.token";
+const PROFILE_PATH: &str = "/codesigningaccounts/acct/certificateprofiles/prof";
+const API: &str = "api-version=2024-06-15";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// The chain comes as base64 text, or as PEM.
+    ChainBase64,
+    ChainPem,
+    /// Polls answer "Running" this many times first.
+    Slow(usize),
+    /// The operation ends as Failed.
+    Fails,
+    /// Signing is refused with HTTP 403.
+    Forbidden,
+    /// The service signs with a certificate other than the chain's.
+    RolledOver,
+}
+
+#[derive(Debug)]
+struct Logged {
+    method: Method,
+    url: String,
+    authorization: Option<String>,
+    body: Vec<u8>,
+}
+
+struct Fake {
+    fault: Fault,
+    log: RefCell<Vec<Logged>>,
+    polls: Cell<usize>,
+    /// Finished signatures by operation number.
+    operations: RefCell<Vec<Vec<u8>>>,
+}
+
+fn pem_certs(name: &str) -> Vec<Certificate> {
+    Certificate::load_pem_chain(fs::read_to_string(fixture(name)).unwrap().as_bytes()).unwrap()
+}
+
+/// A certs-only PKCS#7 SignedData, as `sign/certchain` answers.
+fn pkcs7(certs: &[Certificate]) -> Vec<u8> {
+    let ders: Vec<Vec<u8>> = certs.iter().map(|c| c.to_der().unwrap()).collect();
+    let parts: Vec<&[u8]> = ders.iter().map(Vec::as_slice).collect();
+    let data = asn1::oid(der::asn1::ObjectIdentifier::new_unwrap(
+        "1.2.840.113549.1.7.1",
+    ))
+    .unwrap();
+    let signed_data = sequence(&[
+        &small_integer(1),
+        &constructed(asn1::SET, &[]),
+        &sequence(&[&data]),
+        &constructed(context(0), &parts),
+        &constructed(asn1::SET, &[]),
+    ]);
+    sequence(&[
+        &asn1::oid(der::asn1::ObjectIdentifier::new_unwrap(
+            "1.2.840.113549.1.7.2",
+        ))
+        .unwrap(),
+        &constructed(context(0), &[&signed_data]),
+    ])
+}
+
+fn response(status: u16, headers: &[(&str, &str)], body: Vec<u8>) -> Response {
+    Response {
+        status,
+        headers: headers
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect(),
+        body: Zeroizing::new(body),
+    }
+}
+
+fn json_response(status: u16, value: Value) -> Response {
+    response(
+        status,
+        &[("Content-Type", "application/json")],
+        value.to_string().into_bytes(),
+    )
+}
+
+fn form(body: &[u8]) -> Vec<(String, String)> {
+    String::from_utf8(body.to_vec())
+        .unwrap()
+        .split('&')
+        .map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap();
+            (unescape(k), unescape(v))
+        })
+        .collect()
+}
+
+fn unescape(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    request
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+impl Fake {
+    fn new() -> Self {
+        Self::with(Fault::None)
+    }
+
+    fn with(fault: Fault) -> Self {
+        Self {
+            fault,
+            log: RefCell::new(Vec::new()),
+            polls: Cell::new(0),
+            operations: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn token(&self, request: &Request) -> Response {
+        assert_eq!(request.method, Method::Post);
+        assert_eq!(
+            header(request, "Content-Type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        let pairs = form(&request.body);
+        let get = |name: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("grant_type"), Some("client_credentials"));
+        assert_eq!(get("scope"), Some("https://codesigning.azure.net/.default"));
+        if get("client_id") != Some(CLIENT_ID) || get("client_secret") != Some(SECRET) {
+            return json_response(
+                401,
+                json!({
+                    "error": "invalid_client",
+                    "error_description": "AADSTS7000215: Invalid client secret provided.\r\nTrace ID: 9\r\nCorrelation ID: 8",
+                }),
+            );
+        }
+        json_response(
+            200,
+            json!({"token_type": "Bearer", "expires_in": 3599, "access_token": TOKEN}),
+        )
+    }
+
+    fn certchain(&self) -> Response {
+        let mut certs = pem_certs("chain.pem");
+        certs.extend(pem_certs("root.pem"));
+        // The service needn't put the leaf first.
+        certs.rotate_left(1);
+        let der = pkcs7(&certs);
+        let body = match self.fault {
+            Fault::ChainBase64 => Base64::encode_string(&der).into_bytes(),
+            Fault::ChainPem => format!(
+                "-----BEGIN PKCS7-----\n{}\n-----END PKCS7-----\n",
+                Base64::encode_string(&der)
+                    .as_bytes()
+                    .chunks(64)
+                    .map(|c| std::str::from_utf8(c).unwrap())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+            .into_bytes(),
+            _ => der,
+        };
+        response(200, &[("Content-Type", "application/pkcs7-mime")], body)
+    }
+
+    fn start(&self, request: &Request) -> Response {
+        if self.fault == Fault::Forbidden {
+            return json_response(
+                403,
+                json!({"error": {"code": "Forbidden", "message": "The client does not have authorization"}}),
+            );
+        }
+        assert_eq!(header(request, "Content-Type"), Some("application/json"));
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let alg = match body["signatureAlgorithm"].as_str().unwrap() {
+            "RS256" => DigestAlgorithm::Sha256,
+            "RS384" => DigestAlgorithm::Sha384,
+            "RS512" => DigestAlgorithm::Sha512,
+            other => panic!("unexpected algorithm {other}"),
+        };
+        let digest = Base64::decode_vec(body["digest"].as_str().unwrap()).unwrap();
+        let signature = test_key().sign_digest(alg, &digest).unwrap();
+        let mut ops = self.operations.borrow_mut();
+        ops.push(signature);
+        json_response(
+            202,
+            json!({"id": format!("op-{}", ops.len()), "status": "InProgress"}),
+        )
+    }
+
+    fn poll(&self, id: &str) -> Response {
+        let n: usize = id.strip_prefix("op-").unwrap().parse().unwrap();
+        let polls = self.polls.get() + 1;
+        self.polls.set(polls);
+        if let Fault::Slow(times) = self.fault
+            && polls <= times
+        {
+            return response(
+                200,
+                &[("Retry-After", "1")],
+                json!({"id": id, "status": "Running"})
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+        if self.fault == Fault::Fails {
+            return json_response(
+                200,
+                json!({"id": id, "status": "Failed", "error": {"code": "SigningFailed", "message": "the HSM said no"}}),
+            );
+        }
+        let cert = if self.fault == Fault::RolledOver {
+            pem_certs("tsa.pem").remove(0)
+        } else {
+            pem_certs("leaf.pem").remove(0)
+        };
+        let signature = self.operations.borrow()[n - 1].clone();
+        json_response(
+            200,
+            json!({"id": id, "status": "Succeeded", "result": {
+                "signature": Base64::encode_string(&signature),
+                "signingCertificate": Base64::encode_string(&cert.to_der().unwrap()),
+            }}),
+        )
+    }
+}
+
+impl Web for Fake {
+    fn send(&self, request: &Request) -> Result<Response, String> {
+        let url = request.url.as_str().to_string();
+        self.log.borrow_mut().push(Logged {
+            method: request.method,
+            url: url.clone(),
+            authorization: header(request, "Authorization").map(str::to_string),
+            body: request.body.to_vec(),
+        });
+        if url == format!("{AUTHORITY}/{TENANT}/oauth2/v2.0/token") {
+            return Ok(self.token(request));
+        }
+        let Some(rest) = url.strip_prefix(&format!("{ENDPOINT}{PROFILE_PATH}")) else {
+            return Ok(json_response(
+                404,
+                json!({"error": {"code": "NotFound", "message": "no such profile"}}),
+            ));
+        };
+        if header(request, "Authorization") != Some(&format!("Bearer {TOKEN}")) {
+            return Ok(json_response(
+                401,
+                json!({"error": {"code": "Unauthorized"}}),
+            ));
+        }
+        let (path, query) = rest.split_once('?').unwrap();
+        assert_eq!(query, API);
+        Ok(match (request.method, path) {
+            (Method::Get, "/sign/certchain") => self.certchain(),
+            (Method::Post, ":sign") => self.start(request),
+            (Method::Get, p) if p.starts_with("/sign/") => self.poll(&p["/sign/".len()..]),
+            _ => panic!("unexpected request {url}"),
+        })
+    }
+}
+
+fn options() -> AzureOptions {
+    AzureOptions {
+        endpoint: ENDPOINT.into(),
+        account: "acct".into(),
+        profile: "prof".into(),
+        credential: Credential::ClientSecret {
+            tenant_id: TENANT.into(),
+            client_id: CLIENT_ID.into(),
+            secret: Zeroizing::new(SECRET.into()),
+        },
+        authority: AUTHORITY.into(),
+    }
+}
+
+thread_local! {
+    static SLEPT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+fn count_sleep(d: Duration) {
+    SLEPT.with(|s| s.set(s.get() + d));
+}
+
+fn open<'a>(fake: &'a Fake, options: &AzureOptions) -> Result<AzureKey<&'a Fake>, Error> {
+    AzureKey::open_with_sleep(fake, options, count_sleep)
+}
+
+fn sign(dir: &Scratch, name: &str, key: &dyn KeySource) -> Result<Vec<u8>, Error> {
+    let p = dir.path(name);
+    fs::copy(fixture("tiny-x86_64.exe"), &p).unwrap();
+    pe::sign_file::<RustCrypto>(
+        &p,
+        &p,
+        DigestAlgorithm::Sha256,
+        key,
+        &SignOptions::default(),
+        None,
+    )?;
+    Ok(fs::read(&p).unwrap())
+}
+
+#[test]
+fn signs_the_same_bytes_as_the_pem_key() {
+    let fake = Fake::new();
+    let key = open(&fake, &options()).unwrap();
+    assert_eq!(
+        key.certificates(),
+        test_key().certificates(),
+        "leaf and intermediate, in order, without the root"
+    );
+    // The token's hour, less two minutes' margin.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!((now + 3470..=now + 3480).contains(&key.expires_at()));
+
+    let dir = Scratch::new("azure-same");
+    let through_azure = sign(&dir, "azure.exe", &key).unwrap();
+    let from_pem = sign(&dir, "pem.exe", &test_key()).unwrap();
+    assert!(through_azure == from_pem, "the signed files differ");
+
+    for alg in [DigestAlgorithm::Sha384, DigestAlgorithm::Sha512] {
+        let digest = vec![7u8; alg.output_len()];
+        assert_eq!(
+            key.sign_digest(alg, &digest).unwrap(),
+            test_key().sign_digest(alg, &digest).unwrap()
+        );
+    }
+
+    // The secret went only to the token endpoint, the token only to the
+    // signing service, and only digests were sent to be signed.
+    for l in fake.log.borrow().iter() {
+        let to_entra = l.url.starts_with(&format!("{AUTHORITY}/"));
+        assert!(
+            to_entra || l.url.starts_with(&format!("{ENDPOINT}/")),
+            "{}",
+            l.url
+        );
+        assert_eq!(l.authorization.is_some(), !to_entra, "{}", l.url);
+        let body = String::from_utf8_lossy(&l.body);
+        assert_eq!(body.contains("s3cret"), to_entra, "{}", l.url);
+        if l.method == Method::Post && !to_entra {
+            let sent: Value = serde_json::from_slice(&l.body).unwrap();
+            let keys: Vec<&String> = sent.as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["digest", "signatureAlgorithm"]);
+        }
+    }
+}
+
+#[test]
+fn reads_the_chain_as_base64_or_pem() {
+    for fault in [Fault::ChainBase64, Fault::ChainPem] {
+        let fake = Fake::with(fault);
+        let key = open(&fake, &options()).unwrap();
+        assert_eq!(key.certificates(), test_key().certificates());
+    }
+}
+
+#[test]
+fn polls_until_the_operation_ends() {
+    let fake = Fake::with(Fault::Slow(3));
+    let key = open(&fake, &options()).unwrap();
+    SLEPT.with(|s| s.set(Duration::ZERO));
+    let digest = [1u8; 32];
+    assert_eq!(
+        key.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
+        test_key()
+            .sign_digest(DigestAlgorithm::Sha256, &digest)
+            .unwrap()
+    );
+    assert_eq!(fake.polls.get(), 4);
+    // Half a second before the first poll, then the Retry-After of 1 s.
+    assert_eq!(
+        SLEPT.with(Cell::get),
+        Duration::from_millis(500) + Duration::from_secs(3)
+    );
+}
+
+#[test]
+fn a_wrong_secret_gets_entras_reason_but_not_the_secret() {
+    let mut wrong = options();
+    wrong.credential = Credential::ClientSecret {
+        tenant_id: TENANT.into(),
+        client_id: CLIENT_ID.into(),
+        secret: Zeroizing::new("nope-nope".into()),
+    };
+    let err = open(&Fake::new(), &wrong).err().unwrap().to_string();
+    assert!(
+        err.contains("HTTP 401") && err.contains("AADSTS7000215: Invalid client secret provided."),
+        "{err}"
+    );
+    assert!(
+        !err.contains("Trace ID") && !err.contains("nope-nope"),
+        "{err}"
+    );
+}
+
+#[test]
+fn service_failures_are_explained() {
+    let digest = [1u8; 32];
+
+    let fake = Fake::with(Fault::Fails);
+    let key = open(&fake, &options()).unwrap();
+    let err = key
+        .sign_digest(DigestAlgorithm::Sha256, &digest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("signing failed: SigningFailed: the HSM said no"),
+        "{err}"
+    );
+
+    let fake = Fake::with(Fault::Forbidden);
+    let key = open(&fake, &options()).unwrap();
+    let err = key
+        .sign_digest(DigestAlgorithm::Sha256, &digest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("HTTP 403") && err.contains("Certificate Profile Signer"),
+        "{err}"
+    );
+
+    let mut missing = options();
+    missing.profile = "other".into();
+    let err = open(&Fake::new(), &missing).err().unwrap().to_string();
+    assert!(err.contains("HTTP 404") && err.contains("region"), "{err}");
+}
+
+#[test]
+fn a_renewed_certificate_mid_run_is_refused() {
+    let fake = Fake::with(Fault::RolledOver);
+    let key = open(&fake, &options()).unwrap();
+    let err = key
+        .sign_digest(DigestAlgorithm::Sha256, &[1u8; 32])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("newer certificate") && err.contains("sign again"),
+        "{err}"
+    );
+}
+
+#[test]
+fn bad_settings_are_refused_before_any_request() {
+    let fake = Fake::new();
+    let mut bad = options();
+    bad.endpoint = "http://eus.codesigning.test".into();
+    assert!(open(&fake, &bad).is_err());
+    let mut bad = options();
+    bad.account = "acct/../other".into();
+    assert!(open(&fake, &bad).is_err());
+    let mut bad = options();
+    bad.credential = Credential::ClientSecret {
+        tenant_id: "evil.test/x?".into(),
+        client_id: CLIENT_ID.into(),
+        secret: Zeroizing::new(SECRET.into()),
+    };
+    assert!(open(&fake, &bad).is_err());
+    assert!(fake.log.borrow().is_empty());
+}

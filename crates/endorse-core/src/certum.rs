@@ -13,7 +13,7 @@
 //! Card, certificate and signature requests are asynchronous tasks: a
 //! POST answers with a link to poll, and the poll ends at the result.
 //!
-//! HTTP goes through [`Web`], which the caller provides; it must send each
+//! HTTP goes through [`Web`](crate::web::Web), which the caller provides; it must send each
 //! request as given, without following redirects or keeping cookies. This
 //! module follows redirects itself and only within the endpoint's origin,
 //! so the login form, cookies and token never go anywhere else.
@@ -27,6 +27,8 @@ use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use crate::totp::Totp;
+use crate::web::form_encode;
+pub use crate::web::{Method, Request, Response, Web};
 use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
 
 /// Certum's SimplySign service.
@@ -38,59 +40,6 @@ const MAX_REDIRECTS: usize = 20;
 const MAX_POLLS: usize = 120;
 /// A saved session is only resumed with at least this long left.
 const RESUME_MARGIN_SECS: u64 = 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method {
-    Get,
-    Post,
-}
-
-/// One HTTP request. The URL and headers can carry secrets (the client
-/// secret, cookies, the bearer token), so they're wiped when dropped.
-pub struct Request {
-    pub method: Method,
-    pub url: Zeroizing<String>,
-    pub headers: Vec<(&'static str, Zeroizing<String>)>,
-    pub body: Zeroizing<Vec<u8>>,
-}
-
-/// One HTTP response, as received.
-pub struct Response {
-    pub status: u16,
-    /// Every header, names in any case, repeated ones (Set-Cookie) kept.
-    pub headers: Vec<(String, String)>,
-    pub body: Zeroizing<Vec<u8>>,
-}
-
-impl Response {
-    /// The first header called `name`, ignoring case.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers_named(name).next()
-    }
-
-    fn headers_named<'a, 'n>(
-        &'a self,
-        name: &'n str,
-    ) -> impl Iterator<Item = &'a str> + use<'a, 'n> {
-        self.headers
-            .iter()
-            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-/// Sends HTTP requests for the Certum client.
-pub trait Web {
-    /// Sends `request` exactly as given and returns the response, whatever
-    /// its status. Must not follow redirects or keep cookies.
-    fn send(&self, request: &Request) -> Result<Response, String>;
-}
-
-impl<W: Web + ?Sized> Web for &W {
-    fn send(&self, request: &Request) -> Result<Response, String> {
-        (**self).send(request)
-    }
-}
 
 /// Where the one-time code for the login comes from.
 pub enum Otp<'a> {
@@ -871,30 +820,6 @@ impl Jar {
             out.push_str(value);
         }
         Some(out)
-    }
-}
-
-/// `application/x-www-form-urlencoded`, also used for query strings.
-fn form_encode(pairs: &[(&str, &str)]) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::new());
-    for (i, (name, value)) in pairs.iter().enumerate() {
-        if i > 0 {
-            out.push('&');
-        }
-        percent_encode(name, &mut out);
-        out.push('=');
-        percent_encode(value, &mut out);
-    }
-    out
-}
-
-fn percent_encode(text: &str, out: &mut String) {
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
     }
 }
 

@@ -37,7 +37,7 @@ use template::Part;
 pub const FILE_NAME: &str = "endorse.toml";
 
 /// Providers this version understands.
-const PROVIDERS: &[&str] = &["file", "pkcs11", "certum"];
+const PROVIDERS: &[&str] = &["file", "pkcs11", "certum", "azure"];
 
 /// A problem with the configuration, worded for the person reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,6 +383,17 @@ pub enum Provider {
         /// Intermediate certificates (PEM).
         cert: Option<PathBuf>,
     },
+    /// An Azure Artifact Signing certificate profile, signed with as a
+    /// service principal.
+    Azure {
+        /// The account's regional endpoint.
+        endpoint: String,
+        account: String,
+        certificate_profile: String,
+        tenant_id: String,
+        client_id: String,
+        client_secret: Zeroizing<String>,
+    },
 }
 
 /// Which setting gives a Certum login its one-time code.
@@ -574,6 +585,9 @@ impl<'a> Profile<'a> {
             ("client_secret", m.client_secret.as_deref()),
             ("card", m.card.as_deref()),
             ("endpoint", m.endpoint.as_deref()),
+            ("account", m.account.as_deref()),
+            ("certificate_profile", m.certificate_profile.as_deref()),
+            ("tenant_id", m.tenant_id.as_deref()),
         ] {
             if let Some(v) = value {
                 out.push((name, v));
@@ -665,6 +679,33 @@ impl<'a> Profile<'a> {
                     ));
                 }
             }
+            "azure" => {
+                let missing: Vec<&str> = [
+                    ("endpoint", m.endpoint.is_none()),
+                    ("account", m.account.is_none()),
+                    ("certificate_profile", m.certificate_profile.is_none()),
+                    ("tenant_id", m.tenant_id.is_none()),
+                    ("client_id", m.client_id.is_none()),
+                    ("client_secret", m.client_secret.is_none()),
+                ]
+                .into_iter()
+                .filter_map(|(name, absent)| absent.then_some(name))
+                .collect();
+                if !missing.is_empty() {
+                    return Err(self.error(format!(
+                        "the azure provider needs `{}`",
+                        missing.join("`, `")
+                    )));
+                }
+                // The certificates last a few days, so without a timestamp
+                // the signature would stop being trusted soon after.
+                if matches!(m.timestamp, Some(TimestampModel::Off)) {
+                    return Err(self.error(
+                        "the azure provider's certificates last only days, so it needs timestamps; \
+                         remove `timestamp = false`",
+                    ));
+                }
+            }
             _ => {}
         }
         match session_of(m) {
@@ -694,16 +735,35 @@ impl<'a> Profile<'a> {
             ("email", m.email.is_some(), &["certum"]),
             ("otp", m.otp.is_some(), &["certum"]),
             ("seed", m.seed.is_some(), &["certum"]),
-            ("client_id", m.client_id.is_some(), &["certum"]),
-            ("client_secret", m.client_secret.is_some(), &["certum"]),
+            ("client_id", m.client_id.is_some(), &["certum", "azure"]),
+            (
+                "client_secret",
+                m.client_secret.is_some(),
+                &["certum", "azure"],
+            ),
             ("card", m.card.is_some(), &["certum"]),
-            ("endpoint", m.endpoint.is_some(), &["certum"]),
+            ("endpoint", m.endpoint.is_some(), &["certum", "azure"]),
+            ("cert", m.cert.is_some(), &["file", "pkcs11", "certum"]),
+            ("account", m.account.is_some(), &["azure"]),
+            (
+                "certificate_profile",
+                m.certificate_profile.is_some(),
+                &["azure"],
+            ),
+            ("tenant_id", m.tenant_id.is_some(), &["azure"]),
         ];
         let stray: Vec<String> = specific
             .iter()
             .filter(|(_, set, allowed)| *set && !allowed.contains(&provider))
-            .map(|(name, _, allowed)| {
-                format!("`{name}` is for the {} provider", allowed.join(" and "))
+            .map(|(name, _, allowed)| match allowed {
+                [one] => format!("`{name}` is for the {one} provider"),
+                [rest @ .., last] => {
+                    format!(
+                        "`{name}` is for the {} and {last} providers",
+                        rest.join(", ")
+                    )
+                }
+                [] => unreachable!("every setting names a provider"),
             })
             .collect();
         if !stray.is_empty() {
@@ -925,6 +985,24 @@ impl<'a> Profile<'a> {
                     client_secret: required("client_secret", &m.client_secret)?,
                     card: text("card", &m.card)?,
                     cert: path("cert", &m.cert)?,
+                }
+            }
+            "azure" => {
+                let required =
+                    |setting: &str, v: &Option<String>| -> Result<Zeroizing<String>, Error> {
+                        let v = v
+                            .as_deref()
+                            .unwrap_or_else(|| unreachable!("checked: {setting}"));
+                        values.expand(setting, v)
+                    };
+                Provider::Azure {
+                    endpoint: required("endpoint", &m.endpoint)?.to_string(),
+                    account: required("account", &m.account)?.to_string(),
+                    certificate_profile: required("certificate_profile", &m.certificate_profile)?
+                        .to_string(),
+                    tenant_id: required("tenant_id", &m.tenant_id)?.to_string(),
+                    client_id: required("client_id", &m.client_id)?.to_string(),
+                    client_secret: required("client_secret", &m.client_secret)?,
                 }
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),

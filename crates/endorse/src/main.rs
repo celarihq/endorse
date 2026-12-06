@@ -16,6 +16,7 @@ use endorse_core::DigestAlgorithm;
 use endorse_core::KeySource;
 use endorse_core::aia::{self, WithChain};
 use endorse_core::authenticode::SignOptions;
+use endorse_core::azure::{AzureKey, AzureOptions, Credential};
 use endorse_core::backend::RustCrypto;
 use endorse_core::certum::{CertumKey, CertumOptions, Otp};
 use endorse_core::file_key::FileKey;
@@ -23,7 +24,7 @@ use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector}
 use endorse_core::timestamp::{DEFAULT_SERVERS, Rfc3161, Timestamper};
 use zeroize::Zeroizing;
 
-use http::{CertumWeb, Http};
+use http::{Http, ServiceWeb};
 
 /// Sign files with keys from files, PKCS#11 tokens or cloud services.
 #[derive(Parser)]
@@ -424,7 +425,7 @@ fn open_provider(
                 }),
                 (None, _) => None,
             };
-            let key = CertumKey::open_with(CertumWeb::new(), &options, saved, std::thread::sleep)
+            let key = CertumKey::open_with(ServiceWeb::new(), &options, saved, std::thread::sleep)
                 .map_err(|e| e.to_string())?;
             if let (Some(name), Some(store)) = (&cache, store) {
                 let minutes = key.session().expires_at.saturating_sub(unix_now()) / 60;
@@ -443,6 +444,29 @@ fn open_provider(
                 }
             }
             let expires_at = key.session().expires_at;
+            Ok((Box::new(key), Some(expires_at)))
+        }
+        Provider::Azure {
+            endpoint,
+            account,
+            certificate_profile,
+            tenant_id,
+            client_id,
+            client_secret,
+        } => {
+            let options = AzureOptions {
+                endpoint: endpoint.clone(),
+                account: account.clone(),
+                profile: certificate_profile.clone(),
+                credential: Credential::ClientSecret {
+                    tenant_id: tenant_id.clone(),
+                    client_id: client_id.clone(),
+                    secret: client_secret.clone(),
+                },
+                authority: endorse_core::azure::AUTHORITY.to_string(),
+            };
+            let key = AzureKey::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
+            let expires_at = key.expires_at();
             Ok((Box::new(key), Some(expires_at)))
         }
     }

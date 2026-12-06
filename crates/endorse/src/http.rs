@@ -1,5 +1,5 @@
-//! HTTP and HTTPS for timestamp servers, issuer certificates (AIA) and
-//! Certum SimplySign.
+//! HTTP and HTTPS for timestamp servers, issuer certificates (AIA) and the
+//! cloud key sources (Certum SimplySign, Azure Artifact Signing).
 //!
 //! HTTPS uses rustls with aws-lc-rs, preferring post-quantum key exchange
 //! where the server offers it, and checks server
@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use endorse_core::aia::Fetch;
-use endorse_core::certum::{self, Method, Web};
 use endorse_core::timestamp::{Transport, TransportError};
+use endorse_core::web::{self, Method, Web};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use zeroize::Zeroizing;
 
@@ -72,20 +72,20 @@ impl Fetch for Http {
     }
 }
 
-/// For Certum: no redirects followed and no cookies kept, as
-/// [`Web`] requires; the Certum client does both within Certum's origin.
-pub struct CertumWeb {
+/// For the cloud key sources: no redirects followed and no cookies kept,
+/// as [`Web`] requires; the Certum client does both within its origin.
+pub struct ServiceWeb {
     agent: ureq::Agent,
 }
 
-impl CertumWeb {
+impl ServiceWeb {
     pub fn new() -> Self {
         Self { agent: agent(0) }
     }
 }
 
-impl Web for CertumWeb {
-    fn send(&self, request: &certum::Request) -> Result<certum::Response, String> {
+impl Web for ServiceWeb {
+    fn send(&self, request: &web::Request) -> Result<web::Response, String> {
         let url = request.url.as_str();
         let result = match request.method {
             Method::Get => {
@@ -124,7 +124,7 @@ impl Web for CertumWeb {
             .body_mut()
             .read_to_vec()
             .map_err(|e| transport_error(e).message)?;
-        Ok(certum::Response {
+        Ok(web::Response {
             status,
             headers,
             body: Zeroizing::new(body),

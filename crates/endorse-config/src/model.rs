@@ -56,11 +56,18 @@ pub(crate) struct ProfileModel {
     pub otp: Option<String>,
     /// The TOTP seed, so endorse makes the code itself.
     pub seed: Option<String>,
+    /// Certum's OAuth client, or (azure) the service principal's.
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub card: Option<String>,
-    /// Certum's service; only changed for testing.
+    /// Certum's service, only changed for testing; or (azure) the
+    /// account's regional endpoint.
     pub endpoint: Option<String>,
+
+    // provider = "azure"
+    pub account: Option<String>,
+    pub certificate_profile: Option<String>,
+    pub tenant_id: Option<String>,
     /// `login` (each run) or `cache` (keep the token in the OS keystore).
     pub session: Option<String>,
 }

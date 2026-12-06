@@ -1,6 +1,6 @@
 # endorse
 
-Sign Windows binaries and other files from Linux, macOS or Windows, with the key wherever it lives: a file, a PKCS#11 token (tested with a YubiKey 4), or a cloud service such as Certum SimplySign.
+Sign Windows binaries and other files from Linux, macOS or Windows, with the key wherever it lives: a file, a PKCS#11 token (tested with a YubiKey 4), or a cloud service (Certum SimplySign, Azure Artifact Signing).
 
 Work in progress. It can sign PE files (EXE, DLL, SYS, ...) and Windows Installer files (MSI, MSP, MST) with an RSA, P-256 or P-384 key from a PEM or PFX file or a PKCS#11 token, with an RFC 3161 timestamp. The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
 
@@ -152,13 +152,39 @@ Tools such as Velopack run the signing command several times per build, seconds 
 
 Where there's no keystore, nothing is kept and every run logs in. `endorse logout` deletes the saved session at once. A session Certum refuses (revoked, or ended early) is replaced by a new login. The keystore entry holds the token, its expiry and the card number, under a name derived from the endpoint, e-mail and client ID.
 
+### Azure Artifact Signing
+
+```toml
+[profiles.azure]
+provider            = "azure"
+endpoint            = "https://eus.codesigning.azure.net"  # your account's region
+account             = "contoso"
+certificate_profile = "public-trust"
+tenant_id           = "${env.AZURE_TENANT_ID}"
+client_id           = "${env.AZURE_CLIENT_ID}"
+client_secret       = "${input.secret}"
+
+[profiles.azure.inputs.secret]
+env = "AZURE_CLIENT_SECRET"
+secret = true
+```
+
+endorse signs as a service principal: an app registration in Entra ID with a client secret, given the Artifact Signing Certificate Profile Signer role on the account or the certificate profile. It gets a token from Entra ID, fetches the profile's certificate chain, and sends only the hash to be signed. The secret goes only to Entra ID and the token only to the endpoint.
+
+Things to know:
+
+- The endpoint must be in the account's region, or signing fails.
+- Microsoft renews the certificate every few days, so the chain is fetched on every run. If it's renewed during a run, the signature is refused and you sign again.
+- Because the certificates are so short-lived, signatures from this provider must be timestamped; `timestamp = false` is an error.
+- Not yet tried against the real service.
+
 ### Agent
 
 `endorse agent` keeps a profile's key open in the background, as ssh-agent does, so a PIN, password or Certum code is given once rather than on every run. It works with any provider.
 
 ```toml
 [profiles.release]
-provider = "pkcs11"            # or file, or certum
+provider = "pkcs11"            # or file, certum, azure
 session  = "agent"
 # ...
 ```
@@ -172,7 +198,7 @@ endorse agent stop
 
 The first `endorse sign` with the profile starts an agent if none is running. Finding it empty, that run gathers the profile's inputs (at its terminal, or from the environment or `--input`) and hands them to the agent, which opens the key and keeps it; this is the only login. Later runs send hashes to the agent and get signatures back, each checked against the certificate as usual. Runs that arrive while it's logging in wait, and don't log in themselves.
 
-`endorse agent start` logs in through the agent ahead of time, which suits tools that hide prompts, such as Velopack: run it at a terminal before the build. The agent stops on `endorse agent stop` or after 15 minutes with nothing to do (`agent start --idle 30s`, `2h`, …; an agent `sign` starts uses 15 minutes). When a Certum login ends, the agent holds nothing again and the next run logs in through it. Nothing is written to disk.
+`endorse agent start` logs in through the agent ahead of time, which suits tools that hide prompts, such as Velopack: run it at a terminal before the build. The agent stops on `endorse agent stop` or after 15 minutes with nothing to do (`agent start --idle 30s`, `2h`, …; an agent `sign` starts uses 15 minutes). When a Certum or Azure login ends, the agent holds nothing again and the next run logs in through it. Nothing is written to disk.
 
 It listens on a Unix socket in a folder only you can open: `$XDG_RUNTIME_DIR/endorse` or `~/.cache/endorse/agents` on Linux, `$TMPDIR` on macOS, `%LOCALAPPDATA%\endorse\agents` on Windows (10 version 1803 or later), or `ENDORSE_AGENT_DIR`. Socket paths are limited to 107 characters, so keep that folder short. There's one agent per configuration file and profile.
 
@@ -182,7 +208,7 @@ It listens on a Unix socket in a folder only you can open: `$XDG_RUNTIME_DIR/end
 mise run check
 ```
 
-Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files (64-bit and 32-bit PE files, and an MSI), and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). MSI hashes are checked against signtool's for the same file, and a change to a stream after signing must be caught. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign, including MSIs with nested storages and an MSI signed by signtool that endorse then timestamps. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
+Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files (64-bit and 32-bit PE files, and an MSI), and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). MSI hashes are checked against signtool's for the same file, and a change to a stream after signing must be caught. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign, including MSIs with nested storages and an MSI signed by signtool that endorse then timestamps. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. Azure Artifact Signing is tested the same way, against a fake Entra token endpoint and signing service, including slow and failed operations, a refused secret, a missing role, and a certificate renewed mid-run. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
 
 The SoftHSM tests run only when `ENDORSE_TEST_SOFTHSM_MODULE` names SoftHSM's library. They need `softhsm2-util` and OpenSC's `pkcs11-tool`, which Debian and Ubuntu package (there's no current SoftHSM for Windows; WSL works). Each test builds its own token, and signing through it must give the same bytes as signing with the same key from PEM:
 
@@ -192,7 +218,7 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 
 ## Layout
 
-- `crates/endorse-core`: key sources (file, PKCS#11, Certum), hashing (behind a backend trait; RustCrypto by default), signature building and timestamps. No network or config code: the Certum protocol is here, but the caller supplies the HTTP client.
+- `crates/endorse-core`: key sources (file, PKCS#11, Certum, Azure), hashing (behind a backend trait; RustCrypto by default), signature building and timestamps. No network or config code: the Certum and Azure protocols are here, but the caller supplies the HTTP client.
 - `crates/endorse-config`: finding, reading and resolving `endorse.toml`.
 - `crates/endorse`: the command-line tool, including HTTP and terminal prompts.
 
@@ -203,4 +229,6 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 3. ~~PKCS#11 and EC keys, tested against SoftHSM and a YubiKey 4.~~
 4. ~~Certum SimplySign login and signing, tested against a fake service and live, with sessions shared between runs (cache or agent)~~.
 5. A PKCS#11 module backed by any key source, so other tools can use it.
-6. ~~MSI~~, checked against signtool, then CNG and other cloud services as needed.
+6. ~~MSI~~, checked against signtool.
+7. Azure Artifact Signing: service principal login done and tested against a fake service; next, GitHub Actions OIDC and a live run.
+8. CNG and other cloud services as needed.

@@ -9,6 +9,8 @@
 pub mod aia;
 pub mod asn1;
 pub mod authenticode;
+#[cfg(feature = "azure")]
+pub mod azure;
 pub mod backend;
 #[cfg(feature = "certum")]
 pub mod certum;
@@ -27,6 +29,8 @@ pub mod pkcs11;
 pub mod timestamp;
 #[cfg(feature = "certum")]
 pub mod totp;
+#[cfg(any(feature = "azure", feature = "certum"))]
+pub mod web;
 
 use std::io::Read;
 use std::path::Path;
