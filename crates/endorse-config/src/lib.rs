@@ -396,6 +396,7 @@ pub enum Provider {
 /// `auth` values for the azure provider.
 const CLIENT_SECRET: &str = "client-secret";
 const AZURE_CLI: &str = "azure-cli";
+const GITHUB_OIDC: &str = "github-oidc";
 
 /// How an Azure profile gets its token.
 #[derive(Debug)]
@@ -409,6 +410,12 @@ pub enum AzureLogin {
     /// `auth = "azure-cli"`: whoever ran `az login`, in `tenant_id` if
     /// given, else the CLI's current tenant.
     AzureCli { tenant_id: Option<String> },
+    /// `auth = "github-oidc"`: an app registration that trusts this
+    /// GitHub Actions workflow, which proves itself with its ID token.
+    GitHubOidc {
+        tenant_id: String,
+        client_id: String,
+    },
 }
 
 /// Which setting gives a Certum login its one-time code.
@@ -695,15 +702,14 @@ impl<'a> Profile<'a> {
                 }
             }
             "azure" => {
-                let cli = match m.auth.as_deref() {
-                    None | Some(CLIENT_SECRET) => false,
-                    Some(AZURE_CLI) => true,
-                    Some(other) => {
-                        return Err(self.error(format!(
-                            "`auth` is \"{other}\"; use \"{CLIENT_SECRET}\" (the default) or \"{AZURE_CLI}\""
-                        )));
-                    }
-                };
+                let auth = m.auth.as_deref().unwrap_or(CLIENT_SECRET);
+                if ![CLIENT_SECRET, AZURE_CLI, GITHUB_OIDC].contains(&auth) {
+                    return Err(self.error(format!(
+                        "`auth` is \"{auth}\"; use \"{CLIENT_SECRET}\" (the default), \
+                         \"{AZURE_CLI}\" or \"{GITHUB_OIDC}\""
+                    )));
+                }
+                let cli = auth == AZURE_CLI;
                 let mut needed = vec![
                     ("endpoint", m.endpoint.is_none()),
                     ("account", m.account.is_none()),
@@ -713,8 +719,16 @@ impl<'a> Profile<'a> {
                     needed.extend([
                         ("tenant_id", m.tenant_id.is_none()),
                         ("client_id", m.client_id.is_none()),
-                        ("client_secret", m.client_secret.is_none()),
                     ]);
+                }
+                if auth == CLIENT_SECRET {
+                    needed.push(("client_secret", m.client_secret.is_none()));
+                }
+                if auth == GITHUB_OIDC && m.client_secret.is_some() {
+                    return Err(self.error(format!(
+                        "`client_secret` isn't used with `auth = \"{GITHUB_OIDC}\"`, \
+                         where the workflow's GitHub token stands in for it"
+                    )));
                 }
                 let missing: Vec<&str> = needed
                     .into_iter()
@@ -1031,16 +1045,19 @@ impl<'a> Profile<'a> {
                             .unwrap_or_else(|| unreachable!("checked: {setting}"));
                         values.expand(setting, v)
                     };
-                let login = if m.auth.as_deref() == Some(AZURE_CLI) {
-                    AzureLogin::AzureCli {
+                let login = match m.auth.as_deref() {
+                    Some(AZURE_CLI) => AzureLogin::AzureCli {
                         tenant_id: text("tenant_id", &m.tenant_id)?,
-                    }
-                } else {
-                    AzureLogin::ClientSecret {
+                    },
+                    Some(GITHUB_OIDC) => AzureLogin::GitHubOidc {
+                        tenant_id: required("tenant_id", &m.tenant_id)?.to_string(),
+                        client_id: required("client_id", &m.client_id)?.to_string(),
+                    },
+                    _ => AzureLogin::ClientSecret {
                         tenant_id: required("tenant_id", &m.tenant_id)?.to_string(),
                         client_id: required("client_id", &m.client_id)?.to_string(),
                         client_secret: required("client_secret", &m.client_secret)?,
-                    }
+                    },
                 };
                 Provider::Azure {
                     endpoint: required("endpoint", &m.endpoint)?.to_string(),

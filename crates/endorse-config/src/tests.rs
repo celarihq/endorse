@@ -785,6 +785,26 @@ fn azure_profiles_resolve() {
         r.provider
     );
 
+    // In GitHub Actions, the app's IDs without a secret.
+    let oidc = config(
+        "[profiles.gh]\nprovider = \"azure\"\nauth = \"github-oidc\"\n\
+         endpoint = \"https://eus.codesigning.azure.net\"\naccount = \"a\"\ncertificate_profile = \"p\"\n\
+         tenant_id = \"t\"\nclient_id = \"c\"\n",
+    )
+    .unwrap();
+    let r = oidc.profile(None).unwrap().resolve(&env).unwrap();
+    let Provider::Azure {
+        login: AzureLogin::GitHubOidc {
+            tenant_id,
+            client_id,
+        },
+        ..
+    } = &r.provider
+    else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!((tenant_id.as_str(), client_id.as_str()), ("t", "c"));
+
     // With nothing set, every missing value is named at once.
     let empty = Fake::new(&[]);
     let var = |n: &str| empty.var(n);
@@ -841,6 +861,17 @@ fn azure_mistakes() {
         (
             format!("{full}auth = \"managed\"\n"),
             "`auth` is \"managed\"",
+        ),
+        (
+            format!("{full}auth = \"github-oidc\"\n"),
+            "`client_secret` isn't used with `auth = \"github-oidc\"`",
+        ),
+        (
+            format!(
+                "{base}auth = \"github-oidc\"\nendpoint = \"https://e.test\"\naccount = \"a\"\n\
+                 certificate_profile = \"p\"\n"
+            ),
+            "needs `tenant_id`, `client_id`",
         ),
         (
             "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nauth = \"azure-cli\"\n".to_string(),

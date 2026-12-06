@@ -463,6 +463,28 @@ fn open_provider(
                     client_id: client_id.clone(),
                     secret: client_secret.clone(),
                 },
+                AzureLogin::GitHubOidc {
+                    tenant_id,
+                    client_id,
+                } => {
+                    let (Some(request_url), Some(request_token)) = (
+                        process_var("ACTIONS_ID_TOKEN_REQUEST_URL"),
+                        process_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+                    ) else {
+                        return Err(
+                            "`auth = \"github-oidc\"` works only in a GitHub Actions job with \
+                             `permissions: id-token: write`; ACTIONS_ID_TOKEN_REQUEST_URL and \
+                             ACTIONS_ID_TOKEN_REQUEST_TOKEN aren't set"
+                                .into(),
+                        );
+                    };
+                    Credential::GitHubActions {
+                        tenant_id: tenant_id.clone(),
+                        client_id: client_id.clone(),
+                        request_url,
+                        request_token: Zeroizing::new(request_token),
+                    }
+                }
                 AzureLogin::AzureCli { tenant_id } => {
                     let (token, expires_at) = azure_cli::token(tenant_id.as_deref())?;
                     Credential::AccessToken { token, expires_at }

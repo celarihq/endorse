@@ -2,7 +2,9 @@
 //! keys stay in Microsoft's HSMs.
 //!
 //! 1. Get an access token from Microsoft Entra ID for the code signing
-//!    service, as a service principal with a client secret.
+//!    service: as a service principal with a client secret, or with a
+//!    GitHub Actions ID token in place of the secret; or take one the
+//!    caller got elsewhere (from the Azure CLI, say).
 //! 2. Fetch the certificate profile's chain. Microsoft renews the signing
 //!    certificate every few days, so it's fetched on every run.
 //! 3. For each signature, send the digest. Signing is a long-running
@@ -10,7 +12,8 @@
 //!
 //! Only the digest leaves the machine. HTTP goes through
 //! [`Web`](crate::web::Web), which the caller provides; every request goes
-//! to the configured endpoint or the Entra authority, nowhere else.
+//! to the configured endpoint, the Entra authority, or (for GitHub Actions)
+//! the runner's ID token URL, nowhere else.
 
 use std::time::Duration;
 
@@ -32,6 +35,9 @@ const API_VERSION: &str = "2024-06-15";
 const SCOPE: &str = "https://codesigning.azure.net/.default";
 /// The resource tokens are for, as tools such as the Azure CLI name it.
 pub const RESOURCE: &str = "https://codesigning.azure.net";
+/// The audience Entra ID expects on another identity provider's token.
+const GITHUB_AUDIENCE: &str = "api://AzureADTokenExchange";
+const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 /// Polls of one signing operation before giving up.
 const MAX_POLLS: usize = 300;
 /// The wait between polls when the service doesn't give one.
@@ -52,6 +58,16 @@ pub enum Credential {
         tenant_id: String,
         client_id: String,
         secret: Zeroizing<String>,
+    },
+    /// An app registration with a federated credential for GitHub Actions:
+    /// the workflow's ID token proves who's asking, so there's no secret.
+    /// The request URL and token are the runner's
+    /// `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`.
+    GitHubActions {
+        tenant_id: String,
+        client_id: String,
+        request_url: String,
+        request_token: Zeroizing<String>,
     },
     /// A token for [`RESOURCE`] got some other way, such as from
     /// the Azure CLI, and when it ends (seconds since 1970).
@@ -118,6 +134,22 @@ impl<W: Web> AzureKey<W> {
             } => {
                 let (token, lifetime) =
                     client_secret_token(&web, &authority, tenant_id, client_id, secret)?;
+                (token, now() + lifetime)
+            }
+            Credential::GitHubActions {
+                tenant_id,
+                client_id,
+                request_url,
+                request_token,
+            } => {
+                let (token, lifetime) = github_actions_token(
+                    &web,
+                    &authority,
+                    tenant_id,
+                    client_id,
+                    request_url,
+                    request_token,
+                )?;
                 (token, now() + lifetime)
             }
             Credential::AccessToken { token, expires_at } => {
@@ -335,14 +367,30 @@ fn client_secret_token(
     client_id: &str,
     secret: &str,
 ) -> Result<(Zeroizing<String>, u64), Error> {
+    entra_token(
+        web,
+        authority,
+        tenant_id,
+        client_id,
+        &[("client_secret", secret)],
+    )
+}
+
+/// The client credentials grant, with `proof` (a secret, or a signed
+/// assertion) showing the app is who it says.
+fn entra_token(
+    web: &impl Web,
+    authority: &str,
+    tenant_id: &str,
+    client_id: &str,
+    proof: &[(&str, &str)],
+) -> Result<(Zeroizing<String>, u64), Error> {
     let tenant = name(tenant_id, "tenant ID")?;
     let client_id = name(client_id, "client ID")?;
-    let form = form_encode(&[
-        ("client_id", client_id),
-        ("client_secret", secret),
-        ("scope", SCOPE),
-        ("grant_type", "client_credentials"),
-    ]);
+    let mut fields = vec![("client_id", client_id)];
+    fields.extend_from_slice(proof);
+    fields.extend([("scope", SCOPE), ("grant_type", "client_credentials")]);
+    let form = form_encode(&fields);
     let request = Request {
         method: Method::Post,
         url: Zeroizing::new(format!("{authority}/{tenant}/oauth2/v2.0/token")),
@@ -359,6 +407,66 @@ fn client_secret_token(
         .send(&request)
         .map_err(|e| provider_err(format!("can't reach {authority}: {e}")))?;
     token_from(&response)
+}
+
+/// A token from Entra ID for an app that trusts GitHub Actions (a
+/// federated credential): GitHub's ID token for this workflow run, with
+/// Entra's audience, stands in for a client secret.
+fn github_actions_token(
+    web: &impl Web,
+    authority: &str,
+    tenant_id: &str,
+    client_id: &str,
+    request_url: &str,
+    request_token: &str,
+) -> Result<(Zeroizing<String>, u64), Error> {
+    let github_err = |msg: String| provider_err(format!("GitHub Actions' ID token: {msg}"));
+    if !request_url.starts_with("https://") || request_token.is_empty() {
+        return Err(github_err(
+            "ACTIONS_ID_TOKEN_REQUEST_URL or ACTIONS_ID_TOKEN_REQUEST_TOKEN isn't usable".into(),
+        ));
+    }
+    let separator = if request_url.contains('?') { '&' } else { '?' };
+    let url = format!(
+        "{request_url}{separator}{}",
+        form_encode(&[("audience", GITHUB_AUDIENCE)]).as_str()
+    );
+    let request = Request {
+        method: Method::Get,
+        url: Zeroizing::new(url),
+        headers: vec![
+            (
+                "Authorization",
+                Zeroizing::new(format!("bearer {request_token}")),
+            ),
+            ("Accept", Zeroizing::new("application/json".into())),
+        ],
+        body: Zeroizing::new(Vec::new()),
+    };
+    let response = web
+        .send(&request)
+        .map_err(|e| github_err(format!("can't reach GitHub: {e}")))?;
+    if response.status != 200 {
+        return Err(github_err(format!("HTTP {}", response.status)));
+    }
+    let json: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| github_err("the reply isn't JSON".into()))?;
+    let jwt = json
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| Zeroizing::new(v.to_string()))
+        .ok_or_else(|| github_err("the reply has no token".into()))?;
+    entra_token(
+        web,
+        authority,
+        tenant_id,
+        client_id,
+        &[
+            ("client_assertion_type", JWT_BEARER),
+            ("client_assertion", &jwt),
+        ],
+    )
 }
 
 /// The access token and its lifetime from a token endpoint's reply, or

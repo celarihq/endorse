@@ -57,6 +57,8 @@ impl Project {
             "CERTUM_CLIENT_SECRET",
             "ENDORSE_AGENT_DIR",
             "CI",
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
         ] {
             cmd.env_remove(var);
         }
@@ -290,6 +292,31 @@ fn a_certum_profile_in_ci_names_what_is_missing() {
     ] {
         assert!(err.contains(var), "{var} in: {err}");
     }
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn github_oidc_outside_actions_says_what_it_needs() {
+    let p = Project::new(
+        "azure-oidc",
+        r#"
+[profiles.azure]
+provider = "azure"
+auth = "github-oidc"
+endpoint = "https://eus.codesigning.azure.net"
+account = "a"
+certificate_profile = "p"
+tenant_id = "t"
+client_id = "c"
+"#,
+    );
+    let out = p.run(&["sign", "--no-preflight", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("id-token: write") && err.contains("ACTIONS_ID_TOKEN_REQUEST_URL"),
+        "{err}"
+    );
     assert!(!p.is_signed());
 }
 

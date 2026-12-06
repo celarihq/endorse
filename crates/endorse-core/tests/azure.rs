@@ -31,6 +31,9 @@ const SECRET: &str = "s3cret~value";
 const TOKEN: &str = "eyJ0eXAi.token";
 const PROFILE_PATH: &str = "/codesigningaccounts/acct/certificateprofiles/prof";
 const API: &str = "api-version=2024-06-15";
+const GITHUB: &str = "https://pipelines.github.test/oidc/token?api-version=2.0";
+const RUNNER_TOKEN: &str = "runner-token";
+const GITHUB_JWT: &str = "eyJhbGciOi.github.jwt";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fault {
@@ -175,7 +178,22 @@ impl Fake {
         };
         assert_eq!(get("grant_type"), Some("client_credentials"));
         assert_eq!(get("scope"), Some("https://codesigning.azure.net/.default"));
-        if get("client_id") != Some(CLIENT_ID) || get("client_secret") != Some(SECRET) {
+        if get("client_assertion").is_some() {
+            assert_eq!(
+                get("client_assertion_type"),
+                Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+            );
+            assert_eq!(get("client_secret"), None);
+            if get("client_id") != Some(CLIENT_ID) || get("client_assertion") != Some(GITHUB_JWT) {
+                return json_response(
+                    400,
+                    json!({
+                        "error": "invalid_request",
+                        "error_description": "AADSTS70021: No matching federated identity record found for presented assertion.\r\nTrace ID: 9",
+                    }),
+                );
+            }
+        } else if get("client_id") != Some(CLIENT_ID) || get("client_secret") != Some(SECRET) {
             return json_response(
                 401,
                 json!({
@@ -286,6 +304,20 @@ impl Web for Fake {
         });
         if url == format!("{AUTHORITY}/{TENANT}/oauth2/v2.0/token") {
             return Ok(self.token(request));
+        }
+        if url.starts_with(GITHUB) {
+            assert_eq!(request.method, Method::Get);
+            assert_eq!(
+                url,
+                format!("{GITHUB}&audience=api%3A%2F%2FAzureADTokenExchange")
+            );
+            return Ok(
+                if header(request, "Authorization") == Some(&format!("bearer {RUNNER_TOKEN}")) {
+                    json_response(200, json!({"count": 1, "value": GITHUB_JWT}))
+                } else {
+                    json_response(401, json!({"message": "Bad credentials"}))
+                },
+            );
         }
         let Some(rest) = url.strip_prefix(&format!("{ENDPOINT}{PROFILE_PATH}")) else {
             return Ok(json_response(
@@ -527,6 +559,75 @@ fn signs_with_a_token_from_elsewhere() {
         err.contains("HTTP 401") && err.contains("token was refused"),
         "{err}"
     );
+}
+
+fn github_options(request_token: &str) -> AzureOptions {
+    let mut o = options();
+    o.credential = Credential::GitHubActions {
+        tenant_id: TENANT.into(),
+        client_id: CLIENT_ID.into(),
+        request_url: GITHUB.into(),
+        request_token: Zeroizing::new(request_token.into()),
+    };
+    o
+}
+
+#[test]
+fn signs_with_github_actions_oidc() {
+    let fake = Fake::new();
+    let key = open(&fake, &github_options(RUNNER_TOKEN)).unwrap();
+    let digest = [1u8; 32];
+    assert_eq!(
+        key.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
+        test_key()
+            .sign_digest(DigestAlgorithm::Sha256, &digest)
+            .unwrap()
+    );
+    // The runner's token went only to GitHub, GitHub's token only to
+    // Entra, and Entra's only to the signing service.
+    for l in fake.log.borrow().iter() {
+        let body = String::from_utf8_lossy(&l.body);
+        let auth = l.authorization.as_deref().unwrap_or("");
+        if l.url.starts_with(GITHUB) {
+            assert_eq!(auth, format!("bearer {RUNNER_TOKEN}"));
+        } else if l.url.starts_with(AUTHORITY) {
+            assert!(auth.is_empty() && body.contains("github.jwt"), "{body}");
+        } else {
+            assert!(l.url.starts_with(ENDPOINT), "{}", l.url);
+            assert_eq!(auth, format!("Bearer {TOKEN}"));
+        }
+        assert!(
+            !body.contains(RUNNER_TOKEN) && !l.url.contains(RUNNER_TOKEN),
+            "{}",
+            l.url
+        );
+    }
+}
+
+#[test]
+fn github_oidc_failures_are_explained() {
+    let err = open(&Fake::new(), &github_options("wrong"))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("GitHub Actions' ID token: HTTP 401"), "{err}");
+
+    // An app without a federated credential for this repository and branch.
+    let mut other_app = github_options(RUNNER_TOKEN);
+    if let Credential::GitHubActions { client_id, .. } = &mut other_app.credential {
+        *client_id = "other-app".into();
+    }
+    let err = open(&Fake::new(), &other_app).err().unwrap().to_string();
+    assert!(err.contains("AADSTS70021"), "{err}");
+
+    let mut no_vars = github_options("");
+    if let Credential::GitHubActions { request_url, .. } = &mut no_vars.credential {
+        *request_url = String::new();
+    }
+    let fake = Fake::new();
+    let err = open(&fake, &no_vars).err().unwrap().to_string();
+    assert!(err.contains("ACTIONS_ID_TOKEN_REQUEST_URL"), "{err}");
+    assert!(fake.log.borrow().is_empty());
 }
 
 #[test]
