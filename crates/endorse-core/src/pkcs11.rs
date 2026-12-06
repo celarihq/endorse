@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::error::{Error as CkError, RvError};
@@ -299,7 +300,10 @@ pub struct Pkcs11Key {
     key: ObjectHandle,
     algorithm: KeyAlgorithm,
     chain: Vec<Certificate>,
-    always_authenticate: bool,
+    /// The key wants the PIN for every signature. Set from the token's
+    /// CKA_ALWAYS_AUTHENTICATE, or once a signature is refused for want of
+    /// it: a YubiKey 4's module doesn't report a PIN policy set at import.
+    always_authenticate: AtomicBool,
     pin: Option<AuthPin>,
 }
 
@@ -307,7 +311,10 @@ impl std::fmt::Debug for Pkcs11Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pkcs11Key")
             .field("certificates", &self.chain.len())
-            .field("always_authenticate", &self.always_authenticate)
+            .field(
+                "always_authenticate",
+                &self.always_authenticate.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -317,10 +324,14 @@ impl Pkcs11Key {
     /// certificate.
     pub fn open(options: &Pkcs11Options) -> Result<Self, Error> {
         let module = Pkcs11::new(&options.module).map_err(|e| {
-            key_err(format!(
-                "loading the PKCS#11 module {}: {e}",
-                options.module.display()
-            ))
+            let hint = if !options.module.is_file() {
+                " (there's no such file)"
+            } else if cfg!(windows) {
+                " (a DLL it needs may be missing, or it may be 32-bit)"
+            } else {
+                ""
+            };
+            key_err(format!("loading the PKCS#11 module: {e}{hint}"))
         })?;
         match module.initialize(CInitializeArgs::new(CInitializeFlags::OS_LOCKING_OK)) {
             Ok(()) | Err(CkError::Pkcs11(RvError::CryptokiAlreadyInitialized, _)) => {}
@@ -496,7 +507,7 @@ impl Pkcs11Key {
             key: key_handles[index],
             algorithm,
             chain,
-            always_authenticate: always[index],
+            always_authenticate: AtomicBool::new(always[index]),
             pin,
         })
     }
@@ -544,14 +555,10 @@ impl KeySource for Pkcs11Key {
         let session = guard
             .as_ref()
             .ok_or_else(|| Error::Provider("the token session is closed".into()))?;
-        let raw = if self.always_authenticate {
-            // Keys that want the PIN for every signature (YubiKey's
-            // signature slot): the login has to come between starting and
-            // finishing the signature, which cryptoki only allows through
-            // its multi-part calls.
-            let pin = self.pin.as_ref().ok_or_else(|| {
-                key_err("this key needs the PIN for every signature; give the PIN")
-            })?;
+        // Keys that want the PIN for every signature: the login has to
+        // come between starting and finishing the signature, which cryptoki
+        // only allows through its multi-part calls.
+        let with_pin_each_time = |pin: &AuthPin| -> Result<Vec<u8>, Error> {
             session
                 .sign_init(&mechanism, self.key)
                 .map_err(ck("starting a signature"))?;
@@ -561,11 +568,25 @@ impl KeySource for Pkcs11Key {
             session
                 .sign_update(&data)
                 .map_err(ck("signing on the token"))?;
-            session.sign_final().map_err(ck("signing on the token"))?
+            session.sign_final().map_err(ck("signing on the token"))
+        };
+        let raw = if self.always_authenticate.load(Ordering::Relaxed) {
+            let pin = self.pin.as_ref().ok_or_else(|| {
+                key_err("this key needs the PIN for every signature; give the PIN")
+            })?;
+            with_pin_each_time(pin)?
         } else {
-            session
-                .sign(&mechanism, self.key, &data)
-                .map_err(ck("signing on the token"))?
+            match session.sign(&mechanism, self.key, &data) {
+                Ok(raw) => raw,
+                // The token didn't say so, but the key wants the PIN again
+                // (a YubiKey 4 slot imported with PIN policy "always"):
+                // give it for this signature and from now on.
+                Err(CkError::Pkcs11(RvError::UserNotLoggedIn, _)) if self.pin.is_some() => {
+                    self.always_authenticate.store(true, Ordering::Relaxed);
+                    with_pin_each_time(self.pin.as_ref().expect("checked"))?
+                }
+                Err(e) => return Err(ck("signing on the token")(e)),
+            }
         };
         ecdsa_to_der(self.algorithm, raw)
     }

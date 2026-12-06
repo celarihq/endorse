@@ -312,14 +312,32 @@ fn open_provider(
             pin,
             env,
         } => {
-            for (name, value) in env {
+            #[cfg_attr(not(windows), allow(unused_mut))]
+            let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = env
+                .iter()
+                .map(|(name, value)| (name.into(), value.as_str().into()))
+                .collect();
+            // Windows looks for the DLLs a module needs (Yubico's needs
+            // libykpiv.dll and OpenSSL beside it) in endorse's folder and on
+            // PATH, not the module's folder; so that folder goes first on PATH.
+            #[cfg(windows)]
+            if let Some(dir) = module.parent().filter(|d| !d.as_os_str().is_empty()) {
+                let mut paths = vec![dir.to_path_buf()];
+                if let Some(old) = std::env::var_os("PATH") {
+                    paths.extend(std::env::split_paths(&old));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    vars.push(("PATH".into(), joined));
+                }
+            }
+            for (name, value) in vars {
                 // SAFETY: set_var races with other threads reading the
-                // environment. This runs on the main thread before any
-                // other thread exists: before the module is loaded, and
-                // endorse starts none of its own.
+                // environment. This runs on the main thread before the
+                // module is loaded. endorse's only other thread, an agent's
+                // idle watchdog, never reads the environment.
                 #[allow(unsafe_code)]
                 unsafe {
-                    std::env::set_var(name, value.as_str());
+                    std::env::set_var(name, value);
                 }
             }
             let options = Pkcs11Options {

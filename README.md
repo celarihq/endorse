@@ -92,7 +92,9 @@ prompt = "YubiKey PIN"
 secret = true
 ```
 
-The token's module is loaded at runtime, so nothing extra is needed to build endorse. The file is hashed here and only the hash goes to the token: RSA keys sign it with `CKM_RSA_PKCS`, P-256 and P-384 keys with `CKM_ECDSA`. A `key` label can name the key or its certificate (YubiKey labels them differently). The certificate comes from the token by ID, or from `cert` by matching public key (the RSA modulus, or the EC point from the token's public key object). Keys that need the PIN before every signature, such as YubiKey's signature slot, get it each time.
+The token's module is loaded at runtime, so nothing extra is needed to build endorse. The file is hashed here and only the hash goes to the token: RSA keys sign it with `CKM_RSA_PKCS`, P-256 and P-384 keys with `CKM_ECDSA`. A `key` label can name the key or its certificate (YubiKey labels them differently). The certificate comes from the token by ID, or from `cert` by matching public key (the RSA modulus, or the EC point from the token's public key object). Keys that need the PIN before every signature, such as YubiKey's signature slot, get it each time from the one PIN given, including keys whose module doesn't say so (a YubiKey 4 slot imported with PIN policy "always"). On Windows, the module's own folder is searched for the DLLs it needs.
+
+Tried on a YubiKey 4 through Yubico's `libykcs11`: an RSA key signs the same bytes as the same key from PEM, and a P-256 key with PIN policy "always" signs several files from one PIN. OpenSC's module shows a YubiKey's retired slots (82 to 95) only when the card has a Key History object, which `ykman` doesn't write, so use Yubico's module for those.
 
 ### Certum SimplySign
 
