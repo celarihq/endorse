@@ -1,6 +1,6 @@
 # endorse
 
-Sign Windows binaries and other files from Linux, macOS or Windows, with the key wherever it lives: a file, a PKCS#11 token (YubiKey, Nitrokey, pico-hsm, SafeNet, Certum cards), or a cloud service such as Certum SimplySign.
+Sign Windows binaries and other files from Linux, macOS or Windows, with the key wherever it lives: a file, a PKCS#11 token (tested with a YubiKey 4), or a cloud service such as Certum SimplySign.
 
 Work in progress. It can sign PE files (EXE, DLL, SYS, ...) and Windows Installer files (MSI, MSP, MST) with an RSA, P-256 or P-384 key from a PEM or PFX file or a PKCS#11 token, with an RFC 3161 timestamp. The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
 
@@ -187,7 +187,7 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 
 1. ~~PE Authenticode with a file key (PFX or PEM), checked against `signtool`, with RFC 3161 timestamps.~~
 2. ~~Profiles in a TOML file, with inputs that come from flags, environment variables or a prompt.~~
-3. ~~PKCS#11 and EC keys, tested against SoftHSM and a YubiKey 4~~; other tokens still to try.
+3. ~~PKCS#11 and EC keys, tested against SoftHSM and a YubiKey 4.~~
 4. ~~Certum SimplySign login and signing, tested against a fake service and live, with sessions shared between runs (cache or agent)~~.
 5. A PKCS#11 module backed by any key source, so other tools can use it.
 6. ~~MSI~~, checked against signtool, then CNG and other cloud services as needed.
