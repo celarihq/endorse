@@ -20,7 +20,7 @@ impl Project {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("keys")).unwrap();
         fs::create_dir_all(dir.join("build").join("out")).unwrap();
-        for f in ["leaf-aes.pfx", "leaf.key", "chain.pem"] {
+        for f in ["leaf-aes.pfx", "leaf.key", "leaf.pem", "chain.pem"] {
             fs::copy(Path::new(FIXTURES).join(f), dir.join("keys").join(f)).unwrap();
         }
         fs::copy(
@@ -308,4 +308,44 @@ fn an_unreachable_certum_fails_without_touching_the_file() {
         "{err}"
     );
     assert!(!p.is_signed());
+}
+
+#[test]
+fn a_certificate_alone_gets_a_warning_unless_aia_is_off() {
+    // The test leaf has no AIA link, so there's nothing to fetch and no
+    // network is used; endorse says the intermediates may be missing.
+    let p = Project::new("aia", "");
+    fs::remove_file(p.0.join("endorse.toml")).unwrap();
+    let key = p.0.join("keys").join("leaf.key");
+    let leaf = p.0.join("keys").join("leaf.pem");
+    let args = |extra: &[&'static str]| {
+        let mut a = vec![
+            "sign".to_string(),
+            "--no-timestamp".into(),
+            "--key".into(),
+            key.to_str().unwrap().into(),
+            "--cert".into(),
+            leaf.to_str().unwrap().into(),
+        ];
+        a.extend(extra.iter().map(|s| s.to_string()));
+        a.push("app.exe".into());
+        a
+    };
+    let run = |a: Vec<String>| {
+        let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+        p.run(&refs, &[])
+    };
+    let out = run(args(&[]));
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("warning: the signature may lack intermediate certificates")
+            && err.contains("names no URL"),
+        "{err}"
+    );
+    assert!(p.is_signed());
+
+    let out = run(args(&["--no-aia"]));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
 }

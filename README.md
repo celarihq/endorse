@@ -17,6 +17,7 @@ ENDORSE_KEY_PASSWORD=... endorse sign --key signer.pfx --digest sha384 -o signed
 - `--description` and `--url` set what Windows shows for the program, as signtool's `/d` and `/du` do.
 - Files are signed in place unless `-o` is given. An existing signature is replaced.
 - Signatures are timestamped. Without `--timestamp-url` the servers are Certum's, DigiCert's and Sectigo's, tried in that order; with it (repeatable), only those named. `--timestamp-digest` picks the request's digest (signtool's `/td`); `--no-timestamp` leaves the timestamp out.
+- Missing intermediates are fetched (below); `--no-aia` turns that off.
 - `-v` says what was done for each file and which server stamped it.
 
 ```sh
@@ -29,6 +30,8 @@ endorse timestamp app.exe     # later, without the key
 The file is read once, in one streaming pass that produces both the Authenticode hash and the PE checksum. Nothing is written until the signature has been made and checked against the certificate; the signed file is then built beside the target and renamed over it, so a failure leaves the original as it was.
 
 Timestamp servers are reached over plain HTTP, as usual: the token is signed by the server, so it can't be changed in transit. endorse checks that the reply covers its signature and nonce and that the token's signature verifies against the server's certificate; whether that certificate is trusted is for Windows to decide. HTTPS servers work too; their certificates are checked against the operating system's trust store.
+
+A signature should carry the certificates between the signing certificate and the root, or Windows may not trust it offline. When the key comes with only its own certificate (Certum sends just that, and tokens may hold no intermediates), endorse downloads the missing ones from the certificate's Authority Information Access (AIA) link, as Windows does. A download is used only if it really issued the certificate below it: the names match, it's a CA, and its key verifies that certificate's signature. The root is left out, as signtool leaves it out. When intermediates are given (`--cert`, `cert` in a profile, or from the key file or token), nothing is fetched. If the chain can't be completed, endorse signs anyway and warns, since Windows may still find the intermediates itself. For builds without network access, give the intermediates with `cert` and pass `--no-aia`.
 
 Before the key is used, `sign` checks that some timestamp server answers (`--no-preflight` skips this), so a server outage doesn't cost a signature. During signing, a server that can't be reached gets three attempts, 1 s and 2 s apart (`--timestamp-retries`), before the next is tried; a server whose reply fails the checks is skipped at once. Retries reuse the same signature value, so they never need the key again. After a server fails, the rest of the run starts with the one that last worked.
 
@@ -100,7 +103,7 @@ email         = "${env.CERTUM_EMAIL}"
 seed          = "${input.seed}"        # or otp = "${input.otp}" for a code typed in
 client_id     = "${env.CERTUM_CLIENT_ID}"
 client_secret = "${env.CERTUM_CLIENT_SECRET}"
-cert          = "certum-code-signing-ca.pem"  # the intermediate, sent with signatures
+cert          = "certum-code-signing-ca.pem"  # optional: else fetched from Certum
 card          = "1234567"              # only when the account has several
 
 [profiles.certum.inputs.seed]
@@ -120,7 +123,7 @@ Things to know:
 - A one-time code works once. Two runs started within the same 30 seconds can't both log in, so sign many files in one run (`endorse sign a.exe b.dll …`), which logs in once.
 - The login lasts about 30 minutes, which is plenty for one run.
 - Certum's keys are RSA; that's all endorse accepts from it for now.
-- Add Certum's intermediate certificate with `cert`; Certum sends only your certificate.
+- Certum sends only your certificate. endorse fetches Certum's intermediate from its AIA link; for offline builds, give it with `cert`.
 
 ## Checks
 
@@ -128,7 +131,7 @@ Things to know:
 mise run check
 ```
 
-Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files, and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
+Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files, and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
 
 The SoftHSM tests run only when `ENDORSE_TEST_SOFTHSM_MODULE` names SoftHSM's library. They need `softhsm2-util` and OpenSC's `pkcs11-tool`, which Debian and Ubuntu package (there's no current SoftHSM for Windows; WSL works). Each test builds its own token, and signing through it must give the same bytes as signing with the same key from PEM:
 

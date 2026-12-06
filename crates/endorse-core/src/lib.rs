@@ -6,6 +6,7 @@
 //! implement it, so the file formats never need to know where the key lives.
 //! Hashing and signature checks go through a [`backend::CryptoBackend`].
 
+pub mod aia;
 pub mod asn1;
 pub mod authenticode;
 pub mod backend;

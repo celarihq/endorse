@@ -1,4 +1,5 @@
-//! HTTP and HTTPS for timestamp servers and Certum SimplySign.
+//! HTTP and HTTPS for timestamp servers, issuer certificates (AIA) and
+//! Certum SimplySign.
 //!
 //! HTTPS uses rustls with aws-lc-rs, preferring post-quantum key exchange
 //! where the server offers it, and checks server
@@ -8,6 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use endorse_core::aia::Fetch;
 use endorse_core::certum::{self, Method, Web};
 use endorse_core::timestamp::{Transport, TransportError};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -35,7 +37,11 @@ fn agent(max_redirects: u32) -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
-/// For timestamp servers, which may redirect (to HTTPS, say).
+/// Largest issuer certificate download accepted.
+const MAX_CERTIFICATE: u64 = 1024 * 1024;
+
+/// For timestamp servers and issuer certificates, which may redirect (to
+/// HTTPS, say).
 pub struct Http {
     agent: ureq::Agent,
 }
@@ -43,6 +49,26 @@ pub struct Http {
 impl Http {
     pub fn new() -> Self {
         Self { agent: agent(10) }
+    }
+}
+
+impl Fetch for Http {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        let mut response = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|e| transport_error(e).message)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {status}"));
+        }
+        response
+            .body_mut()
+            .with_config()
+            .limit(MAX_CERTIFICATE)
+            .read_to_vec()
+            .map_err(|e| transport_error(e).message)
     }
 }
 

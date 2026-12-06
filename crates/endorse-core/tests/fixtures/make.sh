@@ -111,3 +111,45 @@ for curve in 256 384; do
         -passout pass:test-password -out ec$curve.pfx
 done
 openssl ec -in ec256.key -out ec256-sec1.key 2> /dev/null
+
+# --- AIA: certificates that point to their issuers, for fetching missing
+# intermediates. An RSA root, a P-384 intermediate whose AIA points to the
+# root, and an RSA leaf whose AIA points to the intermediate, so both RSA and
+# ECDSA certificate signatures get checked. The URLs are under ca.test,
+# which the tests serve themselves. The impostor has the intermediate's name
+# but its own key, so it can't have issued the leaf. ---
+cat > "$tmp/aia.cnf" <<'CNF'
+[root]
+basicConstraints = critical, CA:true
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+[intermediate]
+basicConstraints = critical, CA:true, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+authorityInfoAccess = caIssuers;URI:http://ca.test/aia-root.cer
+[leaf]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = codeSigning
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+authorityInfoAccess = OCSP;URI:http://ocsp.ca.test, caIssuers;URI:http://ca.test/aia-intermediate.cer
+CNF
+aia="$tmpw/aia.cnf"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$tmpw/aia-root.key" 2> /dev/null
+openssl req -x509 -new -key "$tmpw/aia-root.key" -subj "/CN=endorse AIA Test Root" -days $days \
+    -sha256 -extensions root -config "$aia" -out aia-root.pem
+for who in intermediate impostor; do
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$tmpw/aia-$who.key" 2> /dev/null
+    openssl req -new -key "$tmpw/aia-$who.key" -subj "/CN=endorse AIA Test Intermediate" -out "$tmpw/aia-$who.csr"
+done
+openssl x509 -req -in "$tmpw/aia-intermediate.csr" -CA aia-root.pem -CAkey "$tmpw/aia-root.key" \
+    -set_serial 0x4001 -days $days -sha256 -extfile "$aia" -extensions intermediate -out aia-intermediate.pem
+openssl x509 -req -in "$tmpw/aia-impostor.csr" -CA aia-root.pem -CAkey "$tmpw/aia-root.key" \
+    -set_serial 0x4002 -days $days -sha256 -extfile "$aia" -extensions intermediate -out aia-impostor.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out aia-leaf.key 2> /dev/null
+openssl req -new -key aia-leaf.key -subj "/CN=endorse AIA Test Signer/O=endorse tests" -out "$tmpw/aia-leaf.csr"
+openssl x509 -req -in "$tmpw/aia-leaf.csr" -CA aia-intermediate.pem -CAkey "$tmpw/aia-intermediate.key" \
+    -set_serial 0x4003 -days $days -sha384 -extfile "$aia" -extensions leaf -out aia-leaf.pem

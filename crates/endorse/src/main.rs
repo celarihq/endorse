@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use endorse_config::{Config, Environment, Provider, TimestampSettings, TokenChoice, process_var};
 use endorse_core::KeySource;
+use endorse_core::aia::{self, WithChain};
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
 use endorse_core::certum::{CertumKey, CertumOptions, Otp};
@@ -94,6 +95,12 @@ struct SignArgs {
     /// Don't check that a timestamp server answers before the key is used.
     #[arg(long)]
     no_preflight: bool,
+
+    /// Don't download missing intermediate certificates. Normally, when the
+    /// key comes with only its own certificate, endorse fetches the issuers
+    /// from the certificate's AIA link, as Windows does.
+    #[arg(long)]
+    no_aia: bool,
 
     /// Write the signed file here instead of replacing the input. Only with
     /// one input file.
@@ -392,6 +399,11 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
         key = open_provider(&resolved.provider)?;
         profile_settings = Some(resolved);
     }
+    let key = if args.no_aia {
+        key
+    } else {
+        complete_chain(key, cli.verbose)
+    };
     let profile = profile_settings.as_ref();
     let mut timestamp = apply_flags(
         profile.map(|p| p.timestamp.clone()).unwrap_or_default(),
@@ -422,6 +434,28 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
         },
         timestamp,
     })
+}
+
+/// Adds intermediates from the signing certificate's AIA link when the key
+/// came without them. A gap that remains is a warning, not an error:
+/// Windows may still find the intermediates itself when it checks.
+fn complete_chain(key: Box<dyn KeySource>, verbose: bool) -> Box<dyn KeySource> {
+    let done = aia::complete::<RustCrypto>(key.certificates().to_vec(), &Http::new());
+    if verbose {
+        for url in &done.fetched {
+            eprintln!("fetched an issuer certificate from {url}");
+        }
+    }
+    if let Some(problem) = &done.problem {
+        eprintln!(
+            "warning: the signature may lack intermediate certificates: {problem}.              Add them with --cert or the profile's `cert`"
+        );
+    }
+    if done.chain.len() == key.certificates().len() {
+        key
+    } else {
+        Box::new(WithChain::new(key, done.chain))
+    }
 }
 
 fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
