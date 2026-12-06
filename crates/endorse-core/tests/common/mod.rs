@@ -11,7 +11,7 @@ use endorse_core::asn1::{
     set_of, small_integer, tlv,
 };
 use endorse_core::file_key::FileKey;
-use endorse_core::timestamp::Transport;
+use endorse_core::timestamp::{Transport, TransportError};
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::signature::SignatureEncoding;
@@ -78,8 +78,12 @@ pub enum Fault {
     NoCertificate,
     /// Refuse with status "rejection".
     Refuse,
-    /// Fail at the transport level.
+    /// Fail at the transport level, every time (worth retrying).
     Unreachable,
+    /// Fail at the transport level this many times, then answer.
+    Flaky(usize),
+    /// Answer HTTP 404 (not worth retrying).
+    NotFound,
 }
 
 /// An RFC 3161 server in memory, signing with the test TSA key.
@@ -213,12 +217,17 @@ impl FakeTsa {
 }
 
 impl Transport for FakeTsa {
-    fn post(&self, _url: &str, request: &[u8]) -> Result<Vec<u8>, String> {
-        self.requests.set(self.requests.get() + 1);
-        if self.fault == Fault::Unreachable {
-            return Err("connection refused".into());
+    fn post(&self, _url: &str, request: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let n = self.requests.get() + 1;
+        self.requests.set(n);
+        match self.fault {
+            Fault::Unreachable => Err(TransportError::retryable("connection refused")),
+            Fault::Flaky(failures) if n <= failures => {
+                Err(TransportError::retryable("connection reset"))
+            }
+            Fault::NotFound => Err(TransportError::permanent("HTTP 404 Not Found")),
+            _ => Ok(self.reply(request)),
         }
-        Ok(self.reply(request))
     }
 }
 
@@ -226,7 +235,7 @@ impl Transport for FakeTsa {
 pub struct Servers(pub Vec<FakeTsa>);
 
 impl Transport for Servers {
-    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, TransportError> {
         let i: usize = url.trim_start_matches("fake://").parse().unwrap();
         self.0[i].post(url, request)
     }

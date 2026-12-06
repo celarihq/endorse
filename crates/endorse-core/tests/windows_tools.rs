@@ -243,3 +243,44 @@ fn windows_reads_our_timestamp() {
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn timestamping_a_file_signtool_signed() {
+    use common::{FakeTsa, Fault, Servers};
+    use endorse_core::timestamp::Rfc3161;
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("signtool-restamp");
+    let file = dir.join("by-signtool.exe");
+    fs::copy(fixture("tiny-x86_64.exe"), &file).unwrap();
+    let status = Command::new(&signtool)
+        .args(["sign", "/q", "/fd", "sha256", "/f"])
+        .arg(fixture("leaf-aes.pfx"))
+        .args(["/p", "test-password"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success(), "signtool sign");
+    let (hash_before, _) = verify(&signtool, &file);
+
+    let tsa = Rfc3161::<RustCrypto, _>::new(
+        vec!["fake://0".into()],
+        Servers(vec![FakeTsa::new(Fault::None)]),
+    );
+    pe::timestamp_file::<RustCrypto>(&file, &file, &tsa, None).unwrap();
+
+    let (hash_after, code) = verify(&signtool, &file);
+    assert_eq!(hash_after, hash_before, "the signed content is unchanged");
+    assert_eq!(code, UNTRUSTED_ROOT, "only the test roots are untrusted");
+    let path = file.display().to_string().replace('\'', "''");
+    let stamper = powershell(&format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{path}'; \"$($s.Status)|$($s.SignerCertificate.Subject)|$($s.TimeStamperCertificate.Subject)\""
+    ));
+    assert_eq!(
+        stamper,
+        "UnknownError|O=endorse tests, CN=endorse Test Signer|CN=endorse Test TSA"
+    );
+    let _ = fs::remove_dir_all(dir);
+}

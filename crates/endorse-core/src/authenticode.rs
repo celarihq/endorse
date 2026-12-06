@@ -10,8 +10,9 @@ use crate::asn1::{
     BIT_STRING, OCTET_STRING, algorithm, constructed, content_of, context, context_primitive, oid,
     sequence, set_of, small_integer, tlv, utf16_be,
 };
+use crate::asn1::{INTEGER, OID, Reader, SEQUENCE, SET, Tlv, parse_oid, read_single};
 use crate::backend::CryptoBackend;
-use crate::timestamp::{Timestamper, counter_signature_attribute};
+use crate::timestamp::{Stamp, Timestamper, counter_signature_attribute};
 use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, oids};
 
 /// What the signature says about the signed content, shown by Windows in
@@ -40,8 +41,8 @@ pub struct Signature {
     pub pkcs7: Vec<u8>,
     /// The raw signature value, which an RFC 3161 timestamp covers.
     pub signature_value: Vec<u8>,
-    /// Whether a timestamp was added.
-    pub timestamped: bool,
+    /// The server that timestamped the signature, if any.
+    pub timestamp_server: Option<String>,
 }
 
 /// Builds and signs an Authenticode signature over `file_digest`.
@@ -101,13 +102,15 @@ pub fn sign<B: CryptoBackend>(
     ]);
     // An RFC 3161 timestamp over the signature value, as signtool's /tr
     // adds it: [1] IMPLICIT unsigned attributes.
+    let mut timestamp_server = None;
     let unsigned = match timestamper {
         Some(ts) => {
             let alg = options.timestamp_digest.unwrap_or(digest_algorithm);
-            let token = ts.timestamp(alg, &signature_value)?;
+            let stamp = ts.timestamp(alg, &signature_value)?;
+            timestamp_server = Some(stamp.server);
             Some(constructed(
                 context(1),
-                &[&counter_signature_attribute(&token)?],
+                &[&counter_signature_attribute(&stamp.token)?],
             ))
         }
         None => None,
@@ -152,8 +155,183 @@ pub fn sign<B: CryptoBackend>(
     Ok(Signature {
         pkcs7,
         signature_value,
-        timestamped: unsigned.is_some(),
+        timestamp_server,
     })
+}
+
+/// What an existing Authenticode signature says about the file.
+#[derive(Debug, Clone)]
+pub struct ExistingSignature {
+    /// The digest algorithm of the file hash, if it's one we support.
+    pub file_digest_algorithm: Option<DigestAlgorithm>,
+    /// The file hash the signature covers.
+    pub file_digest: Vec<u8>,
+    /// The signer's digest algorithm, if supported; the default for a new
+    /// timestamp request.
+    pub signer_digest_algorithm: Option<DigestAlgorithm>,
+}
+
+/// The parts of a SignedData we keep as they are when re-stamping.
+struct SignedDataParts<'a> {
+    before_signers: Vec<Tlv<'a>>,
+    signer: Tlv<'a>,
+    other_signers: Vec<Tlv<'a>>,
+    encap: Tlv<'a>,
+}
+
+fn malformed(what: &str) -> Error {
+    Error::Malformed(format!("the existing signature: {what}"))
+}
+
+fn digest_algorithm_of(alg_id: Tlv<'_>) -> Result<Option<DigestAlgorithm>, Error> {
+    let id = parse_oid(
+        Reader::new(alg_id.content)
+            .expect(OID, "an algorithm")?
+            .content,
+    )?;
+    Ok([
+        DigestAlgorithm::Sha256,
+        DigestAlgorithm::Sha384,
+        DigestAlgorithm::Sha512,
+    ]
+    .into_iter()
+    .find(|a| a.oid() == id))
+}
+
+fn split_signed_data(pkcs7: &[u8]) -> Result<SignedDataParts<'_>, Error> {
+    let ci = read_single(pkcs7)?;
+    let mut r = Reader::new(ci.content);
+    if parse_oid(r.expect(OID, "a content type")?.content)? != oids::SIGNED_DATA {
+        return Err(malformed("not signed data"));
+    }
+    let sd = read_single(r.expect(context(0), "signed data")?.content)?;
+    let mut r = Reader::new(sd.content);
+    let mut before_signers = Vec::new();
+    let mut encap = None;
+    let mut signer_set = None;
+    while !r.is_empty() {
+        let item = r.any()?;
+        if item.tag == SET && encap.is_some() {
+            signer_set = Some(item);
+            break;
+        }
+        if item.tag == SEQUENCE && encap.is_none() {
+            encap = Some(item);
+        }
+        before_signers.push(item);
+    }
+    let encap = encap.ok_or_else(|| malformed("no content"))?;
+    let signer_set = signer_set.ok_or_else(|| malformed("no signer"))?;
+    let mut signers = Reader::new(signer_set.content);
+    let signer = signers.expect(SEQUENCE, "a signer")?;
+    let mut other_signers = Vec::new();
+    while !signers.is_empty() {
+        other_signers.push(signers.any()?);
+    }
+    Ok(SignedDataParts {
+        before_signers,
+        signer,
+        other_signers,
+        encap,
+    })
+}
+
+/// Reads the file hash and algorithms from an Authenticode signature.
+pub fn read(pkcs7: &[u8]) -> Result<ExistingSignature, Error> {
+    let parts = split_signed_data(pkcs7)?;
+    // encapContentInfo: SEQUENCE { OID spcIndirectData, [0] { SpcIndirectDataContent } }
+    let mut e = Reader::new(parts.encap.content);
+    if parse_oid(e.expect(OID, "a content type")?.content)? != oids::SPC_INDIRECT_DATA {
+        return Err(malformed("not Authenticode content"));
+    }
+    let indirect = read_single(e.expect(context(0), "Authenticode content")?.content)?;
+    let mut i = Reader::new(indirect.content);
+    i.expect(SEQUENCE, "the data type")?;
+    let digest_info = i.expect(SEQUENCE, "the file digest")?;
+    let mut d = Reader::new(digest_info.content);
+    let file_digest_algorithm = digest_algorithm_of(d.expect(SEQUENCE, "a digest algorithm")?)?;
+    let file_digest = d.expect(OCTET_STRING, "a digest")?.content.to_vec();
+
+    let mut si = Reader::new(parts.signer.content);
+    si.expect(INTEGER, "a signer version")?;
+    si.any()?; // sid
+    let signer_digest_algorithm = digest_algorithm_of(si.expect(SEQUENCE, "a digest algorithm")?)?;
+    Ok(ExistingSignature {
+        file_digest_algorithm,
+        file_digest,
+        signer_digest_algorithm,
+    })
+}
+
+/// Attribute types that hold a timestamp: RFC 3161 (signtool's /tr) and
+/// the legacy PKCS#9 counter-signature (signtool's /t).
+fn is_timestamp_attribute(attr: Tlv<'_>) -> bool {
+    let legacy = der::asn1::ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.6");
+    Reader::new(attr.content)
+        .expect(OID, "")
+        .and_then(|o| parse_oid(o.content))
+        .is_ok_and(|id| id == oids::RFC3161_COUNTER_SIGNATURE || id == legacy)
+}
+
+/// Timestamps an existing signature's value and puts the token in place of
+/// any timestamp it had. Everything else, including nested signatures,
+/// stays byte for byte as it was.
+pub fn restamp(
+    pkcs7: &[u8],
+    timestamper: &dyn Timestamper,
+    timestamp_digest: Option<DigestAlgorithm>,
+) -> Result<(Vec<u8>, Stamp), Error> {
+    let existing = read(pkcs7)?;
+    let parts = split_signed_data(pkcs7)?;
+    let mut r = Reader::new(parts.signer.content);
+    let mut kept: Vec<&[u8]> = Vec::new();
+    let mut signature_value = None;
+    let mut unsigned = None;
+    while !r.is_empty() {
+        let item = r.any()?;
+        if item.tag == context(1) {
+            unsigned = Some(item);
+            break;
+        }
+        if item.tag == OCTET_STRING {
+            signature_value = Some(item.content);
+        }
+        kept.push(item.encoded);
+    }
+    let signature_value = signature_value.ok_or_else(|| malformed("no signature value"))?;
+
+    let algorithm = timestamp_digest
+        .or(existing.signer_digest_algorithm)
+        .unwrap_or(DigestAlgorithm::Sha256);
+    let stamp = timestamper.timestamp(algorithm, signature_value)?;
+
+    let mut attrs: Vec<Vec<u8>> = Vec::new();
+    if let Some(u) = unsigned {
+        let mut a = Reader::new(u.content);
+        while !a.is_empty() {
+            let attr = a.any()?;
+            if !is_timestamp_attribute(attr) {
+                attrs.push(attr.encoded.to_vec());
+            }
+        }
+    }
+    attrs.push(counter_signature_attribute(&stamp.token)?);
+    let mut unsigned_new = set_of(attrs);
+    unsigned_new[0] = context(1);
+    kept.push(&unsigned_new);
+    let signer = sequence(&kept);
+
+    let mut signers: Vec<&[u8]> = vec![&signer];
+    signers.extend(parts.other_signers.iter().map(|t| t.encoded));
+    let signer_set = constructed(SET, &signers);
+    let mut sd_parts: Vec<&[u8]> = parts.before_signers.iter().map(|t| t.encoded).collect();
+    sd_parts.push(&signer_set);
+    let signed_data = sequence(&sd_parts);
+    let pkcs7 = sequence(&[
+        &oid(oids::SIGNED_DATA)?,
+        &constructed(context(0), &[&signed_data]),
+    ]);
+    Ok((pkcs7, stamp))
 }
 
 /// SpcIndirectDataContent ::= SEQUENCE {

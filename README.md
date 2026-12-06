@@ -15,11 +15,21 @@ ENDORSE_KEY_PASSWORD=... endorse sign --key signer.pfx --digest sha384 -o signed
 - PFX files: modern (AES) or legacy (3DES, RC2). The password comes from `ENDORSE_KEY_PASSWORD`, or the variable `--password-env` names.
 - `--description` and `--url` set what Windows shows for the program, as signtool's `/d` and `/du` do.
 - Files are signed in place unless `-o` is given. An existing signature is replaced.
-- Signatures are timestamped by `http://time.certum.pl` unless `--timestamp-url` names others (repeat it for fallbacks, tried in order). `--timestamp-digest` picks the request's digest (signtool's `/td`); `--no-timestamp` leaves it out.
+- Signatures are timestamped. Without `--timestamp-url` the servers are Certum's, DigiCert's and Sectigo's, tried in that order; with it (repeatable), only those named. `--timestamp-digest` picks the request's digest (signtool's `/td`); `--no-timestamp` leaves the timestamp out.
+- `-v` says what was done for each file and which server stamped it.
+
+```sh
+endorse sign --no-timestamp --key signer.key --cert chain.pem app.exe
+endorse timestamp app.exe     # later, without the key
+```
+
+`endorse timestamp` adds a timestamp to files that are already signed, or replaces the one they have, without the signing key. The file's content and signature value stay the same. It refuses files changed since they were signed. It works on files signed by signtool too.
 
 The file is read once, in one streaming pass that produces both the Authenticode hash and the PE checksum. Nothing is written until the signature has been made and checked against the certificate; the signed file is then built beside the target and renamed over it, so a failure leaves the original as it was.
 
 Timestamp servers are reached over plain HTTP, as usual: the token is signed by the server, so it can't be changed in transit. endorse checks that the reply covers its signature and nonce and that the token's signature verifies against the server's certificate; whether that certificate is trusted is for Windows to decide. HTTPS servers aren't supported yet.
+
+Before the key is used, `sign` checks that some timestamp server answers (`--no-preflight` skips this), so a server outage doesn't cost a signature. During signing, a server that can't be reached gets three attempts, 1 s and 2 s apart (`--timestamp-retries`), before the next is tried; a server whose reply fails the checks is skipped at once. Retries reuse the same signature value, so they never need the key again. After a server fails, the rest of the run starts with the one that last worked.
 
 ## Checks
 
@@ -27,7 +37,7 @@ Timestamp servers are reached over plain HTTP, as usual: the token is signed by 
 mise run check
 ```
 
-Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files, and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
+Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files, and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
 
 ## Layout
 

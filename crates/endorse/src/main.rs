@@ -6,7 +6,7 @@ use clap::{Args, Parser, Subcommand};
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
 use endorse_core::file_key::FileKey;
-use endorse_core::timestamp::{Rfc3161, Timestamper, Transport};
+use endorse_core::timestamp::{Rfc3161, Timestamper, Transport, TransportError};
 use endorse_core::{DigestAlgorithm, pe};
 use zeroize::Zeroizing;
 
@@ -14,6 +14,10 @@ use zeroize::Zeroizing;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Say what was done for each file, and which timestamp server stamped it.
+    #[arg(short, long, global = true)]
+    verbose: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -22,6 +26,8 @@ struct Cli {
 enum Command {
     /// Sign PE files (EXE, DLL, SYS, ...) in place, or to -o.
     Sign(SignArgs),
+    /// Add or replace the timestamp on signed PE files, without the key.
+    Timestamp(TimestampCommandArgs),
 }
 
 #[derive(Args)]
@@ -51,19 +57,17 @@ struct SignArgs {
     #[arg(long)]
     url: Option<String>,
 
-    /// RFC 3161 timestamp server. Repeat to give fallbacks, tried in order.
-    /// Plain HTTP only for now.
-    #[arg(long, value_name = "URL", default_value = DEFAULT_TSA)]
-    timestamp_url: Vec<String>,
-
-    /// Digest for the timestamp request (signtool's /td); defaults to --digest.
-    #[arg(long, value_name = "DIGEST", value_parser = parse_digest)]
-    timestamp_digest: Option<DigestAlgorithm>,
+    #[command(flatten)]
+    timestamp: TimestampArgs,
 
     /// Sign without a timestamp. The signature then stops verifying when the
-    /// certificate expires.
-    #[arg(long, conflicts_with_all = ["timestamp_url", "timestamp_digest"])]
+    /// certificate expires; `endorse timestamp` can add one later.
+    #[arg(long, conflicts_with_all = ["timestamp_url", "timestamp_digest", "timestamp_retries", "no_preflight"])]
     no_timestamp: bool,
+
+    /// Don't check that a timestamp server answers before the key is used.
+    #[arg(long)]
+    no_preflight: bool,
 
     /// Write the signed file here instead of replacing the input. Only with
     /// one input file.
@@ -75,10 +79,40 @@ struct SignArgs {
     files: Vec<PathBuf>,
 }
 
-/// Certum's public timestamp server.
-const DEFAULT_TSA: &str = "http://time.certum.pl";
+#[derive(Args)]
+struct TimestampCommandArgs {
+    #[command(flatten)]
+    timestamp: TimestampArgs,
 
-/// How long one timestamp request may take before the next server is tried.
+    /// Write the result here instead of replacing the input. Only with one
+    /// input file.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
+
+    /// Signed files to timestamp.
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct TimestampArgs {
+    /// RFC 3161 timestamp server, plain HTTP. Repeat to give fallbacks,
+    /// tried in order. Without it: Certum, then DigiCert, then Sectigo.
+    #[arg(long, value_name = "URL")]
+    timestamp_url: Vec<String>,
+
+    /// Digest for the timestamp request (signtool's /td). Defaults to the
+    /// signature's digest.
+    #[arg(long, value_name = "DIGEST", value_parser = parse_digest)]
+    timestamp_digest: Option<DigestAlgorithm>,
+
+    /// Attempts per server when it can't be reached, waiting 1 s, 2 s, ...
+    /// between them.
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    timestamp_retries: u32,
+}
+
+/// How long one timestamp request may take.
 const TSA_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Plain-HTTP transport for timestamp requests.
@@ -100,23 +134,30 @@ impl Http {
 }
 
 impl Transport for Http {
-    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, TransportError> {
         if url.starts_with("https://") {
-            return Err(
-                "HTTPS timestamp servers aren't supported yet; use the server's http:// URL".into(),
-            );
+            return Err(TransportError::permanent(
+                "HTTPS timestamp servers aren't supported yet; use the server's http:// URL",
+            ));
         }
+        // Connection, timeout and transfer errors may pass; retry them.
         let mut response = self
             .agent
             .post(url)
             .header("Content-Type", "application/timestamp-query")
             .send(request)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| TransportError::retryable(e.to_string()))?;
         let status = response.status();
-        if !status.is_success() {
-            return Err(format!("HTTP {status}"));
+        if status.is_server_error() {
+            return Err(TransportError::retryable(format!("HTTP {status}")));
         }
-        response.body_mut().read_to_vec().map_err(|e| e.to_string())
+        if !status.is_success() {
+            return Err(TransportError::permanent(format!("HTTP {status}")));
+        }
+        response
+            .body_mut()
+            .read_to_vec()
+            .map_err(|e| TransportError::retryable(e.to_string()))
     }
 }
 
@@ -128,7 +169,8 @@ fn parse_digest(s: &str) -> Result<DigestAlgorithm, String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Sign(args) => sign(&args),
+        Command::Sign(args) => sign(&args, cli.verbose),
+        Command::Timestamp(args) => timestamp(&args, cli.verbose),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -172,22 +214,82 @@ fn load_key(args: &SignArgs) -> Result<FileKey, String> {
     FileKey::from_pem(key_pem, &certs).map_err(|e| e.to_string())
 }
 
-fn sign(args: &SignArgs) -> Result<(), String> {
-    if args.output.is_some() && args.files.len() != 1 {
+fn timestamp_client(args: &TimestampArgs) -> Rfc3161<RustCrypto, Http> {
+    Rfc3161::new(args.timestamp_url.clone(), Http::new()).with_attempts(args.timestamp_retries)
+}
+
+fn check_output(output: Option<&PathBuf>, files: &[PathBuf]) -> Result<(), String> {
+    if output.is_some() && files.len() != 1 {
         return Err("-o can only be used with one input file".into());
     }
+    Ok(())
+}
+
+fn sign(args: &SignArgs, verbose: bool) -> Result<(), String> {
+    check_output(args.output.as_ref(), &args.files)?;
     let key = load_key(args)?;
     let options = SignOptions {
         description: args.description.clone(),
         url: args.url.clone(),
-        timestamp_digest: args.timestamp_digest,
+        timestamp_digest: args.timestamp.timestamp_digest,
     };
-    let tsa = Rfc3161::<RustCrypto, _>::new(args.timestamp_url.clone(), Http::new());
+    let tsa = timestamp_client(&args.timestamp);
+    if !args.no_timestamp && !args.no_preflight {
+        // Before the key is used: no signature is spent if no server answers.
+        let server = tsa.preflight().map_err(|e| match e {
+            endorse_core::Error::Timestamp(msg) => {
+                format!("no timestamp server answered, so nothing was signed: {msg}")
+            }
+            other => format!("checking the timestamp servers: {other}"),
+        })?;
+        if verbose {
+            eprintln!("timestamp server answering: {server}");
+        }
+    }
     let timestamper: Option<&dyn Timestamper> = if args.no_timestamp { None } else { Some(&tsa) };
     for file in &args.files {
         let output = args.output.as_deref().unwrap_or(file);
-        pe::sign_file::<RustCrypto>(file, output, args.digest, &key, &options, timestamper)
-            .map_err(|e| format!("{}: {e}", file.display()))?;
+        let report =
+            pe::sign_file::<RustCrypto>(file, output, args.digest, &key, &options, timestamper)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+        if verbose {
+            match report.timestamp_server {
+                Some(server) => eprintln!("signed {} (timestamp: {server})", output.display()),
+                None => eprintln!("signed {} (no timestamp)", output.display()),
+            }
+        }
     }
     Ok(())
+}
+
+fn timestamp(args: &TimestampCommandArgs, verbose: bool) -> Result<(), String> {
+    check_output(args.output.as_ref(), &args.files)?;
+    let tsa = timestamp_client(&args.timestamp);
+    for file in &args.files {
+        let output = args.output.as_deref().unwrap_or(file);
+        let report =
+            pe::timestamp_file::<RustCrypto>(file, output, &tsa, args.timestamp.timestamp_digest)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+        if verbose && let Some(server) = report.timestamp_server {
+            eprintln!("timestamped {} ({server})", output.display());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_servers_are_plain_http() {
+        use endorse_core::timestamp::DEFAULT_SERVERS;
+        assert!(DEFAULT_SERVERS.iter().all(|s| s.starts_with("http://")));
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
 }

@@ -297,42 +297,40 @@ impl Drop for TempFile {
     }
 }
 
-/// Signs the PE file at `input` and writes the result to `output` (which
-/// may be the same path). Any existing signature is replaced. With a
-/// `timestamper` the signature is timestamped too, before anything is
-/// written.
-pub fn sign_file<B: CryptoBackend>(
-    input: &Path,
-    output: &Path,
-    algorithm: DigestAlgorithm,
-    key: &dyn KeySource,
-    options: &SignOptions,
-    timestamper: Option<&dyn Timestamper>,
-) -> Result<(), Error> {
-    let mut temp = TempFile::beside(output);
+/// What signing or timestamping a file did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    /// The server that timestamped the signature, if one did.
+    pub timestamp_server: Option<String>,
+}
+
+/// Copies `input` to a temporary file beside `output` and opens it.
+fn working_copy(input: &Path, output: &Path) -> Result<(TempFile, File), Error> {
+    let temp = TempFile::beside(output);
     // A plain copy, which the OS may turn into a cheap clone. It also keeps
     // the input's permissions.
     fs::copy(input, &temp.path)
         .map_err(|e| Error::io(format!("copying {}", input.display()), e))?;
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(&temp.path)
         .map_err(|e| Error::io("opening the temporary file", e))?;
+    Ok((temp, file))
+}
 
-    // Everything that can fail happens before the copy is changed.
-    let layout = read_layout(&mut file)?;
-    let scan = scan::<B>(&mut file, &layout, algorithm)?;
-    let signature = authenticode::sign::<B>(
-        Subject::PeImage,
-        scan.digest.as_bytes(),
-        algorithm,
-        key,
-        options,
-        timestamper,
-    )?;
-    let cert = win_certificate(&signature.pkcs7)?;
-
+/// Writes `pkcs7` as the file's only signature: replaces any certificate
+/// table, pads the image, fixes the directory entry and checksum, then
+/// renames the working copy over `output`.
+fn embed_and_commit(
+    mut temp: TempFile,
+    mut file: File,
+    layout: &Layout,
+    scan: &Scan,
+    pkcs7: &[u8],
+    output: &Path,
+) -> Result<(), Error> {
+    let cert = win_certificate(pkcs7)?;
     let table_offset = layout.image_end() + scan.padding;
     let table_offset_u32 = u32::try_from(table_offset)
         .map_err(|_| pe_err("the file is too large for a certificate table"))?;
@@ -366,6 +364,91 @@ pub fn sign_file<B: CryptoBackend>(
         .map_err(|e| Error::io(format!("replacing {}", output.display()), e))?;
     temp.committed = true;
     Ok(())
+}
+
+/// Signs the PE file at `input` and writes the result to `output` (which
+/// may be the same path). Any existing signature is replaced. With a
+/// `timestamper` the signature is timestamped too, before anything is
+/// written.
+pub fn sign_file<B: CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    algorithm: DigestAlgorithm,
+    key: &dyn KeySource,
+    options: &SignOptions,
+    timestamper: Option<&dyn Timestamper>,
+) -> Result<Report, Error> {
+    let (temp, mut file) = working_copy(input, output)?;
+    // Everything that can fail happens before the copy is changed.
+    let layout = read_layout(&mut file)?;
+    let scan = scan::<B>(&mut file, &layout, algorithm)?;
+    let signature = authenticode::sign::<B>(
+        Subject::PeImage,
+        scan.digest.as_bytes(),
+        algorithm,
+        key,
+        options,
+        timestamper,
+    )?;
+    embed_and_commit(temp, file, &layout, &scan, &signature.pkcs7, output)?;
+    Ok(Report {
+        timestamp_server: signature.timestamp_server,
+    })
+}
+
+/// Reads the PKCS#7 signature from a signed file's certificate table.
+fn read_signature(file: &mut File, layout: &Layout) -> Result<Vec<u8>, Error> {
+    let (offset, size) = layout
+        .cert_table
+        .ok_or_else(|| pe_err("the file isn't signed"))?;
+    let size = usize::try_from(size).map_err(|_| pe_err("certificate table too large"))?;
+    if size < 8 {
+        return Err(pe_err("the certificate table is too short"));
+    }
+    let mut table = vec![0u8; size];
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut table))
+        .map_err(|e| Error::io("reading the signature", e))?;
+    let kind = u16::from_le_bytes([table[6], table[7]]);
+    if kind != WIN_CERT_TYPE_PKCS_SIGNED_DATA {
+        return Err(pe_err(format!(
+            "the certificate table holds type {kind:#x}, not a PKCS#7 signature"
+        )));
+    }
+    let (pkcs7, _) = crate::asn1::read_tlv(&table[8..])?;
+    Ok(pkcs7.encoded.to_vec())
+}
+
+/// Adds a timestamp to the signature of an already signed PE file, or
+/// replaces the one it has, without the signing key. The file's content
+/// and its signature value stay the same; only the timestamp changes.
+///
+/// Refuses files whose content no longer matches their signature, since a
+/// timestamp on a broken signature is useless.
+pub fn timestamp_file<B: CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    timestamper: &dyn Timestamper,
+    timestamp_digest: Option<DigestAlgorithm>,
+) -> Result<Report, Error> {
+    let (temp, mut file) = working_copy(input, output)?;
+    let layout = read_layout(&mut file)?;
+    let pkcs7 = read_signature(&mut file, &layout)?;
+    let existing = authenticode::read(&pkcs7)?;
+    let algorithm = existing.file_digest_algorithm.ok_or_else(|| {
+        pe_err("the signature uses a file digest this tool can't check (only SHA-2)")
+    })?;
+    let scan = scan::<B>(&mut file, &layout, algorithm)?;
+    if scan.digest.as_bytes() != existing.file_digest {
+        return Err(pe_err(
+            "the file has changed since it was signed, so its signature no longer matches",
+        ));
+    }
+    let (new_pkcs7, stamp) = authenticode::restamp(&pkcs7, timestamper, timestamp_digest)?;
+    embed_and_commit(temp, file, &layout, &scan, &new_pkcs7, output)?;
+    Ok(Report {
+        timestamp_server: Some(stamp.server),
+    })
 }
 
 #[cfg(all(test, feature = "rustcrypto"))]

@@ -9,7 +9,9 @@
 //!
 //! HTTP lives behind [`Transport`], so this module has no network code.
 
+use std::cell::Cell;
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use der::{Decode, Encode};
 use x509_cert::Certificate;
@@ -21,56 +23,188 @@ use crate::asn1::{
 use crate::backend::CryptoBackend;
 use crate::{DigestAlgorithm, Error, oids};
 
+/// Public RFC 3161 servers whose certificates chain to roots Windows
+/// trusts, tried in this order when no servers are named. All plain HTTP.
+pub const DEFAULT_SERVERS: [&str; 3] = [
+    "http://time.certum.pl",
+    "http://timestamp.digicert.com",
+    "http://timestamp.sectigo.com",
+];
+
+/// A timestamp token and the server that issued it.
+#[derive(Debug, Clone)]
+pub struct Stamp {
+    /// The token: a DER ContentInfo holding SignedData.
+    pub token: Vec<u8>,
+    /// The URL of the server that issued it.
+    pub server: String,
+}
+
 /// Something that can timestamp data.
 pub trait Timestamper {
-    /// Returns a timestamp token (a DER ContentInfo holding SignedData) over
-    /// the `algorithm` hash of `data`.
-    fn timestamp(&self, algorithm: DigestAlgorithm, data: &[u8]) -> Result<Vec<u8>, Error>;
+    /// Returns a timestamp token over the `algorithm` hash of `data`.
+    fn timestamp(&self, algorithm: DigestAlgorithm, data: &[u8]) -> Result<Stamp, Error>;
+}
+
+/// Why a request didn't get a reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransportError {
+    pub message: String,
+    /// Worth asking the same server again: timeouts, refused or dropped
+    /// connections, HTTP 5xx. Not for HTTP 4xx or unsupported URLs.
+    pub retryable: bool,
+}
+
+impl TransportError {
+    pub fn retryable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+        }
+    }
+
+    pub fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+        }
+    }
 }
 
 /// Sends an RFC 3161 request and returns the server's reply body.
 pub trait Transport {
-    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, String>;
+    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, TransportError>;
 }
 
-/// An RFC 3161 client that tries each server in turn.
+/// An RFC 3161 client. Each server gets a few attempts with growing waits
+/// when it can't be reached, then the next is tried; a reply that fails
+/// our checks moves straight on, since asking again won't fix it. The data
+/// timestamped (a signature value) stays the same throughout, so retries
+/// never need the signing key. After a server fails, later requests start
+/// from the one that last worked.
 pub struct Rfc3161<B, T> {
     urls: Vec<String>,
     transport: T,
+    attempts: u32,
+    backoff: Duration,
+    sleep: fn(Duration),
+    start: Cell<usize>,
     backend: PhantomData<fn() -> B>,
 }
 
 impl<B, T> Rfc3161<B, T> {
+    /// A client for `urls`, or for [`DEFAULT_SERVERS`] when `urls` is empty.
+    /// Three attempts per server, waiting 1 s then 2 s between them.
     pub fn new(urls: Vec<String>, transport: T) -> Self {
+        let urls = if urls.is_empty() {
+            DEFAULT_SERVERS.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            urls
+        };
         Self {
             urls,
             transport,
+            attempts: 3,
+            backoff: Duration::from_secs(1),
+            sleep: std::thread::sleep,
+            start: Cell::new(0),
             backend: PhantomData,
+        }
+    }
+
+    /// Attempts per server (at least 1).
+    pub fn with_attempts(mut self, attempts: u32) -> Self {
+        self.attempts = attempts.max(1);
+        self
+    }
+
+    /// The first wait between attempts; it doubles after each.
+    pub fn with_backoff(mut self, backoff: Duration) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Replaces the sleep between attempts (tests use a no-op).
+    pub fn with_sleep(mut self, sleep: fn(Duration)) -> Self {
+        self.sleep = sleep;
+        self
+    }
+
+    pub fn urls(&self) -> &[String] {
+        &self.urls
+    }
+
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+}
+
+impl<B: CryptoBackend, T: Transport> Rfc3161<B, T> {
+    /// Checks that some server answers with a valid token before a signing
+    /// key is used, by timestamping a throwaway value. Returns the server
+    /// that answered; later requests start from it.
+    pub fn preflight(&self) -> Result<String, Error> {
+        self.timestamp(DigestAlgorithm::Sha256, b"endorse preflight")
+            .map(|stamp| stamp.server)
+    }
+
+    /// One server, with retries for failures worth retrying.
+    fn try_server(
+        &self,
+        url: &str,
+        algorithm: DigestAlgorithm,
+        imprint: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let mut wait = self.backoff;
+        let mut attempt = 1;
+        loop {
+            // A fresh nonce per attempt, so a reply can only answer this request.
+            let nonce = new_nonce().map_err(|e| e.to_string())?;
+            let request = encode_request(algorithm, imprint, &nonce).map_err(|e| e.to_string())?;
+            match self.transport.post(url, &request) {
+                Ok(reply) => {
+                    return check_reply::<B>(&reply, algorithm, imprint, &nonce).map_err(|e| {
+                        match e {
+                            // The outer error already says "timestamping failed".
+                            Error::Timestamp(msg) => msg,
+                            other => other.to_string(),
+                        }
+                    });
+                }
+                Err(e) if e.retryable && attempt < self.attempts => {
+                    (self.sleep)(wait);
+                    wait = wait.saturating_mul(2);
+                    attempt += 1;
+                }
+                Err(e) if attempt > 1 => {
+                    return Err(format!("{} (after {attempt} attempts)", e.message));
+                }
+                Err(e) => return Err(e.message),
+            }
         }
     }
 }
 
 impl<B: CryptoBackend, T: Transport> Timestamper for Rfc3161<B, T> {
-    fn timestamp(&self, algorithm: DigestAlgorithm, data: &[u8]) -> Result<Vec<u8>, Error> {
+    fn timestamp(&self, algorithm: DigestAlgorithm, data: &[u8]) -> Result<Stamp, Error> {
         if self.urls.is_empty() {
             return Err(Error::Timestamp("no timestamp server given".into()));
         }
         let imprint = B::digest(algorithm, data);
+        let first = self.start.get();
         let mut failures = Vec::new();
-        for url in &self.urls {
-            // A fresh nonce per attempt, so a reply can only answer this request.
-            let nonce = new_nonce()?;
-            let request = encode_request(algorithm, imprint.as_bytes(), &nonce)?;
-            let result = self
-                .transport
-                .post(url, &request)
-                .map_err(Error::Timestamp)
-                .and_then(|reply| check_reply::<B>(&reply, algorithm, imprint.as_bytes(), &nonce));
-            match result {
-                Ok(token) => return Ok(token),
-                // The outer error already says "timestamping failed".
-                Err(Error::Timestamp(msg)) => failures.push(format!("{url}: {msg}")),
-                Err(e) => failures.push(format!("{url}: {e}")),
+        for i in 0..self.urls.len() {
+            let index = (first + i) % self.urls.len();
+            let url = &self.urls[index];
+            match self.try_server(url, algorithm, imprint.as_bytes()) {
+                Ok(token) => {
+                    self.start.set(index);
+                    return Ok(Stamp {
+                        token,
+                        server: url.clone(),
+                    });
+                }
+                Err(msg) => failures.push(format!("{url}: {msg}")),
             }
         }
         Err(Error::Timestamp(failures.join("; ")))
