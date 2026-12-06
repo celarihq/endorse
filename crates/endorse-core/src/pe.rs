@@ -10,12 +10,14 @@
 //! changed, and only then is it renamed over the output. A failure at any
 //! point leaves the output path as it was.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::authenticode::{self, SignOptions, Subject};
 use crate::backend::{CryptoBackend, Digest, Hasher};
+pub use crate::output::Report;
+use crate::output::{TempFile, working_copy};
 use crate::timestamp::Timestamper;
 use crate::{DigestAlgorithm, Error, KeySource};
 
@@ -260,70 +262,11 @@ fn win_certificate(pkcs7: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// A temporary file beside the output that is removed unless committed.
-struct TempFile {
-    path: PathBuf,
-    committed: bool,
-}
-
-impl TempFile {
-    fn beside(output: &Path) -> Self {
-        let dir = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let name = output
-            .file_name()
-            .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let path = dir.join(format!(
-            ".{name}.endorse-{}-{unique:x}.tmp",
-            std::process::id()
-        ));
-        Self {
-            path,
-            committed: false,
-        }
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// What signing or timestamping a file did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Report {
-    /// The server that timestamped the signature, if one did.
-    pub timestamp_server: Option<String>,
-}
-
-/// Copies `input` to a temporary file beside `output` and opens it.
-fn working_copy(input: &Path, output: &Path) -> Result<(TempFile, File), Error> {
-    let temp = TempFile::beside(output);
-    // A plain copy, which the OS may turn into a cheap clone. It also keeps
-    // the input's permissions.
-    fs::copy(input, &temp.path)
-        .map_err(|e| Error::io(format!("copying {}", input.display()), e))?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&temp.path)
-        .map_err(|e| Error::io("opening the temporary file", e))?;
-    Ok((temp, file))
-}
-
 /// Writes `pkcs7` as the file's only signature: replaces any certificate
 /// table, pads the image, fixes the directory entry and checksum, then
 /// renames the working copy over `output`.
 fn embed_and_commit(
-    mut temp: TempFile,
+    temp: TempFile,
     mut file: File,
     layout: &Layout,
     scan: &Scan,
@@ -358,12 +301,7 @@ fn embed_and_commit(
         file.sync_all()
     };
     write(&mut file).map_err(|e| Error::io("writing the signed file", e))?;
-    drop(file);
-
-    fs::rename(&temp.path, output)
-        .map_err(|e| Error::io(format!("replacing {}", output.display()), e))?;
-    temp.committed = true;
-    Ok(())
+    temp.commit(file, output)
 }
 
 /// Signs the PE file at `input` and writes the result to `output` (which
@@ -455,6 +393,7 @@ pub fn timestamp_file<B: CryptoBackend>(
 mod tests {
     use super::*;
     use crate::backend::RustCrypto;
+    use std::fs;
 
     pub(crate) const TINY: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),

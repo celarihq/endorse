@@ -257,7 +257,12 @@ pub fn embedded_token(pe: &[u8]) -> Option<Vec<u8>> {
     let pe_off = u32::from_le_bytes(pe[0x3c..0x40].try_into().unwrap()) as usize;
     let dir = pe_off + 24 + 112 + 32; // PE32+ certificate table entry
     let table = u32::from_le_bytes(pe[dir..dir + 4].try_into().unwrap()) as usize;
-    let pkcs7 = asn1::read_tlv(&pe[table + 8..]).unwrap().0;
+    token_in(asn1::read_tlv(&pe[table + 8..]).unwrap().0.encoded)
+}
+
+/// The timestamp token in a PKCS#7 signature, if any.
+pub fn token_in(pkcs7: &[u8]) -> Option<Vec<u8>> {
+    let pkcs7 = read_single(pkcs7).unwrap();
     let mut r = Reader::new(pkcs7.content);
     r.any().unwrap(); // contentType
     let sd = read_single(r.any().unwrap().content).unwrap();

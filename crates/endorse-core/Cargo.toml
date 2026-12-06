@@ -14,8 +14,11 @@ rustcrypto = ["dep:rsa", "dep:sha2", "dep:p256", "dep:p384"]
 pkcs11 = ["dep:cryptoki", "rustcrypto"]
 # Certum SimplySign cloud certificates, over an HTTP client the caller gives.
 certum = ["dep:hmac", "dep:serde_json", "dep:sha1", "rustcrypto"]
+# Windows Installer files (MSI, MSP, MST), which are OLE compound files.
+msi = ["dep:cfb"]
 
 [dependencies]
+cfb = { version = "=0.16.0", optional = true }
 cryptoki = { version = "0.12.1", optional = true }
 der = { version = "0.8.3", features = ["alloc", "oid", "pem", "std"] }
 getrandom = "0.4.3"
@@ -32,3 +35,7 @@ zeroize = "1.9.2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Only to set a storage's class ID in a test; already in the tree through cfb.
+uuid = "1.29.3"

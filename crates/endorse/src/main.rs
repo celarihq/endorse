@@ -12,6 +12,7 @@ use endorse_config::{
     CodeSource, Config, Environment, Provider, SessionMode, TimestampSettings, TokenChoice,
     process_var,
 };
+use endorse_core::DigestAlgorithm;
 use endorse_core::KeySource;
 use endorse_core::aia::{self, WithChain};
 use endorse_core::authenticode::SignOptions;
@@ -20,7 +21,6 @@ use endorse_core::certum::{CertumKey, CertumOptions, Otp};
 use endorse_core::file_key::FileKey;
 use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector};
 use endorse_core::timestamp::{DEFAULT_SERVERS, Rfc3161, Timestamper};
-use endorse_core::{DigestAlgorithm, pe};
 use zeroize::Zeroizing;
 
 use http::{CertumWeb, Http};
@@ -611,7 +611,7 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
     };
     for file in &args.files {
         let output = args.output.as_deref().unwrap_or(file);
-        let report = pe::sign_file::<RustCrypto>(
+        let report = endorse_core::sign_file::<RustCrypto>(
             file,
             output,
             plan.digest,
@@ -979,8 +979,9 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
     let tsa = timestamp_client(&settings);
     for file in &args.files {
         let output = args.output.as_deref().unwrap_or(file);
-        let report = pe::timestamp_file::<RustCrypto>(file, output, &tsa, settings.digest)
-            .map_err(|e| format!("{}: {e}", file.display()))?;
+        let report =
+            endorse_core::timestamp_file::<RustCrypto>(file, output, &tsa, settings.digest)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
         if cli.verbose
             && let Some(server) = report.timestamp_server
         {

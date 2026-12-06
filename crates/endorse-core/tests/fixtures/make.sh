@@ -153,3 +153,51 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out aia-leaf.key 2
 openssl req -new -key aia-leaf.key -subj "/CN=endorse AIA Test Signer/O=endorse tests" -out "$tmpw/aia-leaf.csr"
 openssl x509 -req -in "$tmpw/aia-leaf.csr" -CA aia-intermediate.pem -CAkey "$tmpw/aia-intermediate.key" \
     -set_serial 0x4003 -days $days -sha384 -extfile "$aia" -extensions leaf -out aia-leaf.pem
+
+# --- A small MSI made by Windows Installer itself: two tables, a binary
+# stream over 4096 bytes (outside the mini stream) and summary information.
+# Not installable. Regenerating it changes its digest, so update
+# SIGNTOOL_DIGEST in tests/msi_signing.rs from `signtool verify /v` on a copy
+# signed by signtool. ---
+cat > "$tmp/make-msi.ps1" <<'PS1'
+param([Parameter(Mandatory)] [string] $Out)
+# A small MSI database made by Windows Installer itself: a few tables, rows,
+# a binary stream and summary information. Not installable; it is for
+# hashing and signing tests only.
+$ErrorActionPreference = 'Stop'
+if (Test-Path $Out) { Remove-Item $Out }
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$db = $installer.OpenDatabase($Out, 3) # msiOpenDatabaseModeCreate
+function Run([string] $sql) {
+    $view = $db.OpenView($sql)
+    $view.Execute()
+    $view.Close()
+}
+Run "CREATE TABLE ``Property`` (``Property`` CHAR(72) NOT NULL, ``Value`` LONGCHAR NOT NULL LOCALIZABLE PRIMARY KEY ``Property``)"
+Run "INSERT INTO ``Property`` (``Property``, ``Value``) VALUES ('ProductName', 'endorse test')"
+Run "INSERT INTO ``Property`` (``Property``, ``Value``) VALUES ('ProductVersion', '1.0.0')"
+Run "INSERT INTO ``Property`` (``Property``, ``Value``) VALUES ('Manufacturer', 'endorse tests')"
+Run "CREATE TABLE ``Binary`` (``Name`` CHAR(72) NOT NULL, ``Data`` OBJECT NOT NULL PRIMARY KEY ``Name``)"
+# A binary stream big enough to leave the mini stream (over 4096 bytes).
+$blob = Join-Path ([IO.Path]::GetTempPath()) "endorse-msi-blob-$PID.bin"
+$bytes = [byte[]]::new(10000)
+for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [byte](($i * 7) % 251) }
+[IO.File]::WriteAllBytes($blob, $bytes)
+$view = $db.OpenView("INSERT INTO ``Binary`` (``Name``, ``Data``) VALUES (?, ?)")
+$rec = $installer.CreateRecord(2)
+$rec.StringData(1) = 'Blob'
+$rec.SetStream(2, $blob)
+$view.Execute($rec)
+$view.Close()
+Remove-Item $blob
+$info = $db.SummaryInformation(6)
+$info.Property(2) = 'endorse test'          # title
+$info.Property(7) = 'x64;1033'              # template
+$info.Property(9) = '{6D2E7E43-1F3A-4C9B-9E57-3F0C2A7B5D11}' # revision (package code)
+$info.Property(14) = 200                    # page count (schema)
+$info.Property(15) = 2                      # word count: compressed
+$info.Persist()
+$db.Commit()
+[void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+PS1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$tmpw/make-msi.ps1" -Out "$(cygpath -w "$PWD")\test.msi"

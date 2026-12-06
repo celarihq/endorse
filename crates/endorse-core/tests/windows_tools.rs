@@ -367,3 +367,155 @@ fn ec_signatures_match_signtool() {
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+/// What PowerShell says about a file's signature: status and signer.
+#[cfg(feature = "msi")]
+fn powershell_status(file: &Path) -> String {
+    let path = file.display().to_string().replace('\'', "''");
+    powershell(&format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{path}'; \"$($s.Status)|$($s.SignerCertificate.Subject)\""
+    ))
+}
+
+#[cfg(feature = "msi")]
+fn sign_msi(src: &Path, out: &Path, alg: DigestAlgorithm, key: &FileKey) {
+    endorse_core::msi::sign_file::<RustCrypto>(src, out, alg, key, &SignOptions::default(), None)
+        .unwrap();
+}
+
+#[cfg(feature = "msi")]
+#[test]
+fn signtool_accepts_our_msi_signatures() {
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("msi");
+    let pfx = FileKey::from_pfx(
+        &fs::read(fixture("leaf-3des.pfx")).unwrap(),
+        "test-password",
+    )
+    .unwrap();
+    let ec = FileKey::from_pfx(&fs::read(fixture("ec384.pfx")).unwrap(), "test-password").unwrap();
+    for (name, alg, key) in [
+        ("sha256.msi", DigestAlgorithm::Sha256, &pem_key()),
+        ("sha384.msi", DigestAlgorithm::Sha384, &pfx),
+        ("sha512.msi", DigestAlgorithm::Sha512, &pem_key()),
+        ("ec384.msi", DigestAlgorithm::Sha384, &ec),
+    ] {
+        let out = dir.join(name);
+        sign_msi(&fixture("test.msi"), &out, alg, key);
+        let (hash, code) = verify(&signtool, &out);
+        assert_eq!(
+            code, UNTRUSTED_ROOT,
+            "{name}: only the untrusted test root may fail"
+        );
+        let ours: String = endorse_core::msi::file_digest::<RustCrypto>(&out, alg)
+            .unwrap()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        assert_eq!(hash, ours, "{name}: signtool's hash is ours");
+    }
+    let status = powershell_status(&dir.join("sha256.msi"));
+    assert_eq!(
+        status,
+        "UnknownError|O=endorse tests, CN=endorse Test Signer"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A storage below the root, with its own class ID and streams, as merge
+/// modules and embedded transforms have: checks the recursion and the order
+/// of class IDs in the hash.
+#[cfg(feature = "msi")]
+#[test]
+fn signtool_accepts_nested_storages() {
+    use std::io::Write;
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("msi-nested");
+    let file = dir.join("nested.msi");
+    fs::copy(fixture("test.msi"), &file).unwrap();
+    {
+        let mut cf = cfb::open_rw(&file).unwrap();
+        cf.create_storage("/Inner").unwrap();
+        cf.set_storage_clsid(
+            "/Inner",
+            uuid::Uuid::from_u128(0x0123_4567_89ab_cdef_0011_2233_4455_6677),
+        )
+        .unwrap();
+        cf.create_stream("/Inner/b")
+            .unwrap()
+            .write_all(b"bee")
+            .unwrap();
+        cf.create_stream("/Inner/A")
+            .unwrap()
+            .write_all(&[7; 5000])
+            .unwrap();
+        cf.create_storage("/Inner/Deeper").unwrap();
+        cf.create_stream("/Inner/Deeper/x")
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        cf.create_stream("/zz")
+            .unwrap()
+            .write_all(b"after")
+            .unwrap();
+        cf.flush().unwrap();
+    }
+    sign_msi(&file, &file, DigestAlgorithm::Sha256, &pem_key());
+    assert_eq!(verify(&signtool, &file).1, UNTRUSTED_ROOT);
+
+    // Changing a stream in the nested storage breaks the signature.
+    {
+        let mut cf = cfb::open_rw(&file).unwrap();
+        let mut s = cf.open_stream("/Inner/Deeper/x").unwrap();
+        s.write_all(b"y").unwrap();
+        s.flush().unwrap();
+    }
+    assert_eq!(verify(&signtool, &file).1, BAD_DIGEST);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(feature = "msi")]
+#[test]
+fn timestamping_an_msi_signtool_signed() {
+    use common::{FakeTsa, Fault, Servers};
+    use endorse_core::timestamp::Rfc3161;
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("msi-restamp");
+    let file = dir.join("by-signtool.msi");
+    fs::copy(fixture("test.msi"), &file).unwrap();
+    let status = Command::new(&signtool)
+        .args(["sign", "/q", "/fd", "sha256", "/f"])
+        .arg(fixture("leaf-aes.pfx"))
+        .args(["/p", "test-password"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success(), "signtool sign");
+    let (hash_before, _) = verify(&signtool, &file);
+
+    let tsa = Rfc3161::<RustCrypto, _>::new(
+        vec!["fake://0".into()],
+        Servers(vec![FakeTsa::new(Fault::None)]),
+    );
+    endorse_core::msi::timestamp_file::<RustCrypto>(&file, &file, &tsa, None).unwrap();
+
+    let (hash_after, code) = verify(&signtool, &file);
+    assert_eq!(hash_after, hash_before, "the signed content is unchanged");
+    assert_eq!(code, UNTRUSTED_ROOT, "only the test roots are untrusted");
+    let path = file.display().to_string().replace('\'', "''");
+    let stamper = powershell(&format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{path}'; \"$($s.Status)|$($s.TimeStamperCertificate.Subject)\""
+    ));
+    assert_eq!(stamper, "UnknownError|CN=endorse Test TSA");
+    let _ = fs::remove_dir_all(dir);
+}

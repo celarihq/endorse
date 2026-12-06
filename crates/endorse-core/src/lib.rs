@@ -18,6 +18,9 @@ mod chain;
 mod error;
 #[cfg(feature = "rustcrypto")]
 pub mod file_key;
+#[cfg(feature = "msi")]
+pub mod msi;
+mod output;
 pub mod pe;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
@@ -25,9 +28,83 @@ pub mod timestamp;
 #[cfg(feature = "certum")]
 pub mod totp;
 
+use std::io::Read;
+use std::path::Path;
+
 use der::asn1::ObjectIdentifier;
 pub use error::Error;
 use x509_cert::Certificate;
+
+/// The kinds of file endorse signs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FileFormat {
+    /// PE images: EXE, DLL, SYS and the like.
+    Pe,
+    /// Windows Installer files (MSI, MSP, MST): OLE compound files.
+    #[cfg(feature = "msi")]
+    Msi,
+}
+
+impl FileFormat {
+    /// Tells the format from the file's first bytes, whatever its name.
+    pub fn detect(path: &Path) -> Result<Self, Error> {
+        let mut head = [0u8; 8];
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| Error::io(format!("opening {}", path.display()), e))?;
+        let mut got = 0;
+        while got < head.len() {
+            match file.read(&mut head[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
+            }
+        }
+        #[cfg(feature = "msi")]
+        if got == 8 && head == msi::MAGIC {
+            return Ok(Self::Msi);
+        }
+        if head.starts_with(b"MZ") {
+            return Ok(Self::Pe);
+        }
+        Err(Error::Unsupported(
+            "not a PE file (EXE, DLL, ...) or an MSI".into(),
+        ))
+    }
+}
+
+/// Signs `input` in whichever format it is, writing to `output` (which may
+/// be the same path). See [`pe::sign_file`] and [`msi::sign_file`].
+pub fn sign_file<B: backend::CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    algorithm: DigestAlgorithm,
+    key: &dyn KeySource,
+    options: &authenticode::SignOptions,
+    timestamper: Option<&dyn timestamp::Timestamper>,
+) -> Result<pe::Report, Error> {
+    match FileFormat::detect(input)? {
+        FileFormat::Pe => pe::sign_file::<B>(input, output, algorithm, key, options, timestamper),
+        #[cfg(feature = "msi")]
+        FileFormat::Msi => msi::sign_file::<B>(input, output, algorithm, key, options, timestamper),
+    }
+}
+
+/// Timestamps the signature of a signed file in whichever format it is.
+/// See [`pe::timestamp_file`] and [`msi::timestamp_file`].
+pub fn timestamp_file<B: backend::CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    timestamper: &dyn timestamp::Timestamper,
+    timestamp_digest: Option<DigestAlgorithm>,
+) -> Result<pe::Report, Error> {
+    match FileFormat::detect(input)? {
+        FileFormat::Pe => pe::timestamp_file::<B>(input, output, timestamper, timestamp_digest),
+        #[cfg(feature = "msi")]
+        FileFormat::Msi => msi::timestamp_file::<B>(input, output, timestamper, timestamp_digest),
+    }
+}
 
 /// Digest algorithms a key source may be asked to sign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +231,7 @@ pub(crate) mod oids {
     pub const SPC_SP_OPUS_INFO: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.12");
     pub const SPC_PE_IMAGE_DATA: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.15");
     pub const SPC_INDIVIDUAL_SP_KEY_PURPOSE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.21");
+    pub const SPC_SIPINFO: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.30");
 
     pub const TST_INFO: Oid = Oid::new_unwrap("1.2.840.113549.1.9.16.1.4");
     pub const RFC3161_COUNTER_SIGNATURE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.3.3.1");

@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 endorse-config.workspace = true
-endorse-core = { workspace = true, features = ["certum", "pkcs11"] }
+endorse-core = { workspace = true, features = ["certum", "msi", "pkcs11"] }
 rpassword = "7.5.5"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }

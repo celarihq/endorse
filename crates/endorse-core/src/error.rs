@@ -11,6 +11,10 @@ pub enum Error {
     },
     /// The file isn't a valid PE image, or has a layout we don't handle.
     Pe(String),
+    /// The file isn't a valid MSI (compound file), or can't be signed.
+    Msi(String),
+    /// The file is in a format endorse doesn't sign.
+    Unsupported(String),
     /// A key or certificate couldn't be loaded or doesn't fit.
     Key(String),
     /// The digest length doesn't match the algorithm.
@@ -41,6 +45,8 @@ impl fmt::Display for Error {
         match self {
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::Pe(msg) => write!(f, "not a signable PE file: {msg}"),
+            Self::Msi(msg) => write!(f, "not a signable MSI file: {msg}"),
+            Self::Unsupported(msg) => f.write_str(msg),
             Self::Key(msg) => f.write_str(msg),
             Self::DigestLength { expected, actual } => {
                 write!(f, "digest is {actual} bytes, expected {expected}")

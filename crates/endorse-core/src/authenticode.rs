@@ -32,6 +32,8 @@ pub struct SignOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subject {
     PeImage,
+    /// A Windows Installer file (MSI, MSP, MST) or another compound file.
+    Msi,
 }
 
 /// A finished signature, ready to embed.
@@ -343,6 +345,7 @@ fn indirect_data(
 ) -> Result<Vec<u8>, Error> {
     let data = match subject {
         Subject::PeImage => sequence(&[&oid(oids::SPC_PE_IMAGE_DATA)?, &pe_image_data()]),
+        Subject::Msi => sequence(&[&oid(oids::SPC_SIPINFO)?, &msi_sip_info()]),
     };
     let digest_info = sequence(&[digest_alg, &tlv(OCTET_STRING, file_digest)]);
     Ok(sequence(&[&data, &digest_info]))
@@ -361,6 +364,30 @@ fn pe_image_data() -> Vec<u8> {
     let empty = tlv(context_primitive(0), &[]);
     let link = constructed(context(2), &[&empty]);
     sequence(&[&flags, &constructed(context(0), &[&link])])
+}
+
+/// The Windows Installer SIP's class ID, {000C10F1-0000-0000-C000-000000000046},
+/// in the GUID's byte order.
+const MSI_SIP: [u8; 16] = [
+    0xf1, 0x10, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+/// SpcSipInfo ::= SEQUENCE {
+///     version INTEGER, sip OCTET STRING, reserved INTEGER x 5 }
+///
+/// Names the subject interface package that hashes the file: for MSI,
+/// version 1, the MSI SIP and zeros, as signtool writes it.
+fn msi_sip_info() -> Vec<u8> {
+    let zero = small_integer(0);
+    sequence(&[
+        &small_integer(1),
+        &tlv(OCTET_STRING, &MSI_SIP),
+        &zero,
+        &zero,
+        &zero,
+        &zero,
+        &zero,
+    ])
 }
 
 fn attribute(id: der::asn1::ObjectIdentifier, value: &[u8]) -> Result<Vec<u8>, Error> {

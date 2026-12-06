@@ -2,7 +2,7 @@
 
 Sign Windows binaries and other files from Linux, macOS or Windows, with the key wherever it lives: a file, a PKCS#11 token (YubiKey, Nitrokey, pico-hsm, SafeNet, Certum cards), or a cloud service such as Certum SimplySign.
 
-Work in progress. It can sign PE files (EXE, DLL, SYS, ...) with an RSA, P-256 or P-384 key from a PEM or PFX file or a PKCS#11 token, with an RFC 3161 timestamp. The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
+Work in progress. It can sign PE files (EXE, DLL, SYS, ...) and Windows Installer files (MSI, MSP, MST) with an RSA, P-256 or P-384 key from a PEM or PFX file or a PKCS#11 token, with an RFC 3161 timestamp. The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
 
 ## Signing
 
@@ -16,6 +16,7 @@ ENDORSE_KEY_PASSWORD=... endorse sign --key signer.pfx --digest sha384 -o signed
 - PFX files: modern (AES) or legacy (3DES, RC2). The password comes from `ENDORSE_KEY_PASSWORD`, or the variable `--password-env` names.
 - `--description` and `--url` set what Windows shows for the program, as signtool's `/d` and `/du` do.
 - Files are signed in place unless `-o` is given. An existing signature is replaced.
+- The format comes from the file's content, not its name, so one command can sign a mix: `endorse sign Setup.exe Setup.msi`.
 - Signatures are timestamped. Without `--timestamp-url` the servers are Certum's, DigiCert's and Sectigo's, tried in that order; with it (repeatable), only those named. `--timestamp-digest` picks the request's digest (signtool's `/td`); `--no-timestamp` leaves the timestamp out.
 - Missing intermediates are fetched (below); `--no-aia` turns that off.
 - `-v` says what was done for each file and which server stamped it.
@@ -27,7 +28,7 @@ endorse timestamp app.exe     # later, without the key
 
 `endorse timestamp` adds a timestamp to files that are already signed, or replaces the one they have, without the signing key. The file's content and signature value stay the same. It refuses files changed since they were signed. It works on files signed by signtool too.
 
-The file is read once, in one streaming pass that produces both the Authenticode hash and the PE checksum. Nothing is written until the signature has been made and checked against the certificate; the signed file is then built beside the target and renamed over it, so a failure leaves the original as it was.
+A PE file is read once, in one streaming pass that produces both the Authenticode hash and the PE checksum. An MSI is hashed as Windows hashes it: the content of every stream, plus a second hash over the streams' names, sizes and times, kept in the `MsiDigitalSignatureEx` stream as signtool writes it, so a renamed or added stream breaks the signature too. Nothing is written until the signature has been made and checked against the certificate; the signed file is then built beside the target and renamed over it, so a failure leaves the original as it was.
 
 Timestamp servers are reached over plain HTTP, as usual: the token is signed by the server, so it can't be changed in transit. endorse checks that the reply covers its signature and nonce and that the token's signature verifies against the server's certificate; whether that certificate is trusted is for Windows to decide. HTTPS servers work too; their certificates are checked against the operating system's trust store.
 
@@ -168,7 +169,7 @@ It listens on a Unix socket in a folder only you can open: `$XDG_RUNTIME_DIR/end
 mise run check
 ```
 
-Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files, and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
+Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files, and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). MSI hashes are checked against signtool's for the same file, and a change to a stream after signing must be caught. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign, including MSIs with nested storages and an MSI signed by signtool that endorse then timestamps. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
 
 The SoftHSM tests run only when `ENDORSE_TEST_SOFTHSM_MODULE` names SoftHSM's library. They need `softhsm2-util` and OpenSC's `pkcs11-tool`, which Debian and Ubuntu package (there's no current SoftHSM for Windows; WSL works). Each test builds its own token, and signing through it must give the same bytes as signing with the same key from PEM:
 
@@ -189,4 +190,4 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 3. ~~PKCS#11 and EC keys, tested against SoftHSM~~; real tokens (YubiKey, pico-hsm) still to try.
 4. ~~Certum SimplySign login and signing~~, tested against a fake service; a first live run, and sessions shared between runs, still to do.
 5. A PKCS#11 module backed by any key source, so other tools can use it.
-6. MSI, Velopack support, then CNG and other cloud services as needed.
+6. ~~MSI~~, checked against signtool, then CNG and other cloud services as needed.
