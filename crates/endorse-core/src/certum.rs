@@ -18,7 +18,7 @@
 //! module follows redirects itself and only within the endpoint's origin,
 //! so the login form, cookies and token never go anywhere else.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use der::{Decode, DecodePem, Encode};
@@ -36,6 +36,8 @@ pub const ENDPOINT: &str = "https://cloudsign.webnotarius.pl";
 const MAX_REDIRECTS: usize = 20;
 /// Polls of one task before giving up (with waits of up to 2 s each).
 const MAX_POLLS: usize = 120;
+/// A saved session is only resumed with at least this long left.
+const RESUME_MARGIN_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -91,19 +93,38 @@ impl<W: Web + ?Sized> Web for &W {
 }
 
 /// Where the one-time code for the login comes from.
-pub enum Otp {
+pub enum Otp<'a> {
     /// A code someone read off their authenticator app.
     Code(Zeroizing<String>),
     /// The TOTP seed (base32 or an `otpauth://` URI); the code is made now.
     Seed(Zeroizing<String>),
+    /// Asked for only if a login is needed, so a resumed session doesn't
+    /// use up a code (or a prompt). Must give a `Code` or a `Seed`.
+    Later(Box<dyn Fn() -> Result<Otp<'static>, String> + 'a>),
 }
 
-pub struct CertumOptions {
+/// A logged-in session, as a caller may keep it between runs.
+pub struct SavedSession {
+    /// The bearer token.
+    pub token: Zeroizing<String>,
+    /// When the token expires, in seconds since 1970, as Certum said.
+    pub expires_at: u64,
+    pub card: String,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub struct CertumOptions<'a> {
     /// Normally [`ENDPOINT`].
     pub endpoint: String,
     /// The SimplySign account's e-mail.
     pub email: String,
-    pub otp: Otp,
+    pub otp: Otp<'a>,
     pub client_id: Zeroizing<String>,
     pub client_secret: Zeroizing<String>,
     /// The card number, when the account has more than one.
@@ -119,6 +140,7 @@ fn provider_err(msg: impl Into<String>) -> Error {
 /// A Certum certificate, logged in and ready to sign.
 pub struct CertumKey<W> {
     session: Session<W>,
+    resumed: bool,
     card: String,
     /// The certificate exactly as Certum sent it; signature requests must
     /// send it back unchanged.
@@ -128,35 +150,64 @@ pub struct CertumKey<W> {
 
 impl<W: Web> CertumKey<W> {
     /// Logs in and fetches the certificate.
-    pub fn open(web: W, options: &CertumOptions) -> Result<Self, Error> {
-        Self::open_with_sleep(web, options, std::thread::sleep)
+    pub fn open(web: W, options: &CertumOptions<'_>) -> Result<Self, Error> {
+        Self::open_with(web, options, None, std::thread::sleep)
     }
 
     /// As [`open`](Self::open), waiting between task polls with `sleep`.
     pub fn open_with_sleep(
         web: W,
-        options: &CertumOptions,
+        options: &CertumOptions<'_>,
+        sleep: fn(Duration),
+    ) -> Result<Self, Error> {
+        Self::open_with(web, options, None, sleep)
+    }
+
+    /// Resumes `saved` when it has a minute or more left and Certum still
+    /// accepts it; otherwise logs in. Only a login asks for the code.
+    pub fn open_with(
+        web: W,
+        options: &CertumOptions<'_>,
+        saved: Option<SavedSession>,
         sleep: fn(Duration),
     ) -> Result<Self, Error> {
         let origin = Origin::parse(&options.endpoint)?;
-        let totp = match &options.otp {
-            Otp::Seed(seed) => Some(Totp::parse(seed)?),
-            Otp::Code(_) => None,
-        };
         let mut session = Session {
             web,
             origin,
             token: Zeroizing::new(String::new()),
+            expires_at: 0,
+            refused: Cell::new(false),
             sleep,
         };
-        let code = match (&options.otp, totp) {
-            (Otp::Code(code), _) => code.clone(),
-            (Otp::Seed(_), Some(totp)) => totp.now(),
-            (Otp::Seed(_), None) => unreachable!("parsed above"),
+        let usable = saved.filter(|s| {
+            s.expires_at > now() + RESUME_MARGIN_SECS
+                && options.card.as_ref().is_none_or(|c| *c == s.card)
+        });
+        let mut resumed = None;
+        if let Some(saved) = usable {
+            session.token = saved.token;
+            session.expires_at = saved.expires_at;
+            match session.certificate(&saved.card) {
+                Ok(certificate) => resumed = Some((saved.card, certificate)),
+                // Revoked or ended early at Certum's end: log in instead.
+                Err(_) if session.refused.get() => session.refused.set(false),
+                Err(e) => return Err(e),
+            }
+        }
+        let was_resumed = resumed.is_some();
+        let (card, certificate) = match resumed {
+            Some(found) => found,
+            None => {
+                let code = login_code(&options.otp)?;
+                let (token, lifetime) = session.login(options, &code)?;
+                session.token = token;
+                session.expires_at = now() + lifetime;
+                let card = session.choose_card(options.card.as_deref())?;
+                let certificate = session.certificate(&card)?;
+                (card, certificate)
+            }
         };
-        session.token = session.login(options, &code)?;
-        let card = session.choose_card(options.card.as_deref())?;
-        let certificate = session.certificate(&card)?;
         let leaf = parse_certificate(&certificate)?;
         let algorithm = KeyAlgorithm::of_spki(
             &leaf
@@ -180,6 +231,7 @@ impl<W: Web> CertumKey<W> {
         crate::chain::check_code_signing(&chain[0])?;
         Ok(Self {
             session,
+            resumed: was_resumed,
             card,
             certificate,
             chain,
@@ -189,6 +241,32 @@ impl<W: Web> CertumKey<W> {
     /// The card number in use.
     pub fn card(&self) -> &str {
         &self.card
+    }
+
+    /// Whether a saved session was resumed rather than a new login made.
+    pub fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// The session, for a caller to keep and resume later.
+    pub fn session(&self) -> SavedSession {
+        SavedSession {
+            token: self.session.token.clone(),
+            expires_at: self.session.expires_at,
+            card: self.card.clone(),
+        }
+    }
+}
+
+/// The one-time code for a login.
+fn login_code(otp: &Otp<'_>) -> Result<Zeroizing<String>, Error> {
+    match otp {
+        Otp::Code(code) => Ok(code.clone()),
+        Otp::Seed(seed) => Ok(Totp::parse(seed)?.now()),
+        Otp::Later(ask) => match ask().map_err(provider_err)? {
+            Otp::Later(_) => Err(provider_err("the one-time code source gave another source")),
+            given => login_code(&given),
+        },
     }
 }
 
@@ -253,6 +331,10 @@ struct Session<W> {
     web: W,
     origin: Origin,
     token: Zeroizing<String>,
+    /// Seconds since 1970.
+    expires_at: u64,
+    /// Set when Certum refused the token (HTTP 401).
+    refused: Cell<bool>,
     sleep: fn(Duration),
 }
 
@@ -303,8 +385,13 @@ impl<W: Web> Session<W> {
         }
     }
 
-    /// The CAS login and the token exchange.
-    fn login(&self, options: &CertumOptions, code: &str) -> Result<Zeroizing<String>, Error> {
+    /// The CAS login and the token exchange: the token and its lifetime
+    /// in seconds.
+    fn login(
+        &self,
+        options: &CertumOptions<'_>,
+        code: &str,
+    ) -> Result<(Zeroizing<String>, u64), Error> {
         let ep = &self.origin.text;
         let redirect_uri = format!("{ep}/redirect");
         let scope = format!("{ep}/idp/oauth2.0/profile");
@@ -388,7 +475,12 @@ impl<W: Web> Session<W> {
         })?;
         match json.get("access_token").and_then(Value::as_str) {
             Some(token) if response.status == 200 && !token.is_empty() => {
-                Ok(Zeroizing::new(token.to_string()))
+                // Certum says 1800; without a figure, assume less.
+                let lifetime = json
+                    .get("expires_in")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(900);
+                Ok((Zeroizing::new(token.to_string()), lifetime))
             }
             _ => Err(provider_err(format!(
                 "the token request failed (HTTP {}): {}; check the client ID and secret",
@@ -464,6 +556,7 @@ impl<W: Web> Session<W> {
         let mut response = self.send(&first)?;
         for _ in 0..MAX_POLLS {
             if response.status == 401 {
+                self.refused.set(true);
                 return Err(provider_err(
                     "the session was refused (HTTP 401); it may have expired",
                 ));

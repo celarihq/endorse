@@ -59,6 +59,8 @@ pub(crate) struct ProfileModel {
     pub card: Option<String>,
     /// Certum's service; only changed for testing.
     pub endpoint: Option<String>,
+    /// `login` (each run) or `cache` (keep the token in the OS keystore).
+    pub session: Option<String>,
 }
 
 /// `key = "…"` (a file path, or for PKCS#11 a label), or `key = { label, id }`.

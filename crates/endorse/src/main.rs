@@ -1,12 +1,16 @@
 mod http;
 mod prompt;
+mod session_cache;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use endorse_config::{Config, Environment, Provider, TimestampSettings, TokenChoice, process_var};
+use endorse_config::{
+    CodeSource, Config, Environment, Provider, SessionMode, TimestampSettings, TokenChoice,
+    process_var,
+};
 use endorse_core::KeySource;
 use endorse_core::aia::{self, WithChain};
 use endorse_core::authenticode::SignOptions;
@@ -48,6 +52,8 @@ enum Command {
     Sign(SignArgs),
     /// Add or replace the timestamp on signed PE files, without the key.
     Timestamp(TimestampCommandArgs),
+    /// Forget the profile's saved Certum session (`session = "cache"`).
+    Logout,
 }
 
 #[derive(Args)]
@@ -163,6 +169,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::Sign(args) => sign(&cli, args),
         Command::Timestamp(args) => timestamp(&cli, args),
+        Command::Logout => logout(&cli),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -231,7 +238,13 @@ fn load_certificates(path: &Path) -> Result<Vec<x509_cert::Certificate>, String>
 }
 
 /// Opens the key a profile names.
-fn open_provider(provider: &Provider) -> Result<Box<dyn KeySource>, String> {
+/// `login_code` gives a Certum profile's one-time code or seed, and is
+/// called only if a login is needed.
+fn open_provider(
+    provider: &Provider,
+    login_code: &dyn Fn() -> Result<Zeroizing<String>, String>,
+    verbose: bool,
+) -> Result<Box<dyn KeySource>, String> {
     match provider {
         Provider::File {
             key,
@@ -286,18 +299,21 @@ fn open_provider(provider: &Provider) -> Result<Box<dyn KeySource>, String> {
         Provider::Certum {
             endpoint,
             email,
-            otp,
-            seed,
+            code,
+            session,
             client_id,
             client_secret,
             card,
             cert,
         } => {
-            let otp = match (otp, seed) {
-                (Some(code), _) => Otp::Code(code.clone()),
-                (None, Some(seed)) => Otp::Seed(seed.clone()),
-                (None, None) => unreachable!("the profile check asks for one"),
-            };
+            let source = *code;
+            let otp = Otp::Later(Box::new(move || {
+                let value = login_code()?;
+                Ok(match source {
+                    CodeSource::Otp => Otp::Code(value),
+                    CodeSource::Seed => Otp::Seed(value),
+                })
+            }));
             let options = CertumOptions {
                 endpoint: endpoint
                     .clone()
@@ -312,11 +328,50 @@ fn open_provider(provider: &Provider) -> Result<Box<dyn KeySource>, String> {
                     None => Vec::new(),
                 },
             };
-            Ok(Box::new(
-                CertumKey::open(CertumWeb::new(), &options).map_err(|e| e.to_string())?,
-            ))
+            let cache = (*session == SessionMode::Cache)
+                .then(|| session_cache::entry_name(&options.endpoint, email, client_id));
+            let store = session_cache::store_name();
+            let saved = match (&cache, store) {
+                (Some(_), None) => {
+                    eprintln!(
+                        "warning: there's no keystore here to keep the Certum session in; logging in"
+                    );
+                    None
+                }
+                (Some(name), Some(store)) => session_cache::load(name).unwrap_or_else(|e| {
+                    eprintln!("warning: reading the saved Certum session from {store}: {e}");
+                    None
+                }),
+                (None, _) => None,
+            };
+            let key = CertumKey::open_with(CertumWeb::new(), &options, saved, std::thread::sleep)
+                .map_err(|e| e.to_string())?;
+            if let (Some(name), Some(store)) = (&cache, store) {
+                let minutes = key.session().expires_at.saturating_sub(unix_now()) / 60;
+                if key.resumed() {
+                    if verbose {
+                        eprintln!("reusing the saved Certum session ({minutes} min left)");
+                    }
+                } else {
+                    match session_cache::save(name, &key.session()) {
+                        Ok(()) if verbose => {
+                            eprintln!("kept the Certum session in {store} for {minutes} min")
+                        }
+                        Ok(()) => {}
+                        Err(e) => eprintln!("warning: keeping the Certum session in {store}: {e}"),
+                    }
+                }
+            }
+            Ok(Box::new(key))
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Timestamp settings after the command line has had its say.
@@ -396,7 +451,8 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
             overrides: &overrides,
         };
         let resolved = profile.resolve(&env).map_err(|e| e.to_string())?;
-        key = open_provider(&resolved.provider)?;
+        let login_code = || profile.login_code(&env).map_err(|e| e.to_string());
+        key = open_provider(&resolved.provider, &login_code, cli.verbose)?;
         profile_settings = Some(resolved);
     }
     let key = if args.no_aia {
@@ -496,6 +552,46 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
                 None => eprintln!("signed {} (no timestamp)", output.display()),
             }
         }
+    }
+    Ok(())
+}
+
+/// Deletes the profile's saved Certum session.
+fn logout(cli: &Cli) -> Result<(), String> {
+    let config = load_config(cli)?.ok_or("no endorse.toml, so no profile to log out of")?;
+    let profile = config
+        .profile(profile_name(cli).as_deref())
+        .map_err(|e| e.to_string())?;
+    let overrides = BTreeMap::new();
+    let prompter = prompt::Terminal;
+    let env = Environment {
+        var: &process_var,
+        interactive: prompt::interactive(),
+        prompter: Some(&prompter),
+        overrides: &overrides,
+    };
+    let resolved = profile
+        .resolve_without_code(&env)
+        .map_err(|e| e.to_string())?;
+    let Provider::Certum {
+        endpoint,
+        email,
+        client_id,
+        ..
+    } = &resolved.provider
+    else {
+        return Err(format!(
+            "profile \"{}\" isn't a certum profile; only those keep a session",
+            resolved.name
+        ));
+    };
+    let endpoint = endpoint
+        .clone()
+        .unwrap_or_else(|| endorse_core::certum::ENDPOINT.to_string());
+    let name = session_cache::entry_name(&endpoint, email, client_id);
+    match session_cache::delete(&name)? {
+        true => eprintln!("forgot the saved Certum session for {email}"),
+        false => eprintln!("there was no saved Certum session for {email}"),
     }
     Ok(())
 }

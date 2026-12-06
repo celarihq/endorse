@@ -105,6 +105,7 @@ client_id     = "${env.CERTUM_CLIENT_ID}"
 client_secret = "${env.CERTUM_CLIENT_SECRET}"
 cert          = "certum-code-signing-ca.pem"  # optional: else fetched from Certum
 card          = "1234567"              # only when the account has several
+session       = "cache"                # keep the login between runs; default "login"
 
 [profiles.certum.inputs.seed]
 env = "CERTUM_TOTP_SEED"
@@ -120,10 +121,20 @@ Only the hash leaves the machine. Certum signs it in its HSM, and endorse checks
 
 Things to know:
 
-- A one-time code works once. Two runs started within the same 30 seconds can't both log in, so sign many files in one run (`endorse sign a.exe b.dll …`), which logs in once.
-- The login lasts about 30 minutes, which is plenty for one run.
+- A one-time code works once. Two runs started within the same 30 seconds can't both log in, so sign many files in one run (`endorse sign a.exe b.dll …`), which logs in once, or keep the session (below).
+- The one-time code (or seed) is asked for only when endorse actually logs in.
 - Certum's keys are RSA; that's all endorse accepts from it for now.
 - Certum sends only your certificate. endorse fetches Certum's intermediate from its AIA link; for offline builds, give it with `cert`.
+
+#### Keeping the session between runs
+
+Tools such as Velopack run the signing command several times per build, seconds apart, and each run would need a new code. With `session = "cache"`, the first run keeps Certum's session token and later runs reuse it until it expires (Certum gives 30 minutes; endorse stops using it a minute early). It's kept only in the operating system's keystore:
+
+- Windows: Credential Manager, for this logon only, so Windows deletes it at logoff and it never roams.
+- macOS: the login keychain. endorse deletes it when it finds it expired.
+- Linux: the kernel's session keyring, in memory only. The kernel deletes it when the token expires.
+
+Where there's no keystore, nothing is kept and every run logs in. `endorse logout` deletes the saved session at once. A session Certum refuses (revoked, or ended early) is replaced by a new login. The keystore entry holds the token, its expiry and the card number, under a name derived from the endpoint, e-mail and client ID.
 
 ## Checks
 

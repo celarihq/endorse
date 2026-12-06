@@ -349,3 +349,47 @@ fn a_certificate_alone_gets_a_warning_unless_aia_is_off() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stderr(&out).is_empty(), "{}", stderr(&out));
 }
+
+#[test]
+fn logout_forgets_only_certum_sessions() {
+    let toml = CERTUM_PROFILE.replace(
+        "timestamp = false",
+        "timestamp = false\nsession = \"cache\"",
+    );
+    let p = Project::new("logout", &toml);
+    let env = [
+        ("CERTUM_EMAIL", "logout-test@example.com"),
+        ("CERTUM_CLIENT_ID", "id"),
+        ("CERTUM_CLIENT_SECRET", "secret"),
+    ];
+    let out = p.run(&["logout"], &env);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("there was no saved Certum session for logout-test@example.com"),
+        "{}",
+        stderr(&out)
+    );
+
+    // With nothing to resume, a cache profile logs in as usual: here the
+    // service can't be reached, and nothing is kept.
+    let mut with_code = env.to_vec();
+    with_code.push(("CERTUM_OTP", "123456"));
+    let out = p.run(&["sign", "app.exe"], &with_code);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("can't reach"), "{}", stderr(&out));
+    let out = p.run(&["logout"], &env);
+    assert!(
+        stderr(&out).contains("there was no saved"),
+        "{}",
+        stderr(&out)
+    );
+
+    let p = Project::new("logout-file", PFX_PROFILE);
+    let out = p.run(&["logout"], &[("SIGN_PFX_PASSWORD", "x")]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("isn't a certum profile"),
+        "{}",
+        stderr(&out)
+    );
+}

@@ -199,16 +199,34 @@ pub enum Provider {
         /// Certum's service, when not the usual one.
         endpoint: Option<String>,
         email: String,
-        /// A one-time code to log in with, or else
-        otp: Option<Zeroizing<String>>,
-        /// the TOTP seed to make one from.
-        seed: Option<Zeroizing<String>>,
+        /// Where the login's one-time code comes from. It's resolved only
+        /// when a login happens, with [`Profile::login_code`].
+        code: CodeSource,
+        session: SessionMode,
         client_id: Zeroizing<String>,
         client_secret: Zeroizing<String>,
         card: Option<String>,
         /// Intermediate certificates (PEM).
         cert: Option<PathBuf>,
     },
+}
+
+/// Which setting gives a Certum login its one-time code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeSource {
+    /// `otp`: a code someone typed.
+    Otp,
+    /// `seed`: the TOTP seed, to make the code from.
+    Seed,
+}
+
+/// How a Certum profile keeps its login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    /// Log in on every run.
+    Login,
+    /// Keep the token in the OS keystore until it expires.
+    Cache,
 }
 
 /// Which token a PKCS#11 profile names.
@@ -344,8 +362,6 @@ impl<'a> Profile<'a> {
             ("serial", m.serial.as_deref()),
             ("pin", m.pin.as_deref()),
             ("email", m.email.as_deref()),
-            ("otp", m.otp.as_deref()),
-            ("seed", m.seed.as_deref()),
             ("client_id", m.client_id.as_deref()),
             ("client_secret", m.client_secret.as_deref()),
             ("card", m.card.as_deref()),
@@ -364,6 +380,15 @@ impl<'a> Profile<'a> {
             }
         }
         out
+    }
+
+    /// Settings resolved only when needed: the login's one-time code.
+    fn deferred(&self) -> Vec<(&'static str, &'a str)> {
+        let m = self.model;
+        [("otp", m.otp.as_deref()), ("seed", m.seed.as_deref())]
+            .into_iter()
+            .filter_map(|(name, v)| v.map(|v| (name, v)))
+            .collect()
     }
 
     /// Checks the profile without resolving anything: a known provider
@@ -430,6 +455,13 @@ impl<'a> Profile<'a> {
                         "the certum provider needs one of `otp` (a one-time code) and `seed` (the TOTP seed)",
                     ));
                 }
+                if let Some(mode) = &m.session
+                    && !matches!(mode.as_str(), "login" | "cache")
+                {
+                    return Err(self.error(format!(
+                        "`session` is \"{mode}\"; use \"login\" or \"cache\""
+                    )));
+                }
             }
             _ => {}
         }
@@ -450,6 +482,7 @@ impl<'a> Profile<'a> {
             ("client_secret", m.client_secret.is_some(), &["certum"]),
             ("card", m.card.is_some(), &["certum"]),
             ("endpoint", m.endpoint.is_some(), &["certum"]),
+            ("session", m.session.is_some(), &["certum"]),
         ];
         let stray: Vec<String> = specific
             .iter()
@@ -466,7 +499,7 @@ impl<'a> Profile<'a> {
                 return Err(self.error(format!("input \"{name}\" needs `env`, `prompt` or both")));
             }
         }
-        for (setting, value) in self.templated() {
+        for (setting, value) in self.templated().into_iter().chain(self.deferred()) {
             let parts =
                 template::parse(value).map_err(|e| self.error(format!("`{setting}`: {e}")))?;
             for part in parts {
@@ -504,9 +537,30 @@ impl<'a> Profile<'a> {
 
     /// Resolves everything needed to sign. Every input is resolved before
     /// any key is touched; all the missing ones are reported together.
+    /// A Certum login's code is resolved later ([`Profile::login_code`]),
+    /// but when every run logs in, it's checked for here too.
     pub fn resolve(&self, env: &Environment<'_>) -> Result<Resolved, Error> {
+        let login_certain = self.model.session.as_deref() != Some("cache");
+        self.resolve_with(env, login_certain)
+    }
+
+    /// As [`resolve`](Self::resolve), without checking that a login's code
+    /// could be had: for `endorse logout`, which never logs in.
+    pub fn resolve_without_code(&self, env: &Environment<'_>) -> Result<Resolved, Error> {
+        self.resolve_with(env, false)
+    }
+
+    fn resolve_with(&self, env: &Environment<'_>, check_code: bool) -> Result<Resolved, Error> {
         let values = Values::new(self, env);
-        values.prefetch(self.templated().into_iter().map(|(_, v)| v))?;
+        let deferred = if check_code {
+            self.deferred()
+        } else {
+            Vec::new()
+        };
+        values.prefetch(
+            self.templated().into_iter().map(|(_, v)| v),
+            deferred.into_iter().map(|(_, v)| v),
+        )?;
         let m = self.model;
         let text = |setting: &str, v: &Option<String>| -> Result<Option<String>, Error> {
             v.as_deref()
@@ -592,16 +646,15 @@ impl<'a> Profile<'a> {
                 Provider::Certum {
                     endpoint: text("endpoint", &m.endpoint)?,
                     email: required("email", &m.email)?.to_string(),
-                    otp: m
-                        .otp
-                        .as_deref()
-                        .map(|v| values.expand("otp", v))
-                        .transpose()?,
-                    seed: m
-                        .seed
-                        .as_deref()
-                        .map(|v| values.expand("seed", v))
-                        .transpose()?,
+                    code: if m.otp.is_some() {
+                        CodeSource::Otp
+                    } else {
+                        CodeSource::Seed
+                    },
+                    session: match m.session.as_deref() {
+                        Some("cache") => SessionMode::Cache,
+                        _ => SessionMode::Login,
+                    },
                     client_id: required("client_id", &m.client_id)?,
                     client_secret: required("client_secret", &m.client_secret)?,
                     card: text("card", &m.card)?,
@@ -625,9 +678,22 @@ impl<'a> Profile<'a> {
     pub fn timestamp(&self, env: &Environment<'_>) -> Result<TimestampSettings, Error> {
         let values = Values::new(self, env);
         if let Some(TimestampModel::On(t)) = &self.model.timestamp {
-            values.prefetch(t.urls.iter().map(String::as_str))?;
+            values.prefetch(t.urls.iter().map(String::as_str), std::iter::empty())?;
         }
         self.timestamp_with(&values)
+    }
+
+    /// The one-time code (`otp`) or seed (`seed`) of a Certum profile,
+    /// asked for now if it has to be. Called only when a login happens.
+    pub fn login_code(&self, env: &Environment<'_>) -> Result<Zeroizing<String>, Error> {
+        let (setting, value) = self
+            .deferred()
+            .into_iter()
+            .next()
+            .ok_or_else(|| self.error("there's no `otp` or `seed`"))?;
+        let values = Values::new(self, env);
+        values.prefetch(std::iter::once(value), std::iter::empty())?;
+        values.expand(setting, value)
     }
 
     fn timestamp_with(&self, values: &Values<'_, '_>) -> Result<TimestampSettings, Error> {
@@ -669,11 +735,33 @@ impl<'p, 'e> Values<'p, 'e> {
         }
     }
 
-    /// Resolves every input and environment variable the values use,
-    /// reporting all that are missing at once.
-    fn prefetch<'v>(&self, values: impl Iterator<Item = &'v str>) -> Result<(), Error> {
+    /// Resolves every input and environment variable `values` use, and
+    /// checks that those `deferred` uses could be resolved later (without
+    /// asking yet), reporting all that are missing at once.
+    fn prefetch<'v>(
+        &self,
+        values: impl Iterator<Item = &'v str>,
+        deferred: impl Iterator<Item = &'v str>,
+    ) -> Result<(), Error> {
         let mut missing = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
+        for value in deferred {
+            for part in template::parse(value).map_err(|e| self.profile.error(e))? {
+                match part {
+                    Part::Input(name) if seen.insert(format!("input.{name}")) => {
+                        if let Err(e) = self.available(&name) {
+                            missing.push(e);
+                        }
+                    }
+                    Part::Env(var)
+                        if seen.insert(format!("env.{var}")) && (self.env.var)(&var).is_none() =>
+                    {
+                        missing.push(format!("set {var}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
         for value in values {
             for part in template::parse(value).map_err(|e| self.profile.error(e))? {
                 match part {
@@ -700,6 +788,23 @@ impl<'p, 'e> Values<'p, 'e> {
         }
     }
 
+    /// Whether input `name` could be resolved, without asking for it.
+    fn available(&self, name: &str) -> Result<(), String> {
+        let spec: &InputModel = &self.profile.model.inputs[name];
+        let given = self.env.overrides.contains_key(name)
+            || spec
+                .env
+                .as_deref()
+                .and_then(|e| (self.env.var)(e))
+                .is_some()
+            || (spec.prompt.is_some() && self.env.interactive && self.env.prompter.is_some());
+        if given {
+            Ok(())
+        } else {
+            Err(missing_input(name, spec))
+        }
+    }
+
     /// The value of input `name`: command line, then environment, then a
     /// prompt when allowed.
     fn input(&self, name: &str) -> Result<(), String> {
@@ -716,17 +821,7 @@ impl<'p, 'e> Values<'p, 'e> {
                 (Some(question), Some(prompter)) if self.env.interactive => prompter
                     .ask(question, spec.secret)
                     .map_err(|e| format!("input \"{name}\": {e}"))?,
-                _ => {
-                    return Err(match (&spec.env, &spec.prompt) {
-                        (Some(var), Some(_)) => format!(
-                            "input \"{name}\": set {var} (there's no prompt without a terminal, or in CI)"
-                        ),
-                        (Some(var), None) => format!("input \"{name}\": set {var}"),
-                        (None, _) => format!(
-                            "input \"{name}\": it can only be asked for at a terminal; pass --input {name}=VALUE"
-                        ),
-                    });
-                }
+                _ => return Err(missing_input(name, spec)),
             }
         };
         self.inputs
@@ -755,6 +850,19 @@ impl<'p, 'e> Values<'p, 'e> {
             }
         }
         Ok(out)
+    }
+}
+
+/// What to do about input `name` having no value.
+fn missing_input(name: &str, spec: &InputModel) -> String {
+    match (&spec.env, &spec.prompt) {
+        (Some(var), Some(_)) => {
+            format!("input \"{name}\": set {var} (there's no prompt without a terminal, or in CI)")
+        }
+        (Some(var), None) => format!("input \"{name}\": set {var}"),
+        (None, _) => format!(
+            "input \"{name}\": it can only be asked for at a terminal; pass --input {name}=VALUE"
+        ),
     }
 }
 

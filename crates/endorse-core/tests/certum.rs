@@ -15,7 +15,9 @@ use common::{Scratch, fixture, test_key};
 use der::DecodePem;
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
-use endorse_core::certum::{CertumKey, CertumOptions, Method, Otp, Request, Response, Web};
+use endorse_core::certum::{
+    CertumKey, CertumOptions, Method, Otp, Request, Response, SavedSession, Web,
+};
 use endorse_core::totp::Totp;
 use endorse_core::{DigestAlgorithm, Error, KeySource, pe};
 use serde_json::{Value, json};
@@ -358,7 +360,7 @@ impl Fake {
     }
 }
 
-fn options(otp: Otp) -> CertumOptions {
+fn options(otp: Otp<'_>) -> CertumOptions<'_> {
     CertumOptions {
         endpoint: ENDPOINT.into(),
         email: EMAIL.into(),
@@ -372,7 +374,7 @@ fn options(otp: Otp) -> CertumOptions {
     }
 }
 
-fn code() -> Otp {
+fn code() -> Otp<'static> {
     Otp::Code(Zeroizing::new(CODE.into()))
 }
 
@@ -557,4 +559,88 @@ fn choosing_a_card() {
         .unwrap()
         .to_string();
     assert!(err.contains("no cards"), "{err}");
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// A code source that counts how often it's asked.
+fn counted_code() -> (Otp<'static>, std::rc::Rc<std::cell::Cell<u32>>) {
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = asked.clone();
+    let otp = Otp::Later(Box::new(move || {
+        counter.set(counter.get() + 1);
+        Ok(Otp::Code(Zeroizing::new(CODE.into())))
+    }));
+    (otp, asked)
+}
+
+fn logins(fake: &Fake) -> usize {
+    fake.log
+        .borrow()
+        .iter()
+        .filter(|l| l.url.contains("/idp/"))
+        .count()
+}
+
+#[test]
+fn a_saved_session_is_resumed_without_a_login() {
+    let first = Fake::new();
+    let key = open(&first, &options(code())).unwrap();
+    assert!(!key.resumed());
+    let saved = key.session();
+    assert_eq!(saved.token.as_str(), TOKEN);
+    assert_eq!(saved.card, "1001");
+    let left = saved.expires_at - unix_now();
+    assert!(
+        (1790..=1800).contains(&left),
+        "1800 s from expires_in: {left}"
+    );
+
+    let second = Fake::new();
+    let (otp, asked) = counted_code();
+    let key = CertumKey::open_with(&second, &options(otp), Some(saved), no_sleep).unwrap();
+    assert!(key.resumed());
+    assert_eq!(asked.get(), 0, "no code needed");
+    assert_eq!(logins(&second), 0, "no login");
+    let digest = [9u8; 32];
+    assert_eq!(
+        key.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
+        test_key()
+            .sign_digest(DigestAlgorithm::Sha256, &digest)
+            .unwrap()
+    );
+}
+
+#[test]
+fn an_unusable_saved_session_means_a_login() {
+    let saved = |token: &str, expires_at: u64, card: &str| SavedSession {
+        token: Zeroizing::new(token.into()),
+        expires_at,
+        card: card.into(),
+    };
+    let soon = unix_now() + 30;
+    let later = unix_now() + 1000;
+    let mut other_card = options(code());
+    other_card.card = Some("1001".into());
+    for (name, session) in [
+        ("nearly expired", saved(TOKEN, soon, "1001")),
+        ("refused by Certum", saved("AT-OLD", later, "1001")),
+        ("for another card", saved(TOKEN, later, "2002")),
+    ] {
+        let fake = Fake::new();
+        let (otp, asked) = counted_code();
+        let mut opts = options(otp);
+        opts.card = other_card.card.clone();
+        let key = CertumKey::open_with(&fake, &opts, Some(session), no_sleep)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!key.resumed(), "{name}");
+        assert_eq!(asked.get(), 1, "{name}: one code for one login");
+        assert!(logins(&fake) > 0, "{name}");
+        assert_eq!(key.session().token.as_str(), TOKEN, "{name}: the new token");
+    }
 }

@@ -556,6 +556,7 @@ otp = "${input.otp}"
 client_id = "${env.CERTUM_CLIENT_ID}"
 client_secret = "${env.CERTUM_CLIENT_SECRET}"
 card = "1001"
+session = "cache"
 
 [profiles.typed.inputs.otp]
 prompt = "Certum one-time code"
@@ -581,12 +582,13 @@ fn certum_profiles_resolve() {
         overrides: &overrides,
     };
 
-    let r = cfg.profile(Some("certum")).unwrap().resolve(&env).unwrap();
+    let profile = cfg.profile(Some("certum")).unwrap();
+    let r = profile.resolve(&env).unwrap();
     let Provider::Certum {
         endpoint,
         email,
-        otp,
-        seed,
+        code,
+        session,
         client_id,
         client_secret,
         card,
@@ -597,8 +599,9 @@ fn certum_profiles_resolve() {
     };
     assert_eq!(*endpoint, None);
     assert_eq!(email, "signer@example.com");
-    assert!(otp.is_none());
-    assert_eq!(seed.as_deref().map(|s| s.as_str()), Some("GEZA"));
+    assert_eq!(*code, CodeSource::Seed);
+    assert_eq!(*session, SessionMode::Login);
+    assert_eq!(profile.login_code(&env).unwrap().as_str(), "GEZA");
     assert_eq!(client_id.as_str(), "id");
     assert_eq!(client_secret.as_str(), "secret");
     assert_eq!(*card, None);
@@ -611,13 +614,24 @@ fn certum_profiles_resolve() {
         "the seed came from the environment"
     );
 
-    // The code someone types: asked at the terminal, hidden.
-    let r = cfg.profile(Some("typed")).unwrap().resolve(&env).unwrap();
-    let Provider::Certum { otp, card, .. } = &r.provider else {
+    // The code someone types: not asked for while resolving, only when a
+    // login needs it, and then hidden.
+    let typed = cfg.profile(Some("typed")).unwrap();
+    let r = typed.resolve(&env).unwrap();
+    let Provider::Certum {
+        code,
+        card,
+        session,
+        ..
+    } = &r.provider
+    else {
         panic!("{:?}", r.provider);
     };
-    assert_eq!(otp.as_deref().map(|s| s.as_str()), Some("123456"));
+    assert_eq!(*code, CodeSource::Otp);
+    assert_eq!(*session, SessionMode::Cache);
     assert_eq!(card.as_deref(), Some("1001"));
+    assert!(fake.asked.borrow().is_empty(), "not asked yet");
+    assert_eq!(typed.login_code(&env).unwrap().as_str(), "123456");
     assert_eq!(
         *fake.asked.borrow(),
         vec![("Certum one-time code".to_string(), true)]
@@ -646,6 +660,17 @@ fn certum_profiles_resolve() {
     ] {
         assert!(err.contains(var), "{var} in: {err}");
     }
+
+    // With a cached session, the code may never be needed, so it isn't
+    // asked about until a login happens.
+    let err = cfg
+        .profile(Some("typed"))
+        .unwrap()
+        .resolve(&env)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("CERTUM_CLIENT_ID"), "{err}");
+    assert!(!err.contains("otp"), "{err}");
 }
 
 #[test]
@@ -668,6 +693,18 @@ fn certum_mistakes() {
             "`seed` is for the certum provider, not file",
         ),
         (format!("{full}otp = \"1\"\npasword = \"x\"\n"), "pasword"),
+        (
+            format!("{full}otp = \"1\"\nsession = \"forever\"\n"),
+            "use \"login\" or \"cache\"",
+        ),
+        (
+            "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nsession = \"cache\"\n".to_string(),
+            "`session` is for the certum provider, not file",
+        ),
+        (
+            format!("{full}otp = \"${{input.nope}}\"\n"),
+            "there's no [profiles.p.inputs.nope]",
+        ),
     ];
     for (text, expected) in cases {
         let err = config(&text).unwrap_err().to_string();
