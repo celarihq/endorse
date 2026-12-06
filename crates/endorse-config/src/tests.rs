@@ -487,7 +487,7 @@ key = \"k\"
 pin = \"1\"
 "
             .to_string(),
-            "only apply to the pkcs11",
+            "`pin` is for the pkcs11 provider, not file",
         ),
         (
             "[profiles.p]
@@ -533,4 +533,144 @@ key = { label = \"x\" }
         err.contains(&format!("add module.{}", std::env::consts::OS)),
         "{err}"
     );
+}
+
+const CERTUM: &str = r#"
+[profiles.certum]
+provider = "certum"
+email = "${env.CERTUM_EMAIL}"
+seed = "${input.seed}"
+client_id = "${env.CERTUM_CLIENT_ID}"
+client_secret = "${env.CERTUM_CLIENT_SECRET}"
+cert = "certs/certum-code-signing-2021.pem"
+
+[profiles.certum.inputs.seed]
+env = "CERTUM_TOTP_SEED"
+prompt = "Certum TOTP seed"
+secret = true
+
+[profiles.typed]
+provider = "certum"
+email = "signer@example.com"
+otp = "${input.otp}"
+client_id = "${env.CERTUM_CLIENT_ID}"
+client_secret = "${env.CERTUM_CLIENT_SECRET}"
+card = "1001"
+
+[profiles.typed.inputs.otp]
+prompt = "Certum one-time code"
+secret = true
+"#;
+
+#[test]
+fn certum_profiles_resolve() {
+    let cfg = config(CERTUM).unwrap();
+    let fake = Fake::new(&[
+        ("CERTUM_EMAIL", "signer@example.com"),
+        ("CERTUM_TOTP_SEED", "GEZA"),
+        ("CERTUM_CLIENT_ID", "id"),
+        ("CERTUM_CLIENT_SECRET", "secret"),
+    ])
+    .answering(&["123456"]);
+    let var = |n: &str| fake.var(n);
+    let overrides = BTreeMap::new();
+    let env = Environment {
+        var: &var,
+        interactive: true,
+        prompter: Some(&fake),
+        overrides: &overrides,
+    };
+
+    let r = cfg.profile(Some("certum")).unwrap().resolve(&env).unwrap();
+    let Provider::Certum {
+        endpoint,
+        email,
+        otp,
+        seed,
+        client_id,
+        client_secret,
+        card,
+        cert,
+    } = &r.provider
+    else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(*endpoint, None);
+    assert_eq!(email, "signer@example.com");
+    assert!(otp.is_none());
+    assert_eq!(seed.as_deref().map(|s| s.as_str()), Some("GEZA"));
+    assert_eq!(client_id.as_str(), "id");
+    assert_eq!(client_secret.as_str(), "secret");
+    assert_eq!(*card, None);
+    assert_eq!(
+        cert.as_deref(),
+        Some(Path::new("/project/certs/certum-code-signing-2021.pem"))
+    );
+    assert!(
+        fake.asked.borrow().is_empty(),
+        "the seed came from the environment"
+    );
+
+    // The code someone types: asked at the terminal, hidden.
+    let r = cfg.profile(Some("typed")).unwrap().resolve(&env).unwrap();
+    let Provider::Certum { otp, card, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(otp.as_deref().map(|s| s.as_str()), Some("123456"));
+    assert_eq!(card.as_deref(), Some("1001"));
+    assert_eq!(
+        *fake.asked.borrow(),
+        vec![("Certum one-time code".to_string(), true)]
+    );
+
+    // In CI with nothing set, every missing value is named at once.
+    let empty = Fake::new(&[]);
+    let var = |n: &str| empty.var(n);
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let err = cfg
+        .profile(Some("certum"))
+        .unwrap()
+        .resolve(&env)
+        .unwrap_err()
+        .to_string();
+    for var in [
+        "CERTUM_EMAIL",
+        "CERTUM_TOTP_SEED",
+        "CERTUM_CLIENT_ID",
+        "CERTUM_CLIENT_SECRET",
+    ] {
+        assert!(err.contains(var), "{var} in: {err}");
+    }
+}
+
+#[test]
+fn certum_mistakes() {
+    let base = "[profiles.p]\nprovider = \"certum\"\n";
+    let full = format!("{base}email = \"e\"\nclient_id = \"i\"\nclient_secret = \"s\"\n");
+    let cases = [
+        (
+            format!("{base}otp = \"1\"\n"),
+            "needs `email`, `client_id`, `client_secret`",
+        ),
+        (full.clone(), "one of `otp`"),
+        (format!("{full}otp = \"1\"\nseed = \"S\"\n"), "one of `otp`"),
+        (
+            format!("{full}otp = \"1\"\npin = \"1\"\nkey = \"k\"\n"),
+            "`key` is for the file and pkcs11 provider; `pin` is for the pkcs11 provider, not certum",
+        ),
+        (
+            "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nseed = \"S\"\n".to_string(),
+            "`seed` is for the certum provider, not file",
+        ),
+        (format!("{full}otp = \"1\"\npasword = \"x\"\n"), "pasword"),
+    ];
+    for (text, expected) in cases {
+        let err = config(&text).unwrap_err().to_string();
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    }
 }

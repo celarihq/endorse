@@ -9,6 +9,8 @@
 pub mod asn1;
 pub mod authenticode;
 pub mod backend;
+#[cfg(feature = "certum")]
+pub mod certum;
 #[cfg(feature = "rustcrypto")]
 mod chain;
 
@@ -19,6 +21,8 @@ pub mod pe;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
 pub mod timestamp;
+#[cfg(feature = "certum")]
+pub mod totp;
 
 use der::asn1::ObjectIdentifier;
 pub use error::Error;

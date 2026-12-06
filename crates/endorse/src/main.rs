@@ -10,13 +10,14 @@ use endorse_config::{Config, Environment, Provider, TimestampSettings, TokenChoi
 use endorse_core::KeySource;
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
+use endorse_core::certum::{CertumKey, CertumOptions, Otp};
 use endorse_core::file_key::FileKey;
 use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector};
 use endorse_core::timestamp::{DEFAULT_SERVERS, Rfc3161, Timestamper};
 use endorse_core::{DigestAlgorithm, pe};
 use zeroize::Zeroizing;
 
-use http::Http;
+use http::{CertumWeb, Http};
 
 /// Sign files with keys from files, PKCS#11 tokens or cloud services.
 #[derive(Parser)]
@@ -273,6 +274,39 @@ fn open_provider(provider: &Provider) -> Result<Box<dyn KeySource>, String> {
             };
             Ok(Box::new(
                 Pkcs11Key::open(&options).map_err(|e| format!("{}: {e}", module.display()))?,
+            ))
+        }
+        Provider::Certum {
+            endpoint,
+            email,
+            otp,
+            seed,
+            client_id,
+            client_secret,
+            card,
+            cert,
+        } => {
+            let otp = match (otp, seed) {
+                (Some(code), _) => Otp::Code(code.clone()),
+                (None, Some(seed)) => Otp::Seed(seed.clone()),
+                (None, None) => unreachable!("the profile check asks for one"),
+            };
+            let options = CertumOptions {
+                endpoint: endpoint
+                    .clone()
+                    .unwrap_or_else(|| endorse_core::certum::ENDPOINT.to_string()),
+                email: email.clone(),
+                otp,
+                client_id: client_id.clone(),
+                client_secret: client_secret.clone(),
+                card: card.clone(),
+                extra_certificates: match cert {
+                    Some(path) => load_certificates(path)?,
+                    None => Vec::new(),
+                },
+            };
+            Ok(Box::new(
+                CertumKey::open(CertumWeb::new(), &options).map_err(|e| e.to_string())?,
             ))
         }
     }

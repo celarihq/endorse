@@ -33,6 +33,7 @@ pub(crate) struct ProfileModel {
 
     // provider = "file": `key` is the key file, `cert` its certificates.
     // provider = "pkcs11": `key` picks the key, `cert` adds certificates.
+    // provider = "certum": `cert` adds certificates (the intermediates).
     pub key: Option<KeyModel>,
     pub cert: Option<String>,
     pub password: Option<String>,
@@ -46,6 +47,18 @@ pub(crate) struct ProfileModel {
     /// Environment variables set before the module is loaded.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+
+    // provider = "certum"
+    pub email: Option<String>,
+    /// A one-time code, typed by someone.
+    pub otp: Option<String>,
+    /// The TOTP seed, so endorse makes the code itself.
+    pub seed: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub card: Option<String>,
+    /// Certum's service; only changed for testing.
+    pub endpoint: Option<String>,
 }
 
 /// `key = "…"` (a file path, or for PKCS#11 a label), or `key = { label, id }`.

@@ -45,6 +45,10 @@ impl Project {
             "ENDORSE_PROFILE",
             "ENDORSE_KEY_PASSWORD",
             "SIGN_PFX_PASSWORD",
+            "CERTUM_EMAIL",
+            "CERTUM_OTP",
+            "CERTUM_CLIENT_ID",
+            "CERTUM_CLIENT_SECRET",
             "CI",
         ] {
             cmd.env_remove(var);
@@ -245,4 +249,63 @@ fn profile_timestamp_servers_are_used() {
         !err.contains("SIGN_PFX_PASSWORD"),
         "no key inputs needed: {err}"
     );
+}
+
+const CERTUM_PROFILE: &str = r#"
+[profiles.certum]
+provider = "certum"
+endpoint = "http://127.0.0.1:9"
+email = "${env.CERTUM_EMAIL}"
+otp = "${input.otp}"
+client_id = "${env.CERTUM_CLIENT_ID}"
+client_secret = "${env.CERTUM_CLIENT_SECRET}"
+timestamp = false
+
+[profiles.certum.inputs.otp]
+env = "CERTUM_OTP"
+prompt = "Certum one-time code"
+secret = true
+"#;
+
+#[test]
+fn a_certum_profile_in_ci_names_what_is_missing() {
+    let p = Project::new("certum-ci", CERTUM_PROFILE);
+    let out = p.run(&["sign", "app.exe"], &[("CI", "true")]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    for var in [
+        "CERTUM_EMAIL",
+        "CERTUM_OTP",
+        "CERTUM_CLIENT_ID",
+        "CERTUM_CLIENT_SECRET",
+    ] {
+        assert!(err.contains(var), "{var} in: {err}");
+    }
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn an_unreachable_certum_fails_without_touching_the_file() {
+    // A closed local port: the login can't start.
+    let p = Project::new("certum-down", CERTUM_PROFILE);
+    let out = p.run(
+        &["sign", "app.exe"],
+        &[
+            ("CERTUM_EMAIL", "signer@example.com"),
+            ("CERTUM_OTP", "123456"),
+            ("CERTUM_CLIENT_ID", "id"),
+            ("CERTUM_CLIENT_SECRET", "very-secret"),
+        ],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("Certum: can't reach http://127.0.0.1:9"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("very-secret") && !err.contains("123456"),
+        "{err}"
+    );
+    assert!(!p.is_signed());
 }

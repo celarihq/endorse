@@ -91,7 +91,36 @@ secret = true
 
 The token's module is loaded at runtime, so nothing extra is needed to build endorse. The file is hashed here and only the hash goes to the token: RSA keys sign it with `CKM_RSA_PKCS`, P-256 and P-384 keys with `CKM_ECDSA`. A `key` label can name the key or its certificate (YubiKey labels them differently). The certificate comes from the token by ID, or from `cert` by matching public key (the RSA modulus, or the EC point from the token's public key object). Keys that need the PIN before every signature, such as YubiKey's signature slot, get it each time.
 
-Certum SimplySign is the next provider.
+### Certum SimplySign
+
+```toml
+[profiles.certum]
+provider      = "certum"
+email         = "${env.CERTUM_EMAIL}"
+seed          = "${input.seed}"        # or otp = "${input.otp}" for a code typed in
+client_id     = "${env.CERTUM_CLIENT_ID}"
+client_secret = "${env.CERTUM_CLIENT_SECRET}"
+cert          = "certum-code-signing-ca.pem"  # the intermediate, sent with signatures
+card          = "1234567"              # only when the account has several
+
+[profiles.certum.inputs.seed]
+env = "CERTUM_TOTP_SEED"
+prompt = "Certum TOTP seed"
+secret = true
+```
+
+endorse logs in to SimplySign the way SimplySign Desktop does, through Certum's login page, with the account's e-mail and a one-time code. The code comes from `otp`, or endorse makes it from `seed`: the secret from the QR code shown when the mobile app was set up, as base32 or as the whole `otpauth://` URI. A bare secret gets Certum's settings (SHA-256, 6 digits, 30 seconds).
+
+The OAuth client ID and secret are yours to supply. endorse ships none; SimplySign Desktop's web login uses a public one, which other tools such as ssign also use. Keep them in the environment like any other secret.
+
+Only the hash leaves the machine. Certum signs it in its HSM, and endorse checks the signature against the certificate before writing anything. Redirects, cookies and the session token stay on Certum's own address: a redirect or task link pointing anywhere else is refused.
+
+Things to know:
+
+- A one-time code works once. Two runs started within the same 30 seconds can't both log in, so sign many files in one run (`endorse sign a.exe b.dll …`), which logs in once.
+- The login lasts about 30 minutes, which is plenty for one run.
+- Certum's keys are RSA; that's all endorse accepts from it for now.
+- Add Certum's intermediate certificate with `cert`; Certum sends only your certificate.
 
 ## Checks
 
@@ -99,7 +128,7 @@ Certum SimplySign is the next provider.
 mise run check
 ```
 
-Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files, and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
+Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files, and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
 
 The SoftHSM tests run only when `ENDORSE_TEST_SOFTHSM_MODULE` names SoftHSM's library. They need `softhsm2-util` and OpenSC's `pkcs11-tool`, which Debian and Ubuntu package (there's no current SoftHSM for Windows; WSL works). Each test builds its own token, and signing through it must give the same bytes as signing with the same key from PEM:
 
@@ -109,7 +138,7 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 
 ## Layout
 
-- `crates/endorse-core`: key sources (file, PKCS#11), hashing (behind a backend trait; RustCrypto by default), signature building and timestamps. No network or config code.
+- `crates/endorse-core`: key sources (file, PKCS#11, Certum), hashing (behind a backend trait; RustCrypto by default), signature building and timestamps. No network or config code: the Certum protocol is here, but the caller supplies the HTTP client.
 - `crates/endorse-config`: finding, reading and resolving `endorse.toml`.
 - `crates/endorse`: the command-line tool, including HTTP and terminal prompts.
 
@@ -118,6 +147,6 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 1. ~~PE Authenticode with a file key (PFX or PEM), checked against `signtool`, with RFC 3161 timestamps.~~
 2. ~~Profiles in a TOML file, with inputs that come from flags, environment variables or a prompt.~~
 3. ~~PKCS#11 and EC keys, tested against SoftHSM~~; real tokens (YubiKey, pico-hsm) still to try.
-4. Certum SimplySign: both login flows and both signing APIs, with sessions shared between runs.
+4. ~~Certum SimplySign login and signing~~, tested against a fake service; a first live run, and sessions shared between runs, still to do.
 5. A PKCS#11 module backed by any key source, so other tools can use it.
 6. MSI, Velopack support, then CNG and other cloud services as needed.

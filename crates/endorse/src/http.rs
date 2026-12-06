@@ -1,4 +1,4 @@
-//! HTTP and HTTPS transport for timestamp requests.
+//! HTTP and HTTPS for timestamp servers and Certum SimplySign.
 //!
 //! HTTPS uses rustls with aws-lc-rs, preferring post-quantum key exchange
 //! where the server offers it, and checks server
@@ -8,33 +8,101 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use endorse_core::certum::{self, Method, Web};
 use endorse_core::timestamp::{Transport, TransportError};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use zeroize::Zeroizing;
 
-/// How long one timestamp request may take.
+/// How long one request may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// An agent that follows up to `max_redirects` redirects; with 0 it
+/// returns every response as it is.
+fn agent(max_redirects: u32) -> ureq::Agent {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(Arc::new(provider))
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    let config = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(TIMEOUT))
+        .http_status_as_error(false)
+        .max_redirects(max_redirects)
+        .user_agent(concat!("endorse/", env!("CARGO_PKG_VERSION")))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+/// For timestamp servers, which may redirect (to HTTPS, say).
 pub struct Http {
     agent: ureq::Agent,
 }
 
 impl Http {
     pub fn new() -> Self {
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .unversioned_rustls_crypto_provider(Arc::new(provider))
-            .root_certs(RootCerts::PlatformVerifier)
-            .build();
-        let config = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .timeout_global(Some(TIMEOUT))
-            .http_status_as_error(false)
-            .user_agent(concat!("endorse/", env!("CARGO_PKG_VERSION")))
-            .build();
-        Self {
-            agent: ureq::Agent::new_with_config(config),
-        }
+        Self { agent: agent(10) }
+    }
+}
+
+/// For Certum: no redirects followed and no cookies kept, as
+/// [`Web`] requires; the Certum client does both within Certum's origin.
+pub struct CertumWeb {
+    agent: ureq::Agent,
+}
+
+impl CertumWeb {
+    pub fn new() -> Self {
+        Self { agent: agent(0) }
+    }
+}
+
+impl Web for CertumWeb {
+    fn send(&self, request: &certum::Request) -> Result<certum::Response, String> {
+        let url = request.url.as_str();
+        let result = match request.method {
+            Method::Get => {
+                let mut builder = self.agent.get(url);
+                for (name, value) in &request.headers {
+                    builder = builder.header(*name, value.as_str());
+                }
+                builder.call()
+            }
+            Method::Post => {
+                let mut builder = self.agent.post(url);
+                for (name, value) in &request.headers {
+                    builder = builder.header(*name, value.as_str());
+                }
+                builder.send(&request.body[..])
+            }
+        };
+        let mut response = result.map_err(|e| match e {
+            // The message would quote the URL, which can hold the client
+            // secret.
+            ureq::Error::BadUri(_) | ureq::Error::Http(_) => "the request URL is invalid".into(),
+            e => transport_error(e).message,
+        })?;
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(n, v)| {
+                (
+                    n.as_str().to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_vec()
+            .map_err(|e| transport_error(e).message)?;
+        Ok(certum::Response {
+            status,
+            headers,
+            body: Zeroizing::new(body),
+        })
     }
 }
 

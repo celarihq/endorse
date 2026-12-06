@@ -37,7 +37,7 @@ use template::Part;
 pub const FILE_NAME: &str = "endorse.toml";
 
 /// Providers this version understands.
-const PROVIDERS: &[&str] = &["file", "pkcs11"];
+const PROVIDERS: &[&str] = &["file", "pkcs11", "certum"];
 
 /// A problem with the configuration, worded for the person reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +194,21 @@ pub enum Provider {
         /// Set in the environment before the module is loaded.
         env: Vec<(String, Zeroizing<String>)>,
     },
+    /// A Certum SimplySign cloud certificate.
+    Certum {
+        /// Certum's service, when not the usual one.
+        endpoint: Option<String>,
+        email: String,
+        /// A one-time code to log in with, or else
+        otp: Option<Zeroizing<String>>,
+        /// the TOTP seed to make one from.
+        seed: Option<Zeroizing<String>>,
+        client_id: Zeroizing<String>,
+        client_secret: Zeroizing<String>,
+        card: Option<String>,
+        /// Intermediate certificates (PEM).
+        cert: Option<PathBuf>,
+    },
 }
 
 /// Which token a PKCS#11 profile names.
@@ -328,6 +343,13 @@ impl<'a> Profile<'a> {
             ("token", m.token.as_deref()),
             ("serial", m.serial.as_deref()),
             ("pin", m.pin.as_deref()),
+            ("email", m.email.as_deref()),
+            ("otp", m.otp.as_deref()),
+            ("seed", m.seed.as_deref()),
+            ("client_id", m.client_id.as_deref()),
+            ("client_secret", m.client_secret.as_deref()),
+            ("card", m.card.as_deref()),
+            ("endpoint", m.endpoint.as_deref()),
         ] {
             if let Some(v) = value {
                 out.push((name, v));
@@ -356,30 +378,13 @@ impl<'a> Profile<'a> {
                 PROVIDERS.join(", ")
             )));
         }
-        let set = |present: bool, name: &str| present.then(|| name.to_string());
-        match m.provider.as_str() {
+        let provider = m.provider.as_str();
+        match provider {
             "file" => {
                 if !matches!(m.key, Some(KeyModel::Text(_))) {
                     return Err(
                         self.error("the file provider needs `key`, the path of the key file")
                     );
-                }
-                let stray: Vec<String> = [
-                    set(m.module.is_some(), "module"),
-                    set(m.token.is_some(), "token"),
-                    set(m.serial.is_some(), "serial"),
-                    set(m.slot.is_some(), "slot"),
-                    set(m.pin.is_some(), "pin"),
-                    set(!m.env.is_empty(), "env"),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                if !stray.is_empty() {
-                    return Err(self.error(format!(
-                        "{} only apply to the pkcs11 provider",
-                        stray.join(", ")
-                    )));
                 }
             }
             "pkcs11" => {
@@ -405,7 +410,56 @@ impl<'a> Profile<'a> {
                     }
                 }
             }
+            "certum" => {
+                let missing: Vec<&str> = [
+                    ("email", m.email.is_none()),
+                    ("client_id", m.client_id.is_none()),
+                    ("client_secret", m.client_secret.is_none()),
+                ]
+                .into_iter()
+                .filter_map(|(name, absent)| absent.then_some(name))
+                .collect();
+                if !missing.is_empty() {
+                    return Err(self.error(format!(
+                        "the certum provider needs `{}`",
+                        missing.join("`, `")
+                    )));
+                }
+                if m.otp.is_some() == m.seed.is_some() {
+                    return Err(self.error(
+                        "the certum provider needs one of `otp` (a one-time code) and `seed` (the TOTP seed)",
+                    ));
+                }
+            }
             _ => {}
+        }
+        // Settings that belong to other providers.
+        let specific: &[(&str, bool, &[&str])] = &[
+            ("key", m.key.is_some(), &["file", "pkcs11"]),
+            ("password", m.password.is_some(), &["file"]),
+            ("module", m.module.is_some(), &["pkcs11"]),
+            ("token", m.token.is_some(), &["pkcs11"]),
+            ("serial", m.serial.is_some(), &["pkcs11"]),
+            ("slot", m.slot.is_some(), &["pkcs11"]),
+            ("pin", m.pin.is_some(), &["pkcs11"]),
+            ("env", !m.env.is_empty(), &["pkcs11"]),
+            ("email", m.email.is_some(), &["certum"]),
+            ("otp", m.otp.is_some(), &["certum"]),
+            ("seed", m.seed.is_some(), &["certum"]),
+            ("client_id", m.client_id.is_some(), &["certum"]),
+            ("client_secret", m.client_secret.is_some(), &["certum"]),
+            ("card", m.card.is_some(), &["certum"]),
+            ("endpoint", m.endpoint.is_some(), &["certum"]),
+        ];
+        let stray: Vec<String> = specific
+            .iter()
+            .filter(|(_, set, allowed)| *set && !allowed.contains(&provider))
+            .map(|(name, _, allowed)| {
+                format!("`{name}` is for the {} provider", allowed.join(" and "))
+            })
+            .collect();
+        if !stray.is_empty() {
+            return Err(self.error(format!("{}, not {provider}", stray.join("; "))));
         }
         for (name, input) in &m.inputs {
             if input.env.is_none() && input.prompt.is_none() {
@@ -525,6 +579,33 @@ impl<'a> Profile<'a> {
                         .iter()
                         .map(|(k, v)| Ok((k.clone(), values.expand("env", v)?)))
                         .collect::<Result<_, Error>>()?,
+                }
+            }
+            "certum" => {
+                let required =
+                    |setting: &str, v: &Option<String>| -> Result<Zeroizing<String>, Error> {
+                        let v = v
+                            .as_deref()
+                            .unwrap_or_else(|| unreachable!("checked: {setting}"));
+                        values.expand(setting, v)
+                    };
+                Provider::Certum {
+                    endpoint: text("endpoint", &m.endpoint)?,
+                    email: required("email", &m.email)?.to_string(),
+                    otp: m
+                        .otp
+                        .as_deref()
+                        .map(|v| values.expand("otp", v))
+                        .transpose()?,
+                    seed: m
+                        .seed
+                        .as_deref()
+                        .map(|v| values.expand("seed", v))
+                        .transpose()?,
+                    client_id: required("client_id", &m.client_id)?,
+                    client_secret: required("client_secret", &m.client_secret)?,
+                    card: text("card", &m.card)?,
+                    cert: path("cert", &m.cert)?,
                 }
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),
