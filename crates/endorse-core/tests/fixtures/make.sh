@@ -32,6 +32,15 @@ rustc --edition 2024 --target x86_64-pc-windows-msvc -C panic=abort -C opt-level
     -C link-arg=/Brepro -C debuginfo=0 -o tiny-x86_64.exe "$tmpw/tiny.rs"
 rm -f tiny-x86_64.pdb
 
+# The same as a 32-bit (PE32) file, whose optional header is laid out
+# differently. Needs the i686-pc-windows-msvc target (in mise.toml). The
+# entry point is extern "C" here, so its symbol is plain `_entry`.
+sed 's/extern "system"/extern "C"/' "$tmp/tiny.rs" > "$tmp/tiny32.rs"
+rustc --edition 2024 --target i686-pc-windows-msvc -C panic=abort -C opt-level=z \
+    -C link-arg=/ENTRY:entry -C link-arg=/SUBSYSTEM:CONSOLE -C link-arg=/NODEFAULTLIB \
+    -C link-arg=/SAFESEH:NO -C link-arg=/Brepro -C debuginfo=0 -o tiny-i686.exe "$tmpw/tiny32.rs"
+rm -f tiny-i686.pdb
+
 # --- A three-level test PKI: root CA, intermediate CA, code-signing leaf. ---
 days=36500
 cat > "$tmp/ext.cnf" <<'CNF'

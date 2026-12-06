@@ -1,5 +1,5 @@
 [tools]
-rust = { version = "1.100.1", components = "clippy,rustfmt" }
+rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "i686-pc-windows-msvc" }
 
 [tasks.check]
 description = "Format check, lints and tests"

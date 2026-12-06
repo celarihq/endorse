@@ -9,3 +9,4 @@ specifiers = ["1.100.1"]
 
 [tools.rust.options]
 components = "clippy,rustfmt"
+targets = "i686-pc-windows-msvc"

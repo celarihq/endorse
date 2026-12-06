@@ -101,6 +101,59 @@ fn digests_match_signtool() {
     );
 }
 
+#[test]
+fn pe32_digests_match_signtool() {
+    // `signtool verify /v` on tiny-i686.exe signed by signtool 10.0.26100.
+    let tiny = fixture("tiny-i686.exe");
+    assert_eq!(
+        digest_of(&tiny, DigestAlgorithm::Sha256),
+        "D807FC5952C155E8125F0E9C45CA10627C6098053328078FE9133D8D09514A6F"
+    );
+    assert_eq!(
+        digest_of(&tiny, DigestAlgorithm::Sha384),
+        "46A30D04B15EBEFF99B1FC7CDF85B30F88052261E0CFFC370DF27A9A12796D2D680EE164BEBF0E5810A575C005A99945"
+    );
+    assert_eq!(
+        digest_of(&tiny, DigestAlgorithm::Sha512),
+        "E26AD13DDCE137649411F86AEA054AD29480959F6000352B5D5717A26BEC39E1\
+         54CF9BF52583C0CBE6B76C9E87C3B6EA8E06756E0E836BF89AD4EA6F691B80D4"
+    );
+}
+
+#[test]
+fn pe32_signed_layout_and_checksum() {
+    let dir = Scratch::new("pe32");
+    let out = dir.path("signed.exe");
+    let src = fixture("tiny-i686.exe");
+    let layout = pe::read_layout(&mut File::open(&src).unwrap()).unwrap();
+    assert!(!layout.pe32_plus);
+    // In PE32 the data directories start 16 bytes earlier than in PE32+.
+    assert_eq!(
+        layout.cert_dir_offset,
+        layout.checksum_offset - 64 + 96 + 32
+    );
+    pe::sign_file::<RustCrypto>(
+        &src,
+        &out,
+        DigestAlgorithm::Sha256,
+        &test_key(),
+        &SignOptions::default(),
+        None,
+    )
+    .unwrap();
+    let bytes = fs::read(&out).unwrap();
+    let layout = pe::read_layout(&mut File::open(&out).unwrap()).unwrap();
+    let (table, size) = layout.cert_table.expect("signed");
+    assert_eq!(table + size, bytes.len() as u64);
+    assert_eq!(
+        digest_of(&out, DigestAlgorithm::Sha256),
+        digest_of(&src, DigestAlgorithm::Sha256)
+    );
+    let co = layout.checksum_offset as usize;
+    let stored = u32::from_le_bytes(bytes[co..co + 4].try_into().unwrap());
+    assert_eq!(stored, full_checksum(&bytes, co));
+}
+
 /// Recomputes the PE checksum of a whole file the plain way.
 fn full_checksum(bytes: &[u8], checksum_offset: usize) -> u32 {
     let mut copy = bytes.to_vec();

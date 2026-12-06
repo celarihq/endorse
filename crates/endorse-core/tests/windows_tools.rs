@@ -519,3 +519,36 @@ fn timestamping_an_msi_signtool_signed() {
     assert_eq!(stamper, "UnknownError|CN=endorse Test TSA");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn signtool_and_imagehlp_accept_a_signed_pe32() {
+    let dir = scratch("pe32");
+    let out = dir.join("signed32.exe");
+    sign(
+        &fixture("tiny-i686.exe"),
+        &out,
+        DigestAlgorithm::Sha384,
+        &pem_key(),
+    );
+    if let Some(signtool) = signtool() {
+        let (hash, code) = verify(&signtool, &out);
+        assert_eq!(
+            code, UNTRUSTED_ROOT,
+            "only the untrusted test root may fail"
+        );
+        assert_eq!(
+            hash,
+            "46A30D04B15EBEFF99B1FC7CDF85B30F88052261E0CFFC370DF27A9A12796D2D680EE164BEBF0E5810A575C005A99945"
+        );
+    }
+    let path = out.display().to_string().replace('\'', "''");
+    let checksums = powershell(&format!(
+        "Add-Type -Namespace W -Name Ih -MemberDefinition '[DllImport(\"imagehlp.dll\", CharSet=CharSet.Unicode)] \
+         public static extern uint MapFileAndCheckSumW(string f, out uint h, out uint c);'; \
+         $h = 0; $c = 0; [void][W.Ih]::MapFileAndCheckSumW('{path}', [ref]$h, [ref]$c); \"$h|$c\""
+    ));
+    let (header, computed) = checksums.split_once('|').expect("two numbers");
+    assert_eq!(header, computed, "header checksum matches imagehlp's");
+    assert_ne!(header, "0");
+    let _ = fs::remove_dir_all(dir);
+}
