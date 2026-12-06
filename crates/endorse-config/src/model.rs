@@ -31,10 +31,53 @@ pub(crate) struct ProfileModel {
     #[serde(default)]
     pub inputs: BTreeMap<String, InputModel>,
 
-    // provider = "file"
-    pub key: Option<String>,
+    // provider = "file": `key` is the key file, `cert` its certificates.
+    // provider = "pkcs11": `key` picks the key, `cert` adds certificates.
+    pub key: Option<KeyModel>,
     pub cert: Option<String>,
     pub password: Option<String>,
+
+    // provider = "pkcs11"
+    pub module: Option<ModuleModel>,
+    pub token: Option<String>,
+    pub serial: Option<String>,
+    pub slot: Option<u64>,
+    pub pin: Option<String>,
+    /// Environment variables set before the module is loaded.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// `key = "…"` (a file path, or for PKCS#11 a label), or `key = { label, id }`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum KeyModel {
+    Text(String),
+    Select(KeySelectModel),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeySelectModel {
+    pub label: Option<String>,
+    /// CKA_ID in hex.
+    pub id: Option<String>,
+}
+
+/// `module = "…"`, or one path per operating system.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ModuleModel {
+    Path(String),
+    PerOs(ModulePerOs),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModulePerOs {
+    pub windows: Option<String>,
+    pub linux: Option<String>,
+    pub macos: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

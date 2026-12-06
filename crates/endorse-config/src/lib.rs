@@ -30,14 +30,14 @@ use std::path::{Path, PathBuf};
 use endorse_core::DigestAlgorithm;
 use zeroize::Zeroizing;
 
-use model::{FileModel, InputModel, ProfileModel, TimestampModel};
+use model::{FileModel, InputModel, KeyModel, ModuleModel, ProfileModel, TimestampModel};
 use template::Part;
 
 /// The file looked for in the current folder and those above it.
 pub const FILE_NAME: &str = "endorse.toml";
 
 /// Providers this version understands.
-const PROVIDERS: &[&str] = &["file"];
+const PROVIDERS: &[&str] = &["file", "pkcs11"];
 
 /// A problem with the configuration, worded for the person reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +180,54 @@ pub enum Provider {
         cert: Option<PathBuf>,
         password: Option<Zeroizing<String>>,
     },
+    /// A key on a PKCS#11 token.
+    Pkcs11 {
+        /// The module for this operating system.
+        module: PathBuf,
+        token: TokenChoice,
+        key_label: Option<String>,
+        key_id: Option<Vec<u8>>,
+        /// Extra certificates (PEM): intermediates, or the signing
+        /// certificate when the token has none.
+        cert: Option<PathBuf>,
+        pin: Option<Zeroizing<String>>,
+        /// Set in the environment before the module is loaded.
+        env: Vec<(String, Zeroizing<String>)>,
+    },
+}
+
+/// Which token a PKCS#11 profile names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenChoice {
+    /// The only token present.
+    Only,
+    Label(String),
+    Serial(String),
+    Slot(u64),
+}
+
+/// The module path for the operating system this runs on.
+fn module_for_this_os(module: &ModuleModel) -> Option<&str> {
+    match module {
+        ModuleModel::Path(p) => Some(p),
+        ModuleModel::PerOs(m) => match std::env::consts::OS {
+            "windows" => m.windows.as_deref(),
+            "linux" => m.linux.as_deref(),
+            "macos" => m.macos.as_deref(),
+            _ => None,
+        },
+    }
+}
+
+fn parse_hex(s: &str) -> Option<Vec<u8>> {
+    let s: String = s.chars().filter(|c| !matches!(c, ':' | ' ')).collect();
+    if s.is_empty() || !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// Timestamp settings from a profile. Flags override them.
@@ -264,16 +312,29 @@ impl<'a> Profile<'a> {
     fn templated(&self) -> Vec<(&'static str, &'a str)> {
         let m = self.model;
         let mut out = Vec::new();
+        let key_text = match &m.key {
+            Some(KeyModel::Text(t)) => Some(t),
+            Some(KeyModel::Select(k)) => k.label.as_ref(),
+            None => None,
+        };
+        let module = m.module.as_ref().and_then(module_for_this_os);
         for (name, value) in [
-            ("key", &m.key),
-            ("cert", &m.cert),
-            ("password", &m.password),
-            ("description", &m.description),
-            ("url", &m.url),
+            ("key", key_text.map(String::as_str)),
+            ("cert", m.cert.as_deref()),
+            ("password", m.password.as_deref()),
+            ("description", m.description.as_deref()),
+            ("url", m.url.as_deref()),
+            ("module", module),
+            ("token", m.token.as_deref()),
+            ("serial", m.serial.as_deref()),
+            ("pin", m.pin.as_deref()),
         ] {
             if let Some(v) = value {
-                out.push((name, v.as_str()));
+                out.push((name, v));
             }
+        }
+        for v in m.env.values() {
+            out.push(("env", v.as_str()));
         }
         if let Some(TimestampModel::On(t)) = &m.timestamp {
             for u in &t.urls {
@@ -295,8 +356,56 @@ impl<'a> Profile<'a> {
                 PROVIDERS.join(", ")
             )));
         }
-        if m.provider == "file" && m.key.is_none() {
-            return Err(self.error("the file provider needs `key`"));
+        let set = |present: bool, name: &str| present.then(|| name.to_string());
+        match m.provider.as_str() {
+            "file" => {
+                if !matches!(m.key, Some(KeyModel::Text(_))) {
+                    return Err(
+                        self.error("the file provider needs `key`, the path of the key file")
+                    );
+                }
+                let stray: Vec<String> = [
+                    set(m.module.is_some(), "module"),
+                    set(m.token.is_some(), "token"),
+                    set(m.serial.is_some(), "serial"),
+                    set(m.slot.is_some(), "slot"),
+                    set(m.pin.is_some(), "pin"),
+                    set(!m.env.is_empty(), "env"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if !stray.is_empty() {
+                    return Err(self.error(format!(
+                        "{} only apply to the pkcs11 provider",
+                        stray.join(", ")
+                    )));
+                }
+            }
+            "pkcs11" => {
+                if m.module.is_none() {
+                    return Err(self
+                        .error("the pkcs11 provider needs `module`, the token's PKCS#11 library"));
+                }
+                if m.password.is_some() {
+                    return Err(self.error("`password` is for key files; a token uses `pin`"));
+                }
+                let chosen = [m.token.is_some(), m.serial.is_some(), m.slot.is_some()];
+                if chosen.iter().filter(|b| **b).count() > 1 {
+                    return Err(self.error("give at most one of `token`, `serial` and `slot`"));
+                }
+                if let Some(KeyModel::Select(k)) = &m.key {
+                    if let Some(id) = &k.id
+                        && parse_hex(id).is_none()
+                    {
+                        return Err(self.error(format!("`key.id` \"{id}\" isn't hex")));
+                    }
+                    if k.label.is_none() && k.id.is_none() {
+                        return Err(self.error("`key` needs `label`, `id` or both"));
+                    }
+                }
+            }
+            _ => {}
         }
         for (name, input) in &m.inputs {
             if input.env.is_none() && input.prompt.is_none() {
@@ -355,7 +464,10 @@ impl<'a> Profile<'a> {
         };
         let provider = match m.provider.as_str() {
             "file" => Provider::File {
-                key: path("key", &m.key)?.expect("checked: file needs key"),
+                key: match &m.key {
+                    Some(KeyModel::Text(k)) => self.config.dir.join(&*values.expand("key", k)?),
+                    _ => unreachable!("checked: the file provider needs a key path"),
+                },
                 cert: path("cert", &m.cert)?,
                 password: m
                     .password
@@ -363,6 +475,58 @@ impl<'a> Profile<'a> {
                     .map(|v| values.expand("password", v))
                     .transpose()?,
             },
+            "pkcs11" => {
+                let module = m
+                    .module
+                    .as_ref()
+                    .and_then(module_for_this_os)
+                    .ok_or_else(|| {
+                        self.error(format!(
+                            "`module` has no path for {}; add module.{}",
+                            std::env::consts::OS,
+                            std::env::consts::OS
+                        ))
+                    })?;
+                let (key_label, key_id) = match &m.key {
+                    Some(KeyModel::Text(label)) => {
+                        (Some(values.expand("key", label)?.to_string()), None)
+                    }
+                    Some(KeyModel::Select(k)) => (
+                        k.label
+                            .as_deref()
+                            .map(|l| values.expand("key", l).map(|z| z.to_string()))
+                            .transpose()?,
+                        k.id.as_deref().and_then(parse_hex),
+                    ),
+                    None => (None, None),
+                };
+                let token = if let Some(t) = &m.token {
+                    TokenChoice::Label(values.expand("token", t)?.to_string())
+                } else if let Some(s) = &m.serial {
+                    TokenChoice::Serial(values.expand("serial", s)?.to_string())
+                } else if let Some(slot) = m.slot {
+                    TokenChoice::Slot(slot)
+                } else {
+                    TokenChoice::Only
+                };
+                Provider::Pkcs11 {
+                    module: self.config.dir.join(&*values.expand("module", module)?),
+                    token,
+                    key_label,
+                    key_id,
+                    cert: path("cert", &m.cert)?,
+                    pin: m
+                        .pin
+                        .as_deref()
+                        .map(|v| values.expand("pin", v))
+                        .transpose()?,
+                    env: m
+                        .env
+                        .iter()
+                        .map(|(k, v)| Ok((k.clone(), values.expand("env", v)?)))
+                        .collect::<Result<_, Error>>()?,
+                }
+            }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),
         };
         Ok(Resolved {

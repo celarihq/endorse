@@ -94,7 +94,10 @@ fn file_parts(r: &Resolved) -> (&Path, Option<&Path>, Option<&str>) {
         key,
         cert,
         password,
-    } = &r.provider;
+    } = &r.provider
+    else {
+        panic!("not a file profile: {:?}", r.provider);
+    };
     (key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))
 }
 
@@ -337,4 +340,197 @@ fn ci_detection() {
     assert!(is_ci(&ci(Some("1"))));
     assert!(!is_ci(&ci(Some("false"))));
     assert!(!is_ci(&ci(None)));
+}
+
+const PKCS11: &str = r#"
+[profiles.yubikey]
+provider = "pkcs11"
+module.windows = "C:/Yubico/libykcs11.dll"
+module.linux = "/usr/lib/libykcs11.so"
+module.macos = "/usr/local/lib/libykcs11.dylib"
+token = "YubiKey PIV #${env.YK_SERIAL}"
+key = { label = "X.509 Certificate for Digital Signature", id = "02" }
+cert = "chain.pem"
+pin = "${input.pin}"
+env = { SOME_SETTING = "${env.YK_SERIAL}-x" }
+
+[profiles.yubikey.inputs.pin]
+env = "YUBIKEY_PIN"
+secret = true
+
+[profiles.hsm]
+provider = "pkcs11"
+module = "lib/softhsm2.so"
+slot = 3
+key = "release key"
+"#;
+
+#[test]
+fn pkcs11_profiles_resolve() {
+    let cfg = config(PKCS11).unwrap();
+    let fake = Fake::new(&[("YK_SERIAL", "123"), ("YUBIKEY_PIN", "654321")]);
+    let var = |n: &str| fake.var(n);
+    let overrides = BTreeMap::new();
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+
+    let r = cfg.profile(Some("yubikey")).unwrap().resolve(&env).unwrap();
+    let Provider::Pkcs11 {
+        module,
+        token,
+        key_label,
+        key_id,
+        cert,
+        pin,
+        env: vars,
+    } = &r.provider
+    else {
+        panic!("{:?}", r.provider);
+    };
+    let expected_module = match std::env::consts::OS {
+        "windows" => "C:/Yubico/libykcs11.dll",
+        "linux" => "/usr/lib/libykcs11.so",
+        _ => "/usr/local/lib/libykcs11.dylib",
+    };
+    assert_eq!(module, Path::new(expected_module));
+    assert_eq!(token, &TokenChoice::Label("YubiKey PIV #123".into()));
+    assert_eq!(
+        key_label.as_deref(),
+        Some("X.509 Certificate for Digital Signature")
+    );
+    assert_eq!(key_id.as_deref(), Some(&[2u8][..]));
+    assert_eq!(cert.as_deref(), Some(Path::new("/project/chain.pem")));
+    assert_eq!(pin.as_ref().map(|p| p.as_str()), Some("654321"));
+    assert_eq!(vars.len(), 1);
+    assert_eq!(
+        (vars[0].0.as_str(), vars[0].1.as_str()),
+        ("SOME_SETTING", "123-x")
+    );
+
+    let r = cfg.profile(Some("hsm")).unwrap().resolve(&env).unwrap();
+    let Provider::Pkcs11 {
+        module,
+        token,
+        key_label,
+        key_id,
+        pin,
+        ..
+    } = &r.provider
+    else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(
+        module,
+        Path::new("/project/lib/softhsm2.so"),
+        "relative to the config file"
+    );
+    assert_eq!(token, &TokenChoice::Slot(3));
+    assert_eq!(key_label.as_deref(), Some("release key"));
+    assert_eq!(*key_id, None);
+    assert!(pin.is_none());
+}
+
+#[test]
+fn pkcs11_mistakes() {
+    let base = "[profiles.p]
+provider = \"pkcs11\"
+";
+    let cases = [
+        (
+            format!(
+                "{base}key = \"k\"
+"
+            ),
+            "needs `module`",
+        ),
+        (
+            format!(
+                "{base}module = \"m\"
+password = \"x\"
+"
+            ),
+            "uses `pin`",
+        ),
+        (
+            format!(
+                "{base}module = \"m\"
+token = \"a\"
+slot = 1
+"
+            ),
+            "at most one of",
+        ),
+        (
+            format!(
+                "{base}module = \"m\"
+key = {{ id = \"zz\" }}
+"
+            ),
+            "isn't hex",
+        ),
+        (
+            format!(
+                "{base}module = \"m\"
+key = {{ }}
+"
+            ),
+            "`label`, `id` or both",
+        ),
+        (
+            "[profiles.p]
+provider = \"file\"
+key = \"k\"
+pin = \"1\"
+"
+            .to_string(),
+            "only apply to the pkcs11",
+        ),
+        (
+            "[profiles.p]
+provider = \"file\"
+key = { label = \"x\" }
+"
+            .to_string(),
+            "the path of the key file",
+        ),
+    ];
+    for (text, expected) in cases {
+        let err = config(&text).unwrap_err().to_string();
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    }
+
+    // A module only for another OS fails when resolved, naming this OS.
+    let other = if std::env::consts::OS == "linux" {
+        "windows"
+    } else {
+        "linux"
+    };
+    let cfg = config(&format!(
+        "{base}module.{other} = \"m\"
+"
+    ))
+    .unwrap();
+    let fake = Fake::new(&[]);
+    let var = |n: &str| fake.var(n);
+    let overrides = BTreeMap::new();
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let err = cfg
+        .profile(None)
+        .unwrap()
+        .resolve(&env)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!("add module.{}", std::env::consts::OS)),
+        "{err}"
+    );
 }

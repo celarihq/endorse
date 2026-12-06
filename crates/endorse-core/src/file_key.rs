@@ -10,7 +10,7 @@ use rsa::signature::hazmat::PrehashSigner;
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, oids};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
 
 /// An RSA key from a file, with its certificate chain (signing certificate
 /// first). The private key is zeroized when dropped.
@@ -111,8 +111,8 @@ impl FileKey {
             .iter()
             .position(|c| spki(c).as_deref() == Some(public.as_bytes()))
             .ok_or_else(|| Error::Key("none of the certificates matches the private key".into()))?;
-        let chain = order_chain(certs, leaf_index);
-        check_code_signing(&chain[0])?;
+        let chain = crate::chain::order_chain(certs, leaf_index);
+        crate::chain::check_code_signing(&chain[0])?;
         Ok(Self { key, chain })
     }
 }
@@ -168,57 +168,6 @@ fn pem_blocks(text: &str) -> Result<Vec<PemBlock>, Error> {
         rest = &after[end + end_marker.len()..];
     }
     Ok(out)
-}
-
-/// Puts the signing certificate first, then each issuer found among the
-/// rest, stopping at a self-signed root (which is left out).
-fn order_chain(mut certs: Vec<Certificate>, leaf_index: usize) -> Vec<Certificate> {
-    let leaf = certs.swap_remove(leaf_index);
-    let mut chain = vec![leaf];
-    loop {
-        let current = chain
-            .last()
-            .expect("chain starts with the leaf")
-            .tbs_certificate();
-        if current.issuer() == current.subject() {
-            break;
-        }
-        let Some(i) = certs
-            .iter()
-            .position(|c| c.tbs_certificate().subject() == current.issuer())
-        else {
-            break;
-        };
-        let issuer = certs.swap_remove(i);
-        if issuer.tbs_certificate().issuer() == issuer.tbs_certificate().subject() {
-            break; // root
-        }
-        chain.push(issuer);
-    }
-    chain
-}
-
-/// Refuses certificates whose Extended Key Usage leaves out code signing.
-/// (No EKU at all means any use, as Windows treats it.)
-fn check_code_signing(cert: &Certificate) -> Result<(), Error> {
-    let Some(exts) = cert.tbs_certificate().extensions() else {
-        return Ok(());
-    };
-    let Some(eku) = exts.iter().find(|e| e.extn_id == oids::EKU) else {
-        return Ok(());
-    };
-    let usages = Vec::<der::asn1::ObjectIdentifier>::from_der(eku.extn_value.as_bytes())
-        .map_err(|e| Error::Key(format!("reading the certificate's key usage: {e}")))?;
-    if usages
-        .iter()
-        .any(|u| *u == oids::EKU_CODE_SIGNING || *u == oids::EKU_ANY)
-    {
-        Ok(())
-    } else {
-        Err(Error::Key(
-            "the certificate isn't for code signing (its Extended Key Usage leaves it out)".into(),
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -288,7 +237,7 @@ mod tests {
     #[test]
     fn no_eku_means_any_use() {
         let root = Certificate::from_der(&pem_blocks(&read("root.pem")).unwrap()[0].1).unwrap();
-        assert!(check_code_signing(&root).is_ok());
+        assert!(crate::chain::check_code_signing(&root).is_ok());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Sign Windows binaries and other files from Linux, macOS or Windows, with the key wherever it lives: a file, a PKCS#11 token (YubiKey, Nitrokey, pico-hsm, SafeNet, Certum cards), or a cloud service such as Certum SimplySign.
 
-Work in progress. It can sign PE files (EXE, DLL, SYS, ...) with a key from a PEM or PFX file, with an RFC 3161 timestamp. The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
+Work in progress. It can sign PE files (EXE, DLL, SYS, ...) with an RSA key from a PEM or PFX file or a PKCS#11 token, with an RFC 3161 timestamp. The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
 
 ## Signing
 
@@ -69,7 +69,28 @@ endorse sign -p dev app.exe       # another profile
 - Flags override the profile for one run. `--key` still works without any `endorse.toml`.
 - `endorse timestamp` uses a profile's timestamp settings without needing its key inputs.
 
-Only the `file` provider exists so far; PKCS#11 and Certum SimplySign come next.
+### Tokens (PKCS#11)
+
+```toml
+[profiles.yubikey]
+provider = "pkcs11"
+module.windows = "C:/Program Files/Yubico/Yubico PIV Tool/bin/libykcs11.dll"
+module.linux   = "/usr/lib/x86_64-linux-gnu/libykcs11.so"
+token = "YubiKey PIV #12345678"   # or serial = "…", or slot = 0; optional with one token
+key   = { label = "X.509 Certificate for Digital Signature" }  # or id = "02"; optional with one key
+cert  = "chain.pem"               # intermediates, or the certificate if the token has none
+pin   = "${input.pin}"
+env   = { SOFTHSM2_CONF = "/path/softhsm2.conf" }  # set before the module loads
+
+[profiles.yubikey.inputs.pin]
+env = "YUBIKEY_PIN"
+prompt = "YubiKey PIN"
+secret = true
+```
+
+The token's module is loaded at runtime, so nothing extra is needed to build endorse. The file is hashed here and only the hash goes to the token, which signs it with `CKM_RSA_PKCS`. A `key` label can name the key or its certificate (YubiKey labels them differently). The certificate comes from the token by ID, or from `cert` by matching public key. Keys that need the PIN before every signature, such as YubiKey's signature slot, get it each time. Only RSA keys so far; EC comes next.
+
+Certum SimplySign is the next provider.
 
 ## Checks
 
@@ -79,9 +100,15 @@ mise run check
 
 Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files, and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
 
+The SoftHSM tests run only when `ENDORSE_TEST_SOFTHSM_MODULE` names SoftHSM's library. They need `softhsm2-util` and OpenSC's `pkcs11-tool`, which Debian and Ubuntu package (there's no current SoftHSM for Windows; WSL works). Each test builds its own token, and signing through it must give the same bytes as signing with the same key from PEM:
+
+```sh
+ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
+```
+
 ## Layout
 
-- `crates/endorse-core`: key sources, hashing (behind a backend trait; RustCrypto by default), signature building and timestamps. No network or config code.
+- `crates/endorse-core`: key sources (file, PKCS#11), hashing (behind a backend trait; RustCrypto by default), signature building and timestamps. No network or config code.
 - `crates/endorse-config`: finding, reading and resolving `endorse.toml`.
 - `crates/endorse`: the command-line tool, including HTTP and terminal prompts.
 
@@ -89,7 +116,7 @@ Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests com
 
 1. ~~PE Authenticode with a file key (PFX or PEM), checked against `signtool`, with RFC 3161 timestamps.~~
 2. ~~Profiles in a TOML file, with inputs that come from flags, environment variables or a prompt.~~
-3. PKCS#11, tested against SoftHSM and real tokens.
+3. ~~PKCS#11, tested against SoftHSM~~; real tokens and EC keys next.
 4. Certum SimplySign: both login flows and both signing APIs, with sessions shared between runs.
 5. A PKCS#11 module backed by any key source, so other tools can use it.
 6. MSI, Velopack support, then CNG and other cloud services as needed.

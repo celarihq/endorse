@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use endorse_config::{Config, Environment, Provider, TimestampSettings, process_var};
+use endorse_config::{Config, Environment, Provider, TimestampSettings, TokenChoice, process_var};
+use endorse_core::KeySource;
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
 use endorse_core::file_key::FileKey;
+use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector};
 use endorse_core::timestamp::{DEFAULT_SERVERS, Rfc3161, Timestamper};
 use endorse_core::{DigestAlgorithm, pe};
 use zeroize::Zeroizing;
@@ -212,6 +214,70 @@ fn load_file_key(
     FileKey::from_pem(key_pem, &certs).map_err(|e| format!("{}: {e}", key.display()))
 }
 
+/// Reads the PEM certificates in a file.
+fn load_certificates(path: &Path) -> Result<Vec<x509_cert::Certificate>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    x509_cert::Certificate::load_pem_chain(text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Opens the key a profile names.
+fn open_provider(provider: &Provider) -> Result<Box<dyn KeySource>, String> {
+    match provider {
+        Provider::File {
+            key,
+            cert,
+            password,
+        } => Ok(Box::new(load_file_key(
+            key,
+            cert.as_deref(),
+            password.as_ref().map(|p| p.as_str()),
+        )?)),
+        Provider::Pkcs11 {
+            module,
+            token,
+            key_label,
+            key_id,
+            cert,
+            pin,
+            env,
+        } => {
+            for (name, value) in env {
+                // SAFETY: set_var races with other threads reading the
+                // environment. This runs on the main thread before any
+                // other thread exists: before the module is loaded, and
+                // endorse starts none of its own.
+                #[allow(unsafe_code)]
+                unsafe {
+                    std::env::set_var(name, value.as_str());
+                }
+            }
+            let options = Pkcs11Options {
+                module: module.clone(),
+                token: match token {
+                    TokenChoice::Only => TokenSelector::Only,
+                    TokenChoice::Label(l) => TokenSelector::Label(l.clone()),
+                    TokenChoice::Serial(s) => TokenSelector::Serial(s.clone()),
+                    TokenChoice::Slot(n) => TokenSelector::Slot(*n),
+                },
+                key: KeySelector {
+                    label: key_label.clone(),
+                    id: key_id.clone(),
+                },
+                pin: pin.clone(),
+                extra_certificates: match cert {
+                    Some(path) => load_certificates(path)?,
+                    None => Vec::new(),
+                },
+            };
+            Ok(Box::new(
+                Pkcs11Key::open(&options).map_err(|e| format!("{}: {e}", module.display()))?,
+            ))
+        }
+    }
+}
+
 /// Timestamp settings after the command line has had its say.
 fn apply_flags(mut settings: TimestampSettings, args: &TimestampArgs) -> TimestampSettings {
     if !args.timestamp_url.is_empty() {
@@ -248,7 +314,7 @@ fn check_output(output: Option<&PathBuf>, files: &[PathBuf]) -> Result<(), Strin
 
 /// Everything `sign` needs, from flags and, without --key, a profile.
 struct Plan {
-    key: FileKey,
+    key: Box<dyn KeySource>,
     digest: DigestAlgorithm,
     options: SignOptions,
     timestamp: TimestampSettings,
@@ -267,11 +333,11 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
             .or(Some("ENDORSE_KEY_PASSWORD"))
             .and_then(process_var)
             .map(Zeroizing::new);
-        key = load_file_key(
+        key = Box::new(load_file_key(
             key_path,
             args.cert.as_deref(),
             password.as_deref().map(|p| p.as_str()),
-        )?;
+        )?) as Box<dyn KeySource>;
         profile_settings = None;
     } else {
         let config = load_config(cli)?.ok_or(
@@ -289,13 +355,7 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
             overrides: &overrides,
         };
         let resolved = profile.resolve(&env).map_err(|e| e.to_string())?;
-        key = match &resolved.provider {
-            Provider::File {
-                key,
-                cert,
-                password,
-            } => load_file_key(key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))?,
-        };
+        key = open_provider(&resolved.provider)?;
         profile_settings = Some(resolved);
     }
     let profile = profile_settings.as_ref();
@@ -357,7 +417,7 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
             file,
             output,
             plan.digest,
-            &plan.key,
+            plan.key.as_ref(),
             &plan.options,
             timestamper,
         )

@@ -9,11 +9,15 @@
 pub mod asn1;
 pub mod authenticode;
 pub mod backend;
+#[cfg(feature = "rustcrypto")]
+mod chain;
 
 mod error;
 #[cfg(feature = "rustcrypto")]
 pub mod file_key;
 pub mod pe;
+#[cfg(feature = "pkcs11")]
+pub mod pkcs11;
 pub mod timestamp;
 
 use der::asn1::ObjectIdentifier;

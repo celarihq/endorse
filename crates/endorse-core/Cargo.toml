@@ -10,8 +10,11 @@ publish.workspace = true
 default = ["rustcrypto"]
 # Hashing, signature checks and file keys with the RustCrypto crates.
 rustcrypto = ["dep:rsa", "dep:sha2"]
+# Keys on PKCS#11 tokens (smart cards, YubiKey, HSMs), loaded at runtime.
+pkcs11 = ["dep:cryptoki", "rustcrypto"]
 
 [dependencies]
+cryptoki = { version = "0.12.1", optional = true }
 der = { version = "0.8.3", features = ["alloc", "oid", "pem", "std"] }
 getrandom = "0.4.3"
 p12-keystore = "0.4.2"
