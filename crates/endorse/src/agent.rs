@@ -1,0 +1,576 @@
+//! `endorse agent`: a background process that holds a profile's open key
+//! (a Certum login, a token's PIN, a PFX password) for `endorse sign`
+//! runs, as ssh-agent holds keys for ssh.
+//!
+//! An agent starts empty. The first client that finds it so gathers the
+//! profile's inputs (at its terminal, or from the environment) and hands
+//! them over; the agent opens the key with them and keeps it. Later
+//! clients just sign. When a Certum login ends, the agent is empty again
+//! and the next client logs in through it.
+//!
+//! Clients reach it over a Unix socket (Windows 10 1803 and later have
+//! them too) in a folder only this user can open: `$XDG_RUNTIME_DIR` or
+//! `~/.cache` on Linux, `$TMPDIR` on macOS, `%LOCALAPPDATA%` on Windows,
+//! or `ENDORSE_AGENT_DIR`. There's one socket per configuration file and
+//! profile. Hashes go to the agent and signatures come back; the key, PINs
+//! and tokens stay in its memory. It exits when stopped or after a spell
+//! with nothing to do.
+
+use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+use endorse_core::backend::{CryptoBackend, RustCrypto};
+use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
+#[cfg(windows)]
+use uds_windows::{UnixListener, UnixStream};
+use x509_cert::Certificate;
+use x509_cert::der::{Decode, Encode};
+use zeroize::Zeroizing;
+
+/// Largest frame either side accepts.
+const MAX_FRAME: usize = 1024 * 1024;
+/// How long one request may take to arrive or be answered. Opening a key
+/// (a Certum login) can take a while, so this is generous.
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+const OP_INFO: u8 = 1;
+const OP_SIGN: u8 = 2;
+const OP_STOP: u8 = 3;
+const OP_OPEN: u8 = 4;
+
+const OK: u8 = 0;
+const FAILED: u8 = 1;
+/// The agent holds no key yet: a client should log in through it.
+const EMPTY: u8 = 2;
+
+/// The folder sockets live in, made private to this user.
+pub fn socket_dir() -> Result<PathBuf, String> {
+    let dir = if let Some(dir) = std::env::var_os("ENDORSE_AGENT_DIR") {
+        PathBuf::from(dir)
+    } else {
+        default_dir()
+            .ok_or("there's no per-user folder for agent sockets; set ENDORSE_AGENT_DIR")?
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("making {} private: {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+fn default_dir() -> Option<PathBuf> {
+    let from = |var: &str| {
+        std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        from("LOCALAPPDATA").map(|d| d.join("endorse").join("agents"))
+    } else if cfg!(target_os = "macos") {
+        from("TMPDIR").map(|d| d.join("endorse-agents"))
+    } else {
+        from("XDG_RUNTIME_DIR")
+            .map(|d| d.join("endorse"))
+            .or_else(|| from("HOME").map(|d| d.join(".cache").join("endorse").join("agents")))
+    }
+}
+
+/// The socket for `profile` of the configuration at `config`.
+pub fn socket_path(config: &Path, profile: &str) -> Result<PathBuf, String> {
+    let config = config
+        .canonicalize()
+        .unwrap_or_else(|_| config.to_path_buf());
+    let id = format!("{}\n{profile}", config.display());
+    let digest = RustCrypto::digest(DigestAlgorithm::Sha256, id.as_bytes());
+    let short: String = digest.as_bytes()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let path = socket_dir()?.join(format!("agent-{short}.sock"));
+    // sockaddr_un holds 108 bytes, ending with a NUL.
+    let len = path.as_os_str().len();
+    if len > 107 {
+        return Err(format!(
+            "the agent's socket path is {len} characters, more than Unix sockets allow (107); set ENDORSE_AGENT_DIR to a shorter folder"
+        ));
+    }
+    Ok(path)
+}
+
+fn algorithm_code(a: KeyAlgorithm) -> u8 {
+    match a {
+        KeyAlgorithm::Rsa => 1,
+        KeyAlgorithm::EcP256 => 2,
+        KeyAlgorithm::EcP384 => 3,
+        _ => 0,
+    }
+}
+
+fn algorithm_of(code: u8) -> Option<KeyAlgorithm> {
+    match code {
+        1 => Some(KeyAlgorithm::Rsa),
+        2 => Some(KeyAlgorithm::EcP256),
+        3 => Some(KeyAlgorithm::EcP384),
+        _ => None,
+    }
+}
+
+fn digest_code(d: DigestAlgorithm) -> u8 {
+    match d {
+        DigestAlgorithm::Sha256 => 1,
+        DigestAlgorithm::Sha384 => 2,
+        DigestAlgorithm::Sha512 => 3,
+        _ => 0,
+    }
+}
+
+fn digest_of(code: u8) -> Option<DigestAlgorithm> {
+    match code {
+        1 => Some(DigestAlgorithm::Sha256),
+        2 => Some(DigestAlgorithm::Sha384),
+        3 => Some(DigestAlgorithm::Sha512),
+        _ => None,
+    }
+}
+
+fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(payload.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    stream.write_all(&len.to_be_bytes())?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+/// The next frame, or `None` when the other side closed cleanly.
+fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let mut len = [0u8; 4];
+    match stream.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bad frame length",
+        ));
+    }
+    // Frames can carry inputs (a PIN, a code), so they're wiped after use.
+    let mut payload = Zeroizing::new(vec![0u8; len]);
+    stream.read_exact(&mut payload)?;
+    Ok(Some(payload))
+}
+
+/// What `info` reports about the agent's key.
+pub struct Info {
+    pub algorithm: KeyAlgorithm,
+    pub chain: Vec<Certificate>,
+    /// When its login ends, in seconds since 1970; then it's empty again.
+    pub expires_at: Option<u64>,
+    /// When it exits if nothing more is asked of it.
+    pub idle_until: u64,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---- the agent ----
+
+/// Binds the socket at `path`. An agent already listening there is an
+/// error; a socket file left by one that died is replaced.
+pub fn bind(path: &Path) -> Result<UnixListener, String> {
+    if path.exists() {
+        if UnixStream::connect(path).is_ok() {
+            return Err("an agent is already running for this profile".into());
+        }
+        std::fs::remove_file(path)
+            .map_err(|e| format!("removing the old socket {}: {e}", path.display()))?;
+    }
+    UnixListener::bind(path).map_err(|e| format!("listening on {}: {e}", path.display()))
+}
+
+/// Opens the profile's key from the inputs a client sent: the key, and
+/// when its login ends.
+pub type Opener<'a> = dyn FnMut(&[(String, Zeroizing<String>)]) -> Result<(Box<dyn KeySource>, Option<u64>), String>
+    + 'a;
+
+/// The key the agent holds.
+struct Held {
+    key: Box<dyn KeySource>,
+    chain: Vec<Vec<u8>>,
+    expires_at: Option<u64>,
+}
+
+/// Serves on `listener`, opening the key with `open` when a client asks,
+/// until stopped or idle for `idle`; then removes the socket and exits.
+/// Clients are served one at a time, so two that find the agent empty
+/// can't both log in: the second finds the key already open.
+pub fn serve(listener: UnixListener, path: PathBuf, idle: Duration, open: &mut Opener<'_>) -> ! {
+    let last_used = Arc::new(AtomicU64::new(now()));
+    {
+        // The watchdog: exits once nothing has been asked for too long.
+        let last_used = last_used.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                if now() >= last_used.load(Ordering::Relaxed) + idle.as_secs() {
+                    let _ = std::fs::remove_file(&path);
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+    let mut held: Option<Held> = None;
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        while let Ok(Some(request)) = read_frame(&mut stream) {
+            last_used.store(now(), Ordering::Relaxed);
+            // A login that has ended is dropped; the next client logs in.
+            if held
+                .as_ref()
+                .is_some_and(|h| h.expires_at.is_some_and(|t| now() >= t))
+            {
+                held = None;
+            }
+            let (reply, stop) = answer(&request, &mut held, open, idle, &last_used);
+            let _ = write_frame(&mut stream, &reply);
+            if stop {
+                let _ = std::fs::remove_file(&path);
+                std::process::exit(0);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    std::process::exit(0)
+}
+
+fn failed(message: &str) -> Vec<u8> {
+    let mut out = vec![FAILED];
+    out.extend_from_slice(message.as_bytes());
+    out
+}
+
+/// The reply to one request, and whether to stop afterwards.
+fn answer(
+    request: &[u8],
+    held: &mut Option<Held>,
+    open: &mut Opener<'_>,
+    idle: Duration,
+    last_used: &AtomicU64,
+) -> (Vec<u8>, bool) {
+    match request.split_first() {
+        Some((&OP_INFO, [])) => {
+            let Some(h) = held else {
+                return (vec![EMPTY], false);
+            };
+            let mut out = vec![OK, algorithm_code(h.key.key_algorithm())];
+            out.extend_from_slice(&h.expires_at.unwrap_or(0).to_be_bytes());
+            let idle_until = last_used.load(Ordering::Relaxed) + idle.as_secs();
+            out.extend_from_slice(&idle_until.to_be_bytes());
+            out.extend_from_slice(&(h.chain.len() as u16).to_be_bytes());
+            for der in &h.chain {
+                out.extend_from_slice(&(der.len() as u32).to_be_bytes());
+                out.extend_from_slice(der);
+            }
+            (out, false)
+        }
+        Some((&OP_SIGN, [alg, digest @ ..])) => {
+            let Some(h) = held else {
+                return (vec![EMPTY], false);
+            };
+            let Some(alg) = digest_of(*alg) else {
+                return (failed("unknown digest algorithm"), false);
+            };
+            match h.key.sign_digest(alg, digest) {
+                Ok(signature) => {
+                    let mut out = vec![OK];
+                    out.extend_from_slice(&signature);
+                    (out, false)
+                }
+                Err(e) => (failed(&e.to_string()), false),
+            }
+        }
+        Some((&OP_OPEN, inputs)) => {
+            if held.is_some() {
+                // Someone else logged in first; these inputs aren't needed.
+                return (vec![OK], false);
+            }
+            let inputs = match std::str::from_utf8(inputs)
+                .map_err(|_| "malformed inputs".to_string())
+                .and_then(decode_inputs)
+            {
+                Ok(i) => i,
+                Err(e) => return (failed(&e), false),
+            };
+            let opened = open(&inputs).and_then(|(key, expires_at)| {
+                let chain = key
+                    .certificates()
+                    .iter()
+                    .map(|c| c.to_der().map_err(|e| e.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Held {
+                    key,
+                    chain,
+                    expires_at,
+                })
+            });
+            match opened {
+                Ok(h) => {
+                    *held = Some(h);
+                    (vec![OK], false)
+                }
+                Err(e) => (failed(&e), false),
+            }
+        }
+        Some((&OP_STOP, [])) => (vec![OK], true),
+        _ => (failed("unknown request"), false),
+    }
+}
+
+// ---- clients ----
+
+/// A reply from the agent.
+enum Reply {
+    Ok(Vec<u8>),
+    /// It holds no key yet.
+    Empty,
+}
+
+fn not_running(profile: &str) -> String {
+    format!("no agent is running for profile \"{profile}\"")
+}
+
+fn connect(path: &Path, profile: &str) -> Result<UnixStream, String> {
+    let stream = UnixStream::connect(path).map_err(|_| not_running(profile))?;
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(IO_TIMEOUT)))
+        .map_err(|e| format!("the agent's socket: {e}"))?;
+    Ok(stream)
+}
+
+/// Whether an agent answers at `path`.
+pub fn running(path: &Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
+/// Sends one request and returns the reply.
+fn call(stream: &mut UnixStream, request: &[u8]) -> Result<Reply, String> {
+    write_frame(stream, request).map_err(|e| format!("talking to the agent: {e}"))?;
+    let reply = read_frame(stream)
+        .map_err(|e| format!("talking to the agent: {e}"))?
+        .ok_or("the agent closed the connection")?;
+    match reply.split_first() {
+        Some((&OK, rest)) => Ok(Reply::Ok(rest.to_vec())),
+        Some((&EMPTY, [])) => Ok(Reply::Empty),
+        Some((&FAILED, message)) => Err(String::from_utf8_lossy(message).into_owned()),
+        _ => Err("the agent's reply isn't understood".into()),
+    }
+}
+
+fn parse_info(reply: &[u8]) -> Option<Info> {
+    let (&alg, rest) = reply.split_first()?;
+    let algorithm = algorithm_of(alg)?;
+    let expires_at = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
+    let idle_until = u64::from_be_bytes(rest.get(8..16)?.try_into().ok()?);
+    let count = u16::from_be_bytes(rest.get(16..18)?.try_into().ok()?);
+    let mut at = 18;
+    let mut chain = Vec::new();
+    for _ in 0..count {
+        let len = u32::from_be_bytes(rest.get(at..at + 4)?.try_into().ok()?) as usize;
+        at += 4;
+        chain.push(Certificate::from_der(rest.get(at..at + len)?).ok()?);
+        at += len;
+    }
+    (at == rest.len() && !chain.is_empty()).then_some(Info {
+        algorithm,
+        chain,
+        expires_at: (expires_at != 0).then_some(expires_at),
+        idle_until,
+    })
+}
+
+/// What the agent for `profile` holds: `None` if it's empty.
+pub fn info(path: &Path, profile: &str) -> Result<Option<Info>, String> {
+    let mut stream = connect(path, profile)?;
+    match call(&mut stream, &[OP_INFO])? {
+        Reply::Empty => Ok(None),
+        Reply::Ok(reply) => parse_info(&reply)
+            .map(Some)
+            .ok_or_else(|| "the agent's reply isn't understood".into()),
+    }
+}
+
+/// Logs in through the agent: hands it the profile's inputs, and it opens
+/// the key. If it already holds one, the inputs are discarded.
+pub fn open<'a>(
+    path: &Path,
+    profile: &str,
+    inputs: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<(), String> {
+    let mut stream = connect(path, profile)?;
+    let encoded = encode_inputs(inputs);
+    let mut request = Zeroizing::new(vec![OP_OPEN]);
+    request.extend_from_slice(encoded.as_bytes());
+    call(&mut stream, &request).map(|_| ())
+}
+
+/// Stops the agent for `profile`; `false` if none was running.
+pub fn stop(path: &Path, profile: &str) -> Result<bool, String> {
+    let Ok(mut stream) = connect(path, profile) else {
+        return Ok(false);
+    };
+    call(&mut stream, &[OP_STOP])?;
+    Ok(true)
+}
+
+/// A key held by an agent, signing over its socket.
+pub struct AgentKey {
+    stream: RefCell<UnixStream>,
+    algorithm: KeyAlgorithm,
+    chain: Vec<Certificate>,
+}
+
+impl AgentKey {
+    /// The agent's key, or `None` if it holds none yet.
+    pub fn connect(path: &Path, profile: &str) -> Result<Option<Self>, String> {
+        let mut stream = connect(path, profile)?;
+        let reply = match call(&mut stream, &[OP_INFO])? {
+            Reply::Empty => return Ok(None),
+            Reply::Ok(reply) => reply,
+        };
+        let info = parse_info(&reply).ok_or("the agent's reply isn't understood")?;
+        Ok(Some(Self {
+            stream: RefCell::new(stream),
+            algorithm: info.algorithm,
+            chain: info.chain,
+        }))
+    }
+}
+
+impl KeySource for AgentKey {
+    fn certificates(&self) -> &[Certificate] {
+        &self.chain
+    }
+
+    fn key_algorithm(&self) -> KeyAlgorithm {
+        self.algorithm
+    }
+
+    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut request = vec![OP_SIGN, digest_code(algorithm)];
+        request.extend_from_slice(digest);
+        match call(&mut self.stream.borrow_mut(), &request) {
+            Ok(Reply::Ok(signature)) => Ok(signature),
+            Ok(Reply::Empty) => Err(Error::Provider(
+                "the agent's login ended while signing; run again to log in".into(),
+            )),
+            Err(e) => Err(Error::Provider(format!("the agent: {e}"))),
+        }
+    }
+}
+
+/// Parses `15m`, `30s`, `2h` or plain minutes.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
+    let (number, unit) = match text.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => text.split_at(i),
+        None => (text, "m"),
+    };
+    let n: u64 = number
+        .parse()
+        .map_err(|_| format!("{text:?} isn't a duration like 15m, 30s or 2h"))?;
+    let seconds = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => return Err(format!("{text:?} isn't a duration like 15m, 30s or 2h")),
+    };
+    if seconds == 0 {
+        return Err("the idle time must be more than zero".into());
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+/// Inputs as sent to the agent: one `name=value` line each, both hex, so
+/// any value survives.
+pub fn encode_inputs<'a>(inputs: impl Iterator<Item = (&'a str, &'a str)>) -> Zeroizing<String> {
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut out = Zeroizing::new(String::new());
+    for (name, value) in inputs {
+        out.push_str(&hex(name));
+        out.push('=');
+        out.push_str(&Zeroizing::new(hex(value)));
+        out.push('\n');
+    }
+    out
+}
+
+/// The inputs `encode_inputs` wrote.
+pub fn decode_inputs(text: &str) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let unhex = |s: &str| -> Option<Vec<u8>> {
+        if !s.len().is_multiple_of(2) {
+            return None;
+        }
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+            .collect()
+    };
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let (name, value) = line.split_once('=').ok_or("malformed inputs")?;
+            let name = String::from_utf8(unhex(name).ok_or("malformed inputs")?)
+                .map_err(|_| "malformed inputs")?;
+            let value = Zeroizing::new(unhex(value).ok_or("malformed inputs")?);
+            let value = String::from_utf8(value.to_vec()).map_err(|_| "malformed inputs")?;
+            Ok((name, Zeroizing::new(value)))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("15").unwrap(), Duration::from_secs(900));
+        assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7200));
+        for bad in ["", "0", "5d", "m", "-1m"] {
+            assert!(parse_duration(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn inputs_round_trip() {
+        let encoded = encode_inputs(
+            [("pin", "12=34\nx"), ("otp", ""), ("é", "ü")]
+                .iter()
+                .map(|(a, b)| (*a, *b)),
+        );
+        let back = decode_inputs(&encoded).unwrap();
+        let back: Vec<(&str, &str)> = back.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(back, [("pin", "12=34\nx"), ("otp", ""), ("é", "ü")]);
+        assert!(decode_inputs("zz=00\n").is_err());
+    }
+}

@@ -1,3 +1,4 @@
+mod agent;
 mod http;
 mod prompt;
 mod session_cache;
@@ -54,6 +55,42 @@ enum Command {
     Timestamp(TimestampCommandArgs),
     /// Forget the profile's saved Certum session (`session = "cache"`).
     Logout,
+    /// Keep a profile's key open in the background for later runs
+    /// (`session = "agent"`).
+    #[command(subcommand)]
+    Agent(AgentCommand),
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Log in through the profile's agent now, starting it if need be:
+    /// asks for the PIN, password or code here. (`endorse sign` does this
+    /// itself when the agent holds no key.)
+    Start(AgentStartArgs),
+    /// Stop the profile's agent, forgetting the key.
+    Stop,
+    /// Say what the profile's agent holds and when it will stop.
+    Status,
+    /// Run the agent itself; `start` and `sign` launch this.
+    #[command(hide = true)]
+    Serve(AgentServeArgs),
+}
+
+#[derive(Args)]
+struct AgentStartArgs {
+    /// Stop after this long with nothing to sign: 30s, 15m, 2h.
+    #[arg(long, default_value = "15m", value_parser = agent::parse_duration)]
+    idle: std::time::Duration,
+
+    /// A value for one of the profile's inputs, as NAME=VALUE. Repeatable.
+    #[arg(long, value_name = "NAME=VALUE", value_parser = parse_input)]
+    input: Vec<(String, String)>,
+}
+
+#[derive(Args)]
+struct AgentServeArgs {
+    #[arg(long, value_parser = agent::parse_duration)]
+    idle: std::time::Duration,
 }
 
 #[derive(Args)]
@@ -170,6 +207,10 @@ fn main() -> ExitCode {
         Command::Sign(args) => sign(&cli, args),
         Command::Timestamp(args) => timestamp(&cli, args),
         Command::Logout => logout(&cli),
+        Command::Agent(AgentCommand::Start(args)) => agent_start(&cli, args),
+        Command::Agent(AgentCommand::Stop) => agent_stop(&cli),
+        Command::Agent(AgentCommand::Status) => agent_status(&cli),
+        Command::Agent(AgentCommand::Serve(args)) => agent_serve(&cli, args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -238,23 +279,30 @@ fn load_certificates(path: &Path) -> Result<Vec<x509_cert::Certificate>, String>
 }
 
 /// Opens the key a profile names.
+/// The key and, when its login ends, that time in seconds since 1970.
+type Opened = (Box<dyn KeySource>, Option<u64>);
+
 /// `login_code` gives a Certum profile's one-time code or seed, and is
 /// called only if a login is needed.
 fn open_provider(
     provider: &Provider,
     login_code: &dyn Fn() -> Result<Zeroizing<String>, String>,
     verbose: bool,
-) -> Result<Box<dyn KeySource>, String> {
+) -> Result<Opened, String> {
     match provider {
+        Provider::Agent => Err("the key is held by the agent".into()),
         Provider::File {
             key,
             cert,
             password,
-        } => Ok(Box::new(load_file_key(
-            key,
-            cert.as_deref(),
-            password.as_ref().map(|p| p.as_str()),
-        )?)),
+        } => Ok((
+            Box::new(load_file_key(
+                key,
+                cert.as_deref(),
+                password.as_ref().map(|p| p.as_str()),
+            )?),
+            None,
+        )),
         Provider::Pkcs11 {
             module,
             token,
@@ -292,8 +340,11 @@ fn open_provider(
                     None => Vec::new(),
                 },
             };
-            Ok(Box::new(
-                Pkcs11Key::open(&options).map_err(|e| format!("{}: {e}", module.display()))?,
+            Ok((
+                Box::new(
+                    Pkcs11Key::open(&options).map_err(|e| format!("{}: {e}", module.display()))?,
+                ),
+                None,
             ))
         }
         Provider::Certum {
@@ -362,7 +413,8 @@ fn open_provider(
                     }
                 }
             }
-            Ok(Box::new(key))
+            let expires_at = key.session().expires_at;
+            Ok((Box::new(key), Some(expires_at)))
         }
     }
 }
@@ -451,8 +503,12 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
             overrides: &overrides,
         };
         let resolved = profile.resolve(&env).map_err(|e| e.to_string())?;
-        let login_code = || profile.login_code(&env).map_err(|e| e.to_string());
-        key = open_provider(&resolved.provider, &login_code, cli.verbose)?;
+        key = if matches!(resolved.provider, Provider::Agent) {
+            Box::new(agent_key(&config, &profile, &env, cli.verbose)?) as Box<dyn KeySource>
+        } else {
+            let login_code = || profile.login_code(&env).map_err(|e| e.to_string());
+            open_provider(&resolved.provider, &login_code, cli.verbose)?.0
+        };
         profile_settings = Some(resolved);
     }
     let key = if args.no_aia {
@@ -553,6 +609,283 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+/// The configuration and the chosen profile's name, which identify an
+/// agent.
+fn agent_profile(cli: &Cli) -> Result<(Config, String), String> {
+    let config = load_config(cli)?.ok_or("no endorse.toml, so no profile for an agent")?;
+    let name = config
+        .profile(profile_name(cli).as_deref())
+        .map_err(|e| e.to_string())?
+        .name()
+        .to_string();
+    Ok((config, name))
+}
+
+fn subject(cert: &x509_cert::Certificate) -> String {
+    cert.tbs_certificate().subject().to_string()
+}
+
+fn minutes_until(t: u64) -> u64 {
+    t.saturating_sub(unix_now()).div_ceil(60)
+}
+
+/// How long an agent that `endorse sign` starts waits with nothing to do.
+const AGENT_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// The socket of the profile's agent, starting an empty one if none is
+/// listening.
+fn ensure_agent(
+    config: &Config,
+    name: &str,
+    idle: std::time::Duration,
+    verbose: bool,
+) -> Result<PathBuf, String> {
+    use std::io::BufRead;
+
+    let path = agent::socket_path(config.path(), name)?;
+    if agent::running(&path) {
+        return Ok(path);
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("finding endorse itself: {e}"))?;
+    let mut command = std::process::Command::new(exe);
+    command
+        .arg("--config")
+        .arg(config.path())
+        .args(["--profile", name, "agent", "serve", "--idle"])
+        .arg(format!("{}s", idle.as_secs()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    // Its own process group, so Ctrl+C at this terminal doesn't reach it,
+    // and on Windows no console window.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        keep_std_handles_from_children();
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("starting the agent: {e}"))?;
+    let mut line = String::new();
+    let stdout = child.stdout.take().expect("piped");
+    std::io::BufReader::new(stdout)
+        .read_line(&mut line)
+        .map_err(|e| format!("waiting for the agent: {e}"))?;
+    let line = line.trim_end();
+    if line == "ready" {
+        if verbose {
+            eprintln!("started an agent for profile \"{name}\"");
+        }
+        return Ok(path);
+    }
+    let _ = child.wait();
+    // Another run may have started one at the same moment.
+    if agent::running(&path) {
+        return Ok(path);
+    }
+    Err(line
+        .strip_prefix("error\t")
+        .unwrap_or("the agent didn't start")
+        .to_string())
+}
+
+/// Logs in through the agent: the profile's inputs are gathered here,
+/// where there may be a terminal, and the agent opens the key with them.
+fn login_through_agent(
+    path: &Path,
+    name: &str,
+    profile: &endorse_config::Profile<'_>,
+    env: &Environment<'_>,
+) -> Result<(), String> {
+    let inputs = profile.input_values(env).map_err(|e| e.to_string())?;
+    agent::open(
+        path,
+        name,
+        inputs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+    )
+}
+
+/// The key held by the profile's agent, starting the agent and logging in
+/// through it if need be.
+fn agent_key(
+    config: &Config,
+    profile: &endorse_config::Profile<'_>,
+    env: &Environment<'_>,
+    verbose: bool,
+) -> Result<agent::AgentKey, String> {
+    let name = profile.name();
+    let path = ensure_agent(config, name, AGENT_IDLE, verbose)?;
+    if let Some(key) = agent::AgentKey::connect(&path, name)? {
+        if verbose {
+            eprintln!("signing through the agent for profile \"{name}\"");
+        }
+        return Ok(key);
+    }
+    if verbose {
+        eprintln!("logging in through the agent for profile \"{name}\"");
+    }
+    login_through_agent(&path, name, profile, env)?;
+    agent::AgentKey::connect(&path, name)?.ok_or_else(|| "the agent's login didn't hold".into())
+}
+
+fn agent_start(cli: &Cli, args: &AgentStartArgs) -> Result<(), String> {
+    let (config, name) = agent_profile(cli)?;
+    let profile = config.profile(Some(&name)).map_err(|e| e.to_string())?;
+    if !profile.uses_agent() {
+        eprintln!(
+            "note: profile \"{name}\" doesn't have `session = \"agent\"`, so `endorse sign` won't use this agent"
+        );
+    }
+    let path = ensure_agent(&config, &name, args.idle, false)?;
+    if let Some(info) = agent::info(&path, &name)? {
+        eprintln!(
+            "the agent for profile \"{name}\" is already logged in: {}",
+            subject(&info.chain[0])
+        );
+        return Ok(());
+    }
+    let overrides: BTreeMap<String, String> = args.input.iter().cloned().collect();
+    let prompter = prompt::Terminal;
+    let env = Environment {
+        var: &process_var,
+        interactive: prompt::interactive(),
+        prompter: Some(&prompter),
+        overrides: &overrides,
+    };
+    login_through_agent(&path, &name, &profile, &env)?;
+    let info = agent::info(&path, &name)?.ok_or("the agent's login didn't hold")?;
+    eprintln!(
+        "logged in through the agent for profile \"{name}\": {}",
+        subject(&info.chain[0])
+    );
+    match info.expires_at {
+        Some(t) => eprintln!(
+            "the login ends in {} min; the agent stops after {} min with nothing to sign, or on `endorse agent stop`",
+            minutes_until(t),
+            minutes_until(info.idle_until)
+        ),
+        None => eprintln!(
+            "the agent stops after {} min with nothing to sign, or on `endorse agent stop`",
+            minutes_until(info.idle_until)
+        ),
+    }
+    Ok(())
+}
+
+/// Windows gives a new process every inheritable handle its parent holds,
+/// not just its stdio. When whoever ran `endorse agent start` captures its
+/// output (a CI step, Velopack, a test), our stdout and stderr are their
+/// pipes; an agent holding copies would keep those pipes open, and the
+/// caller waiting, until the agent exits. So they're made non-inheritable
+/// before the agent is launched. (Its own stdio are fresh handles that the
+/// standard library makes inheritable for it.)
+#[cfg(windows)]
+fn keep_std_handles_from_children() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if handle.is_null() {
+            continue;
+        }
+        // SAFETY: SetHandleInformation only reads and changes the flags of
+        // the handle it's given; these are this process's standard handles,
+        // which stay open for its whole life. An invalid one (no console)
+        // makes the call fail, which is harmless, so the result is ignored.
+        #[allow(unsafe_code)]
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
+/// The agent itself, launched by `ensure_agent`. It reports "ready" or
+/// "error" on stdout once listening, then serves, opening the key when a
+/// client hands it the profile's inputs.
+fn agent_serve(cli: &Cli, args: &AgentServeArgs) -> Result<(), String> {
+    use std::io::Write;
+
+    let report = |line: &str| {
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    };
+    let bound = (|| -> Result<_, String> {
+        let (config, name) = agent_profile(cli)?;
+        let path = agent::socket_path(config.path(), &name)?;
+        let listener = agent::bind(&path)?;
+        Ok((config, name, path, listener))
+    })();
+    let (config, name, path, listener) = match bound {
+        Ok(b) => b,
+        Err(e) => {
+            report(&format!("error\t{}", e.replace(['\n', '\t'], " ")));
+            return Err(e);
+        }
+    };
+    report("ready");
+    let mut open = |inputs: &[(String, Zeroizing<String>)]| -> Result<Opened, String> {
+        let profile = config.profile(Some(&name)).map_err(|e| e.to_string())?;
+        let overrides: BTreeMap<String, String> = inputs
+            .iter()
+            .map(|(n, v)| (n.clone(), v.to_string()))
+            .collect();
+        let env = Environment {
+            var: &process_var,
+            interactive: false,
+            prompter: None,
+            overrides: &overrides,
+        };
+        let resolved = profile.resolve_key(&env).map_err(|e| e.to_string())?;
+        let login_code = || profile.login_code(&env).map_err(|e| e.to_string());
+        open_provider(&resolved.provider, &login_code, false)
+    };
+    agent::serve(listener, path, args.idle, &mut open)
+}
+
+fn agent_stop(cli: &Cli) -> Result<(), String> {
+    let (config, name) = agent_profile(cli)?;
+    let path = agent::socket_path(config.path(), &name)?;
+    if agent::stop(&path, &name)? {
+        eprintln!("stopped the agent for profile \"{name}\"");
+    } else {
+        eprintln!("no agent was running for profile \"{name}\"");
+    }
+    Ok(())
+}
+
+fn agent_status(cli: &Cli) -> Result<(), String> {
+    let (config, name) = agent_profile(cli)?;
+    let path = agent::socket_path(config.path(), &name)?;
+    let Some(info) = agent::info(&path, &name)? else {
+        eprintln!(
+            "the agent for profile \"{name}\" is running, but nobody has logged in through it yet"
+        );
+        return Ok(());
+    };
+    eprintln!("agent for profile \"{name}\": {}", subject(&info.chain[0]));
+    eprintln!(
+        "stops in {} min with nothing to sign{}",
+        minutes_until(info.idle_until),
+        info.expires_at
+            .map(|t| format!("; its login ends in {} min", minutes_until(t)))
+            .unwrap_or_default()
+    );
     Ok(())
 }
 

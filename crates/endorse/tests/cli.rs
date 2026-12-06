@@ -49,6 +49,7 @@ impl Project {
             "CERTUM_OTP",
             "CERTUM_CLIENT_ID",
             "CERTUM_CLIENT_SECRET",
+            "ENDORSE_AGENT_DIR",
             "CI",
         ] {
             cmd.env_remove(var);
@@ -392,4 +393,190 @@ fn logout_forgets_only_certum_sessions() {
         "{}",
         stderr(&out)
     );
+}
+
+const AGENT_PROFILE: &str = r#"
+[profiles.release]
+provider = "file"
+key = "keys/leaf-aes.pfx"
+password = "${input.pfx_password}"
+session = "agent"
+timestamp = false
+
+[profiles.release.inputs.pfx_password]
+env = "SIGN_PFX_PASSWORD"
+prompt = "Password for leaf-aes.pfx"
+secret = true
+"#;
+
+/// A short, per-test folder for agent sockets (their paths are limited to
+/// 107 characters), with the agent stopped however the test ends.
+struct Agents<'a> {
+    project: &'a Project,
+    dir: String,
+}
+
+impl<'a> Agents<'a> {
+    fn new(project: &'a Project, name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ea-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        Self {
+            project,
+            dir: dir.to_str().unwrap().to_string(),
+        }
+    }
+
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut all = vec![("ENDORSE_AGENT_DIR", self.dir.as_str())];
+        all.extend_from_slice(env);
+        self.project.run(args, &all)
+    }
+
+    fn sockets(&self) -> usize {
+        fs::read_dir(&self.dir).map(|d| d.count()).unwrap_or(0)
+    }
+}
+
+impl Drop for Agents<'_> {
+    fn drop(&mut self) {
+        let _ = self.run(&["agent", "stop"], &[]);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn signing_logs_in_through_the_agent_once() {
+    let p = Project::new("agent", AGENT_PROFILE);
+    let agents = Agents::new(&p, "sign");
+
+    // No agent yet: one is started, and as it holds no key this run must
+    // log in through it, but the password isn't there.
+    let out = agents.run(&["sign", "app.exe"], &[("CI", "true")]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("set SIGN_PFX_PASSWORD"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(agents.sockets(), 1, "the agent is running, empty");
+    let out = agents.run(&["agent", "status"], &[]);
+    assert!(
+        stderr(&out).contains("nobody has logged in"),
+        "{}",
+        stderr(&out)
+    );
+
+    // With the password, this run logs in through the agent.
+    let out = agents.run(
+        &["-v", "sign", "app.exe"],
+        &[("SIGN_PFX_PASSWORD", "test-password")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("logging in through the agent"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Later runs need nothing, and give the same file as the key used
+    // directly.
+    fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), p.app()).unwrap();
+    let out = agents.run(&["-v", "sign", "app.exe"], &[("CI", "true")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("signing through the agent"),
+        "{}",
+        stderr(&out)
+    );
+    let through_agent = fs::read(p.app()).unwrap();
+    fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), p.app()).unwrap();
+    let key = p.0.join("keys").join("leaf.key");
+    let chain = p.0.join("keys").join("chain.pem");
+    let out = agents.run(
+        &[
+            "sign",
+            "--no-timestamp",
+            "--key",
+            key.to_str().unwrap(),
+            "--cert",
+            chain.to_str().unwrap(),
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        fs::read(p.app()).unwrap() == through_agent,
+        "the files differ"
+    );
+
+    let out = agents.run(&["agent", "start", "--input", "pfx_password=x"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("already logged in"),
+        "{}",
+        stderr(&out)
+    );
+    let out = agents.run(&["agent", "status"], &[]);
+    assert!(
+        stderr(&out).contains("endorse Test Signer") && stderr(&out).contains("15 min"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = agents.run(&["agent", "stop"], &[]);
+    assert!(
+        stderr(&out).contains("stopped the agent"),
+        "{}",
+        stderr(&out)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(agents.sockets(), 0, "the socket is removed");
+}
+
+#[test]
+fn logging_in_ahead_with_agent_start() {
+    let p = Project::new("agent-start", AGENT_PROFILE);
+    let agents = Agents::new(&p, "start");
+
+    // A wrong password: reported, and the agent stays empty.
+    let out = agents.run(&["agent", "start", "--input", "pfx_password=nope"], &[]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("wrong password"), "{}", stderr(&out));
+    let out = agents.run(&["agent", "status"], &[]);
+    assert!(
+        stderr(&out).contains("nobody has logged in"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = agents.run(
+        &["agent", "start"],
+        &[("SIGN_PFX_PASSWORD", "test-password")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("logged in through the agent for profile \"release\""),
+        "{}",
+        stderr(&out)
+    );
+    let out = agents.run(&["sign", "app.exe"], &[("CI", "true")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p.is_signed());
+}
+
+#[test]
+fn an_idle_agent_stops_by_itself() {
+    let p = Project::new("agent-idle", AGENT_PROFILE);
+    let agents = Agents::new(&p, "idle");
+    let out = agents.run(
+        &["agent", "start", "--idle", "2s"],
+        &[("SIGN_PFX_PASSWORD", "test-password")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(agents.run(&["agent", "status"], &[]).status.success());
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let out = agents.run(&["agent", "status"], &[]);
+    assert!(!out.status.success(), "still running: {}", stderr(&out));
+    assert_eq!(agents.sockets(), 0, "the socket is removed");
 }

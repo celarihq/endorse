@@ -194,6 +194,9 @@ pub enum Provider {
         /// Set in the environment before the module is loaded.
         env: Vec<(String, Zeroizing<String>)>,
     },
+    /// The key is held by a running `endorse agent` for this profile
+    /// (`session = "agent"`); nothing about it was resolved here.
+    Agent,
     /// A Certum SimplySign cloud certificate.
     Certum {
         /// Certum's service, when not the usual one.
@@ -227,6 +230,11 @@ pub enum SessionMode {
     Login,
     /// Keep the token in the OS keystore until it expires.
     Cache,
+}
+
+/// A profile's `session` setting.
+fn session_of(m: &ProfileModel) -> &str {
+    m.session.as_deref().unwrap_or("login")
 }
 
 /// Which token a PKCS#11 profile names.
@@ -343,6 +351,31 @@ impl<'a> Profile<'a> {
 
     /// The settings that can hold placeholders, with their names.
     fn templated(&self) -> Vec<(&'static str, &'a str)> {
+        let mut out = self.key_templated();
+        out.extend(self.common_templated());
+        out
+    }
+
+    /// Settings that don't concern the key: what an agent's client needs.
+    fn common_templated(&self) -> Vec<(&'static str, &'a str)> {
+        let m = self.model;
+        let mut out: Vec<(&'static str, &'a str)> = [
+            ("description", m.description.as_deref()),
+            ("url", m.url.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, v)| v.map(|v| (name, v)))
+        .collect();
+        if let Some(TimestampModel::On(t)) = &m.timestamp {
+            for u in &t.urls {
+                out.push(("timestamp.urls", u.as_str()));
+            }
+        }
+        out
+    }
+
+    /// The key's settings, apart from a login's one-time code.
+    fn key_templated(&self) -> Vec<(&'static str, &'a str)> {
         let m = self.model;
         let mut out = Vec::new();
         let key_text = match &m.key {
@@ -355,8 +388,6 @@ impl<'a> Profile<'a> {
             ("key", key_text.map(String::as_str)),
             ("cert", m.cert.as_deref()),
             ("password", m.password.as_deref()),
-            ("description", m.description.as_deref()),
-            ("url", m.url.as_deref()),
             ("module", module),
             ("token", m.token.as_deref()),
             ("serial", m.serial.as_deref()),
@@ -373,11 +404,6 @@ impl<'a> Profile<'a> {
         }
         for v in m.env.values() {
             out.push(("env", v.as_str()));
-        }
-        if let Some(TimestampModel::On(t)) = &m.timestamp {
-            for u in &t.urls {
-                out.push(("timestamp.urls", u.as_str()));
-            }
         }
         out
     }
@@ -455,15 +481,22 @@ impl<'a> Profile<'a> {
                         "the certum provider needs one of `otp` (a one-time code) and `seed` (the TOTP seed)",
                     ));
                 }
-                if let Some(mode) = &m.session
-                    && !matches!(mode.as_str(), "login" | "cache")
-                {
-                    return Err(self.error(format!(
-                        "`session` is \"{mode}\"; use \"login\" or \"cache\""
-                    )));
-                }
             }
             _ => {}
+        }
+        match session_of(m) {
+            "login" | "agent" => {}
+            "cache" if provider == "certum" => {}
+            "cache" => {
+                return Err(self.error(format!(
+                    "`session = \"cache\"` is for the certum provider, not {provider}"
+                )));
+            }
+            other => {
+                return Err(self.error(format!(
+                    "`session` is \"{other}\"; use \"login\", \"agent\" or (certum) \"cache\""
+                )));
+            }
         }
         // Settings that belong to other providers.
         let specific: &[(&str, bool, &[&str])] = &[
@@ -482,7 +515,6 @@ impl<'a> Profile<'a> {
             ("client_secret", m.client_secret.is_some(), &["certum"]),
             ("card", m.card.is_some(), &["certum"]),
             ("endpoint", m.endpoint.is_some(), &["certum"]),
-            ("session", m.session.is_some(), &["certum"]),
         ];
         let stray: Vec<String> = specific
             .iter()
@@ -539,9 +571,53 @@ impl<'a> Profile<'a> {
     /// any key is touched; all the missing ones are reported together.
     /// A Certum login's code is resolved later ([`Profile::login_code`]),
     /// but when every run logs in, it's checked for here too.
+    ///
+    /// With `session = "agent"`, the key is the agent's: only the settings
+    /// that don't concern it are resolved, and the provider is
+    /// [`Provider::Agent`].
     pub fn resolve(&self, env: &Environment<'_>) -> Result<Resolved, Error> {
-        let login_certain = self.model.session.as_deref() != Some("cache");
-        self.resolve_with(env, login_certain)
+        match session_of(self.model) {
+            "agent" => self.resolve_for_agent(env),
+            "cache" => self.resolve_with(env, false),
+            _ => self.resolve_with(env, true),
+        }
+    }
+
+    /// Resolves the key itself, whatever `session` says: for the agent,
+    /// which opens it. A login is certain, so its code is checked for.
+    pub fn resolve_key(&self, env: &Environment<'_>) -> Result<Resolved, Error> {
+        self.resolve_with(env, true)
+    }
+
+    /// Every input the profile uses, asked for now if it has to be: what
+    /// `endorse agent start` hands to the agent, which can't prompt.
+    pub fn input_values(
+        &self,
+        env: &Environment<'_>,
+    ) -> Result<BTreeMap<String, Zeroizing<String>>, Error> {
+        let values = Values::new(self, env);
+        values.prefetch(
+            self.templated()
+                .into_iter()
+                .chain(self.deferred())
+                .map(|(_, v)| v),
+            std::iter::empty(),
+        )?;
+        Ok(values.inputs.take())
+    }
+
+    /// Whether the profile's key is held by an agent (`session = "agent"`).
+    pub fn uses_agent(&self) -> bool {
+        session_of(self.model) == "agent"
+    }
+
+    fn resolve_for_agent(&self, env: &Environment<'_>) -> Result<Resolved, Error> {
+        let values = Values::new(self, env);
+        values.prefetch(
+            self.common_templated().into_iter().map(|(_, v)| v),
+            std::iter::empty(),
+        )?;
+        self.finish(Provider::Agent, &values)
     }
 
     /// As [`resolve`](Self::resolve), without checking that a login's code
@@ -663,13 +739,25 @@ impl<'a> Profile<'a> {
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),
         };
+        self.finish(provider, &values)
+    }
+
+    /// The resolved profile around `provider`: the settings that don't
+    /// concern the key.
+    fn finish(&self, provider: Provider, values: &Values<'_, '_>) -> Result<Resolved, Error> {
+        let m = self.model;
+        let text = |setting: &str, v: &Option<String>| -> Result<Option<String>, Error> {
+            v.as_deref()
+                .map(|v| values.expand(setting, v).map(|z| z.to_string()))
+                .transpose()
+        };
         Ok(Resolved {
             name: self.name.to_string(),
             provider,
             digest: m.digest.as_deref().and_then(DigestAlgorithm::from_name),
             description: text("description", &m.description)?,
             url: text("url", &m.url)?,
-            timestamp: self.timestamp_with(&values)?,
+            timestamp: self.timestamp_with(values)?,
         })
     }
 

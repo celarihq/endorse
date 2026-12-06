@@ -695,11 +695,11 @@ fn certum_mistakes() {
         (format!("{full}otp = \"1\"\npasword = \"x\"\n"), "pasword"),
         (
             format!("{full}otp = \"1\"\nsession = \"forever\"\n"),
-            "use \"login\" or \"cache\"",
+            "use \"login\", \"agent\" or (certum) \"cache\"",
         ),
         (
             "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nsession = \"cache\"\n".to_string(),
-            "`session` is for the certum provider, not file",
+            "`session = \"cache\"` is for the certum provider, not file",
         ),
         (
             format!("{full}otp = \"${{input.nope}}\"\n"),
@@ -710,4 +710,49 @@ fn certum_mistakes() {
         let err = config(&text).unwrap_err().to_string();
         assert!(err.contains(expected), "expected {expected:?} in: {err}");
     }
+}
+
+#[test]
+fn agent_profiles_leave_the_key_to_the_agent() {
+    let text = SAMPLE.replace(
+        "description = \"My App\"",
+        "description = \"My App\"\nsession = \"agent\"",
+    );
+    let cfg = config(&text).unwrap();
+    let profile = cfg.profile(Some("release")).unwrap();
+    assert!(profile.uses_agent());
+
+    // Signing through the agent needs none of the key's inputs.
+    let none = Fake::new(&[]);
+    let var = |n: &str| none.var(n);
+    let overrides = BTreeMap::new();
+    let ci = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let r = profile.resolve(&ci).unwrap();
+    assert!(matches!(r.provider, Provider::Agent));
+    assert_eq!(r.description.as_deref(), Some("My App"));
+    assert_eq!(r.timestamp.urls, ["http://time.certum.pl"]);
+
+    // Starting the agent does, and they can all be collected for it.
+    let err = profile.resolve_key(&ci).unwrap_err().to_string();
+    assert!(err.contains("SIGN_PFX_PASSWORD"), "{err}");
+    let some = Fake::new(&[("SIGN_PFX_PASSWORD", "hunter2")]);
+    let var = |n: &str| some.var(n);
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let inputs = profile.input_values(&env).unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs["pfx_password"].as_str(), "hunter2");
+    assert!(matches!(
+        profile.resolve_key(&env).unwrap().provider,
+        Provider::File { .. }
+    ));
 }
