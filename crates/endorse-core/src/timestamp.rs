@@ -1,0 +1,495 @@
+//! RFC 3161 timestamps for signatures.
+//!
+//! A timestamp server signs (time, hash of our signature value, our nonce).
+//! The token is signed by the server, so it needs no secure channel: we
+//! check the reply's status, that it covers our hash and nonce, and that
+//! the token's own signature verifies against the server certificate it
+//! carries. Whether that certificate chains to a trusted root is left to
+//! whoever verifies the signed file (Windows, for Authenticode).
+//!
+//! HTTP lives behind [`Transport`], so this module has no network code.
+
+use std::marker::PhantomData;
+
+use der::{Decode, Encode};
+use x509_cert::Certificate;
+
+use crate::asn1::{
+    BOOLEAN, GENERALIZED_TIME, INTEGER, OCTET_STRING, OID, Reader, SEQUENCE, SET, Tlv, constructed,
+    context, context_primitive, oid, parse_oid, read_single, sequence, tlv,
+};
+use crate::backend::CryptoBackend;
+use crate::{DigestAlgorithm, Error, oids};
+
+/// Something that can timestamp data.
+pub trait Timestamper {
+    /// Returns a timestamp token (a DER ContentInfo holding SignedData) over
+    /// the `algorithm` hash of `data`.
+    fn timestamp(&self, algorithm: DigestAlgorithm, data: &[u8]) -> Result<Vec<u8>, Error>;
+}
+
+/// Sends an RFC 3161 request and returns the server's reply body.
+pub trait Transport {
+    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+/// An RFC 3161 client that tries each server in turn.
+pub struct Rfc3161<B, T> {
+    urls: Vec<String>,
+    transport: T,
+    backend: PhantomData<fn() -> B>,
+}
+
+impl<B, T> Rfc3161<B, T> {
+    pub fn new(urls: Vec<String>, transport: T) -> Self {
+        Self {
+            urls,
+            transport,
+            backend: PhantomData,
+        }
+    }
+}
+
+impl<B: CryptoBackend, T: Transport> Timestamper for Rfc3161<B, T> {
+    fn timestamp(&self, algorithm: DigestAlgorithm, data: &[u8]) -> Result<Vec<u8>, Error> {
+        if self.urls.is_empty() {
+            return Err(Error::Timestamp("no timestamp server given".into()));
+        }
+        let imprint = B::digest(algorithm, data);
+        let mut failures = Vec::new();
+        for url in &self.urls {
+            // A fresh nonce per attempt, so a reply can only answer this request.
+            let nonce = new_nonce()?;
+            let request = encode_request(algorithm, imprint.as_bytes(), &nonce)?;
+            let result = self
+                .transport
+                .post(url, &request)
+                .map_err(Error::Timestamp)
+                .and_then(|reply| check_reply::<B>(&reply, algorithm, imprint.as_bytes(), &nonce));
+            match result {
+                Ok(token) => return Ok(token),
+                // The outer error already says "timestamping failed".
+                Err(Error::Timestamp(msg)) => failures.push(format!("{url}: {msg}")),
+                Err(e) => failures.push(format!("{url}: {e}")),
+            }
+        }
+        Err(Error::Timestamp(failures.join("; ")))
+    }
+}
+
+/// A positive, minimally encoded 64-bit nonce (INTEGER content).
+fn new_nonce() -> Result<[u8; 8], Error> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| Error::Timestamp(format!("no random numbers: {e}")))?;
+    // First byte 0x40..=0x7f: positive and without a redundant leading byte.
+    nonce[0] = (nonce[0] & 0x3f) | 0x40;
+    Ok(nonce)
+}
+
+/// TimeStampReq ::= SEQUENCE {
+///     version        INTEGER { v1(1) },
+///     messageImprint MessageImprint,
+///     reqPolicy      TSAPolicyId OPTIONAL,
+///     nonce          INTEGER OPTIONAL,
+///     certReq        BOOLEAN DEFAULT FALSE,
+///     extensions     [0] IMPLICIT Extensions OPTIONAL }
+pub fn encode_request(
+    algorithm: DigestAlgorithm,
+    imprint: &[u8],
+    nonce: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let message_imprint = sequence(&[
+        &crate::asn1::algorithm(algorithm.oid())?,
+        &tlv(OCTET_STRING, imprint),
+    ]);
+    let version = crate::asn1::small_integer(1);
+    Ok(sequence(&[
+        &version,
+        &message_imprint,
+        &tlv(INTEGER, nonce),
+        // Ask for the server's certificate in the token: Windows needs it.
+        &tlv(BOOLEAN, &[0xff]),
+    ]))
+}
+
+/// What a timestamp token says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenInfo {
+    /// The time, as the GeneralizedTime text (e.g. `20261206101500Z`).
+    pub gen_time: String,
+    /// Whether the token's signature was checked here. It isn't for
+    /// algorithms this crate can't verify (SHA-1, ECDSA); Windows still
+    /// checks those.
+    pub signature_checked: bool,
+}
+
+/// Checks a server's reply and returns the token to embed.
+pub fn check_reply<B: CryptoBackend>(
+    reply: &[u8],
+    algorithm: DigestAlgorithm,
+    imprint: &[u8],
+    nonce: &[u8],
+) -> Result<Vec<u8>, Error> {
+    // TimeStampResp ::= SEQUENCE { status PKIStatusInfo, timeStampToken OPTIONAL }
+    let resp = read_single(reply)?;
+    if resp.tag != SEQUENCE {
+        return Err(Error::Malformed(
+            "the reply isn't a timestamp response".into(),
+        ));
+    }
+    let mut r = Reader::new(resp.content);
+    check_status(r.expect(SEQUENCE, "PKIStatusInfo")?)?;
+    let token = r.expect(SEQUENCE, "a timestamp token")?;
+    inspect_token::<B>(token.encoded, Some((algorithm, imprint)), Some(nonce))?;
+    Ok(token.encoded.to_vec())
+}
+
+/// PKIStatusInfo ::= SEQUENCE { status PKIStatus, statusString PKIFreeText OPTIONAL,
+///                              failInfo PKIFailureInfo OPTIONAL }
+fn check_status(info: Tlv<'_>) -> Result<(), Error> {
+    let mut r = Reader::new(info.content);
+    let status = r.expect(INTEGER, "a status")?;
+    // granted (0) or grantedWithMods (1)
+    if status.content == [0] || status.content == [1] {
+        return Ok(());
+    }
+    let mut text = Vec::new();
+    if let Some(strings) = r.optional(SEQUENCE)? {
+        let mut s = Reader::new(strings.content);
+        while !s.is_empty() {
+            text.push(String::from_utf8_lossy(s.any()?.content).into_owned());
+        }
+    }
+    let detail = if text.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", text.join(" "))
+    };
+    Err(Error::Timestamp(format!(
+        "the server refused the request (status {:?}){detail}",
+        status.content
+    )))
+}
+
+/// Parses a token and checks it: that it holds TSTInfo, covers `expected`
+/// (algorithm and hash) and `nonce` when given, and that its signature
+/// verifies against the signing certificate included in it.
+pub fn inspect_token<B: CryptoBackend>(
+    token: &[u8],
+    expected: Option<(DigestAlgorithm, &[u8])>,
+    nonce: Option<&[u8]>,
+) -> Result<TokenInfo, Error> {
+    // ContentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT SignedData }
+    let ci = read_single(token)?;
+    let mut r = Reader::new(ci.content);
+    if parse_oid(r.expect(OID, "a content type")?.content)? != oids::SIGNED_DATA {
+        return Err(Error::Timestamp("the token isn't signed data".into()));
+    }
+    let explicit = r.expect(context(0), "signed data")?;
+    let sd = read_single(explicit.content)?;
+    let mut r = Reader::new(sd.content);
+    r.expect(INTEGER, "a version")?;
+    r.expect(SET, "digest algorithms")?;
+    // EncapsulatedContentInfo ::= SEQUENCE { eContentType OID, eContent [0] EXPLICIT OCTET STRING }
+    let encap = r.expect(SEQUENCE, "encapsulated content")?;
+    let mut e = Reader::new(encap.content);
+    if parse_oid(e.expect(OID, "a content type")?.content)? != oids::TST_INFO {
+        return Err(Error::Timestamp(
+            "the token doesn't hold timestamp information".into(),
+        ));
+    }
+    let econtent = e.expect(context(0), "timestamp information")?;
+    let tst_octets = read_single(econtent.content)?;
+    if tst_octets.tag != OCTET_STRING {
+        return Err(Error::Malformed(
+            "timestamp information isn't an OCTET STRING".into(),
+        ));
+    }
+    let tst_info = tst_octets.content;
+    let certificates = r.optional(context(0))?;
+    r.optional(context(1))?; // CRLs
+    let signer_infos = r.expect(SET, "signer information")?;
+    let signer_info = Reader::new(signer_infos.content).expect(SEQUENCE, "a signer")?;
+
+    let gen_time = check_tst_info(tst_info, expected, nonce)?;
+    let certs = match certificates {
+        Some(c) => parse_certificates(c.content)?,
+        None => Vec::new(),
+    };
+    let signature_checked = verify_signer::<B>(signer_info, tst_info, &certs)?;
+    Ok(TokenInfo {
+        gen_time,
+        signature_checked,
+    })
+}
+
+/// TSTInfo ::= SEQUENCE { version, policy, messageImprint, serialNumber,
+///     genTime, accuracy OPTIONAL, ordering DEFAULT FALSE, nonce OPTIONAL,
+///     tsa [0] OPTIONAL, extensions [1] OPTIONAL }
+fn check_tst_info(
+    der: &[u8],
+    expected: Option<(DigestAlgorithm, &[u8])>,
+    nonce: Option<&[u8]>,
+) -> Result<String, Error> {
+    let seq = read_single(der)?;
+    let mut r = Reader::new(seq.content);
+    r.expect(INTEGER, "a version")?;
+    r.expect(OID, "a policy")?;
+    let imprint = r.expect(SEQUENCE, "a message imprint")?;
+    r.expect(INTEGER, "a serial number")?;
+    let gen_time = r.expect(GENERALIZED_TIME, "a time")?;
+    r.optional(SEQUENCE)?; // accuracy
+    r.optional(BOOLEAN)?; // ordering
+    let got_nonce = r.optional(INTEGER)?;
+
+    if let Some((algorithm, hash)) = expected {
+        let mut m = Reader::new(imprint.content);
+        let alg = m.expect(SEQUENCE, "a hash algorithm")?;
+        let alg_oid = parse_oid(
+            Reader::new(alg.content)
+                .expect(OID, "a hash algorithm")?
+                .content,
+        )?;
+        let value = m.expect(OCTET_STRING, "a hash")?;
+        if alg_oid != algorithm.oid() || value.content != hash {
+            return Err(Error::Timestamp(
+                "the token covers different data than requested".into(),
+            ));
+        }
+    }
+    if let Some(want) = nonce
+        && got_nonce.map(|n| n.content) != Some(want)
+    {
+        return Err(Error::Timestamp(
+            "the token's nonce doesn't match the request".into(),
+        ));
+    }
+    String::from_utf8(gen_time.content.to_vec()).map_err(|_| Error::Malformed("bad time".into()))
+}
+
+fn parse_certificates(content: &[u8]) -> Result<Vec<Certificate>, Error> {
+    let mut r = Reader::new(content);
+    let mut out = Vec::new();
+    while !r.is_empty() {
+        let item = r.any()?;
+        // Other certificate choices (attribute certificates) are skipped.
+        if item.tag == SEQUENCE {
+            out.push(
+                Certificate::from_der(item.encoded)
+                    .map_err(|e| Error::Malformed(format!("certificate in token: {e}")))?,
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// The digest algorithms we can check, by OID.
+fn digest_from_oid(id: der::asn1::ObjectIdentifier) -> Option<DigestAlgorithm> {
+    [
+        DigestAlgorithm::Sha256,
+        DigestAlgorithm::Sha384,
+        DigestAlgorithm::Sha512,
+    ]
+    .into_iter()
+    .find(|a| a.oid() == id)
+}
+
+/// RSA signature algorithm OIDs: rsaEncryption and sha*WithRSAEncryption.
+fn is_rsa_signature(id: der::asn1::ObjectIdentifier) -> bool {
+    id == oids::RSA_ENCRYPTION
+        || [
+            "1.2.840.113549.1.1.11",
+            "1.2.840.113549.1.1.12",
+            "1.2.840.113549.1.1.13",
+        ]
+        .iter()
+        .any(|s| der::asn1::ObjectIdentifier::new(s).is_ok_and(|o| o == id))
+}
+
+/// SignerInfo ::= SEQUENCE { version, sid, digestAlgorithm,
+///     signedAttrs [0] IMPLICIT, signatureAlgorithm, signature, unsignedAttrs [1] }
+///
+/// Returns whether the signature was checked (false when the algorithm is
+/// one we can't check).
+fn verify_signer<B: CryptoBackend>(
+    signer: Tlv<'_>,
+    tst_info: &[u8],
+    certs: &[Certificate],
+) -> Result<bool, Error> {
+    let mut r = Reader::new(signer.content);
+    r.expect(INTEGER, "a version")?;
+    let sid = r.any()?;
+    let digest_alg = r.expect(SEQUENCE, "a digest algorithm")?;
+    let digest_oid = parse_oid(
+        Reader::new(digest_alg.content)
+            .expect(OID, "a digest algorithm")?
+            .content,
+    )?;
+    let attrs = r.expect(context(0), "signed attributes")?;
+    let sig_alg = r.expect(SEQUENCE, "a signature algorithm")?;
+    let sig_oid = parse_oid(
+        Reader::new(sig_alg.content)
+            .expect(OID, "a signature algorithm")?
+            .content,
+    )?;
+    let signature = r.expect(OCTET_STRING, "a signature")?;
+
+    let Some(algorithm) = digest_from_oid(digest_oid) else {
+        return Ok(false);
+    };
+    // The messageDigest attribute must be the hash of the TSTInfo.
+    let mut a = Reader::new(attrs.content);
+    let mut message_digest = None;
+    while !a.is_empty() {
+        let attr = a.expect(SEQUENCE, "an attribute")?;
+        let mut ar = Reader::new(attr.content);
+        if parse_oid(ar.expect(OID, "an attribute type")?.content)? == oids::MESSAGE_DIGEST {
+            let values = ar.expect(SET, "attribute values")?;
+            message_digest = Some(
+                Reader::new(values.content)
+                    .expect(OCTET_STRING, "a digest")?
+                    .content,
+            );
+        }
+    }
+    let message_digest = message_digest
+        .ok_or_else(|| Error::Timestamp("the token's signature has no message digest".into()))?;
+    if message_digest != B::digest(algorithm, tst_info).as_bytes() {
+        return Err(Error::Timestamp(
+            "the token's message digest doesn't match its content".into(),
+        ));
+    }
+    if !is_rsa_signature(sig_oid) {
+        return Ok(false);
+    }
+
+    let cert = find_signer(sid, certs)?;
+    // The signature covers the attributes encoded as a SET, not [0].
+    let mut attrs_set = attrs.encoded.to_vec();
+    attrs_set[0] = SET;
+    let attrs_digest = B::digest(algorithm, &attrs_set);
+    let spki = cert.tbs_certificate().subject_public_key_info().to_der()?;
+    B::verify_rsa_pkcs1v15(&spki, algorithm, attrs_digest.as_bytes(), signature.content).map_err(
+        |_| {
+            Error::Timestamp(
+                "the token's signature doesn't verify against the server's certificate".into(),
+            )
+        },
+    )?;
+    Ok(true)
+}
+
+/// Finds the certificate a SignerIdentifier names: issuer and serial number,
+/// or [0] subject key identifier.
+fn find_signer<'c>(sid: Tlv<'_>, certs: &'c [Certificate]) -> Result<&'c Certificate, Error> {
+    let found = if sid.tag == SEQUENCE {
+        let mut r = Reader::new(sid.content);
+        let issuer = r.expect(SEQUENCE, "an issuer")?.encoded;
+        let serial = r.expect(INTEGER, "a serial number")?.encoded;
+        certs.iter().find(|c| {
+            let t = c.tbs_certificate();
+            t.issuer().to_der().is_ok_and(|i| i == issuer)
+                && t.serial_number().to_der().is_ok_and(|s| s == serial)
+        })
+    } else if sid.tag == context_primitive(0) {
+        certs
+            .iter()
+            .find(|c| subject_key_id(c).is_some_and(|k| k == sid.content))
+    } else {
+        None
+    };
+    found.ok_or_else(|| {
+        Error::Timestamp("the token doesn't include the server's certificate".into())
+    })
+}
+
+fn subject_key_id(cert: &Certificate) -> Option<Vec<u8>> {
+    let ski = der::asn1::ObjectIdentifier::new_unwrap("2.5.29.14");
+    let ext = cert
+        .tbs_certificate()
+        .extensions()?
+        .iter()
+        .find(|e| e.extn_id == ski)?;
+    let inner = read_single(ext.extn_value.as_bytes()).ok()?;
+    (inner.tag == OCTET_STRING).then(|| inner.content.to_vec())
+}
+
+/// The unsigned attribute that carries a timestamp in an Authenticode
+/// SignerInfo, as signtool writes it.
+pub fn counter_signature_attribute(token: &[u8]) -> Result<Vec<u8>, Error> {
+    Ok(sequence(&[
+        &oid(oids::RFC3161_COUNTER_SIGNATURE)?,
+        &constructed(SET, &[token]),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_shape() {
+        let req = encode_request(
+            DigestAlgorithm::Sha256,
+            &[0xab; 32],
+            &[0x41, 1, 2, 3, 4, 5, 6, 7],
+        )
+        .unwrap();
+        let top = read_single(&req).unwrap();
+        let mut r = Reader::new(top.content);
+        assert_eq!(r.expect(INTEGER, "v").unwrap().content, [1]);
+        let imprint = r.expect(SEQUENCE, "imprint").unwrap();
+        let mut m = Reader::new(imprint.content);
+        m.expect(SEQUENCE, "alg").unwrap();
+        assert_eq!(m.expect(OCTET_STRING, "hash").unwrap().content, [0xab; 32]);
+        assert_eq!(
+            r.expect(INTEGER, "nonce").unwrap().content,
+            [0x41, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(r.expect(BOOLEAN, "certReq").unwrap().content, [0xff]);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn nonces_are_positive_and_minimal() {
+        for _ in 0..100 {
+            let n = new_nonce().unwrap();
+            assert!((0x40..=0x7f).contains(&n[0]));
+        }
+        assert_ne!(new_nonce().unwrap(), new_nonce().unwrap());
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    #[test]
+    fn refused_status_is_reported() {
+        use crate::backend::RustCrypto;
+        // status rejection (2), statusString "bad request"
+        let status = sequence(&[
+            &tlv(INTEGER, &[2]),
+            &sequence(&[&tlv(0x0c, b"bad request")]),
+        ]);
+        let reply = sequence(&[&status]);
+        let err = check_reply::<RustCrypto>(&reply, DigestAlgorithm::Sha256, &[0; 32], &[0x41])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("refused") && err.to_string().contains("bad request"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    #[test]
+    fn garbage_reply_is_an_error() {
+        use crate::backend::RustCrypto;
+        for reply in [
+            &b"<html>proxy error</html>"[..],
+            &[],
+            &[0x30, 0x03, 0x02, 0x01],
+        ] {
+            assert!(
+                check_reply::<RustCrypto>(reply, DigestAlgorithm::Sha256, &[0; 32], &[0x41])
+                    .is_err()
+            );
+        }
+    }
+}

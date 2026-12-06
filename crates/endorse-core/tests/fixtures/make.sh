@@ -78,3 +78,9 @@ openssl pkcs12 -export -inkey leaf.key -in leaf.pem -certfile intermediate.pem \
 # refused for code signing.
 openssl req -x509 -newkey rsa:2048 -nodes -keyout tls.key -subj "/CN=endorse Test TLS" -days $days \
     -sha256 -addext "extendedKeyUsage = serverAuth" -out tls.pem 2> /dev/null
+
+# A self-signed timestamp server certificate (EKU timeStamping, critical, as
+# RFC 3161 requires) for the fake timestamp server in the tests.
+openssl req -x509 -newkey rsa:2048 -nodes -keyout tsa.key -subj "/CN=endorse Test TSA" -days $days \
+    -sha256 -addext "extendedKeyUsage = critical, timeStamping" \
+    -addext "keyUsage = critical, digitalSignature" -out tsa.pem 2> /dev/null

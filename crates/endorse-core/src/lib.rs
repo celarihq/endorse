@@ -6,13 +6,15 @@
 //! implement it, so the file formats never need to know where the key lives.
 //! Hashing and signature checks go through a [`backend::CryptoBackend`].
 
+pub mod asn1;
 pub mod authenticode;
 pub mod backend;
-mod der_util;
+
 mod error;
 #[cfg(feature = "rustcrypto")]
 pub mod file_key;
 pub mod pe;
+pub mod timestamp;
 
 use der::asn1::ObjectIdentifier;
 pub use error::Error;
@@ -95,6 +97,9 @@ pub(crate) mod oids {
     pub const SPC_SP_OPUS_INFO: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.12");
     pub const SPC_PE_IMAGE_DATA: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.15");
     pub const SPC_INDIVIDUAL_SP_KEY_PURPOSE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.21");
+
+    pub const TST_INFO: Oid = Oid::new_unwrap("1.2.840.113549.1.9.16.1.4");
+    pub const RFC3161_COUNTER_SIGNATURE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.3.3.1");
 
     pub const EKU: Oid = Oid::new_unwrap("2.5.29.37");
     pub const EKU_CODE_SIGNING: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.3.3");

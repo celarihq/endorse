@@ -122,6 +122,7 @@ fn signed_file_layout_and_checksum() {
         DigestAlgorithm::Sha256,
         &test_key(),
         &SignOptions::default(),
+        None,
     )
     .unwrap();
 
@@ -171,6 +172,7 @@ fn resigning_replaces_the_signature() {
         DigestAlgorithm::Sha256,
         &key,
         &SignOptions::default(),
+        None,
     )
     .unwrap();
     let first = fs::read(&p).unwrap();
@@ -180,6 +182,7 @@ fn resigning_replaces_the_signature() {
         DigestAlgorithm::Sha256,
         &key,
         &SignOptions::default(),
+        None,
     )
     .unwrap();
     let second = fs::read(&p).unwrap();
@@ -217,6 +220,7 @@ fn a_bad_signature_leaves_the_file_alone() {
         DigestAlgorithm::Sha256,
         &WrongKey { inner: test_key() },
         &SignOptions::default(),
+        None,
     )
     .unwrap_err();
     assert!(matches!(err, Error::BadSignature(_)), "{err}");
@@ -239,6 +243,7 @@ fn a_non_pe_file_is_refused_and_left_alone() {
         DigestAlgorithm::Sha256,
         &test_key(),
         &SignOptions::default(),
+        None,
     )
     .unwrap_err();
     assert!(matches!(err, Error::Pe(_)), "{err}");

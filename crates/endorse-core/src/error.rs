@@ -21,6 +21,10 @@ pub enum Error {
     BadSignature(String),
     /// Encoding the signature structure failed.
     Encoding(String),
+    /// Data from outside (such as a timestamp reply) isn't well-formed DER.
+    Malformed(String),
+    /// Getting or checking a timestamp failed.
+    Timestamp(String),
 }
 
 impl Error {
@@ -44,6 +48,8 @@ impl fmt::Display for Error {
             Self::Provider(msg) => f.write_str(msg),
             Self::BadSignature(msg) => write!(f, "signature check failed: {msg}"),
             Self::Encoding(msg) => write!(f, "encoding the signature failed: {msg}"),
+            Self::Malformed(msg) => write!(f, "malformed data: {msg}"),
+            Self::Timestamp(msg) => write!(f, "timestamping failed: {msg}"),
         }
     }
 }

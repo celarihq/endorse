@@ -7,6 +7,8 @@
 //! with the same key does. Any other error means something is wrong.
 #![cfg(windows)]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -90,8 +92,9 @@ fn sign(src: &Path, out: &Path, alg: DigestAlgorithm, key: &FileKey) {
     let options = SignOptions {
         description: Some("endorse test".into()),
         url: Some("https://example.com/".into()),
+        timestamp_digest: None,
     };
-    pe::sign_file::<RustCrypto>(src, out, alg, key, &options).unwrap();
+    pe::sign_file::<RustCrypto>(src, out, alg, key, &options, None).unwrap();
 }
 
 fn pem_key() -> FileKey {
@@ -190,5 +193,53 @@ fn powershell_and_imagehlp_agree() {
     let (header, computed) = checksums.split_once('|').expect("two numbers");
     assert_eq!(header, computed, "header checksum matches imagehlp's");
     assert_ne!(header, "0");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn windows_reads_our_timestamp() {
+    use common::{FakeTsa, Fault, Servers};
+    use endorse_core::timestamp::Rfc3161;
+    let dir = scratch("ts");
+    let out = dir.join("stamped.exe");
+    let tsa = Rfc3161::<RustCrypto, _>::new(
+        vec!["fake://0".into()],
+        Servers(vec![FakeTsa::new(Fault::None)]),
+    );
+    pe::sign_file::<RustCrypto>(
+        &fixture("tiny-x86_64.exe"),
+        &out,
+        DigestAlgorithm::Sha256,
+        &pem_key(),
+        &SignOptions::default(),
+        Some(&tsa),
+    )
+    .unwrap();
+    let path = out.display().to_string().replace('\'', "''");
+    let stamper = powershell(&format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{path}'; \"$($s.Status)|$($s.TimeStamperCertificate.Subject)\""
+    ));
+    assert_eq!(stamper, "UnknownError|CN=endorse Test TSA");
+    if let Some(signtool) = signtool() {
+        let out_path = out.clone();
+        let out = Command::new(&signtool)
+            .args(["verify", "/pa", "/v"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        // signtool parses the timestamp and finds only that the test TSA's
+        // self-signed certificate isn't trusted (CERT_TRUST_IS_UNTRUSTED_ROOT);
+        // it prints "The signature is timestamped" only for a trusted one.
+        // A malformed token would say "is not timestamped" or fail to decode.
+        assert!(
+            text.contains("An error has been found with the timestamp"),
+            "{text}"
+        );
+        assert!(text.contains("dwErrorStatus: 0x00000020"), "{text}");
+        assert!(!text.contains("not timestamped"), "{text}");
+        assert_eq!(verify(&signtool, &out_path).1, UNTRUSTED_ROOT);
+    }
     let _ = fs::remove_dir_all(dir);
 }

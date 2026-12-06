@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::authenticode::{self, SignOptions, Subject};
 use crate::backend::{CryptoBackend, Digest, Hasher};
+use crate::timestamp::Timestamper;
 use crate::{DigestAlgorithm, Error, KeySource};
 
 /// Size of the one read buffer used for the whole file.
@@ -297,13 +298,16 @@ impl Drop for TempFile {
 }
 
 /// Signs the PE file at `input` and writes the result to `output` (which
-/// may be the same path). Any existing signature is replaced.
+/// may be the same path). Any existing signature is replaced. With a
+/// `timestamper` the signature is timestamped too, before anything is
+/// written.
 pub fn sign_file<B: CryptoBackend>(
     input: &Path,
     output: &Path,
     algorithm: DigestAlgorithm,
     key: &dyn KeySource,
     options: &SignOptions,
+    timestamper: Option<&dyn Timestamper>,
 ) -> Result<(), Error> {
     let mut temp = TempFile::beside(output);
     // A plain copy, which the OS may turn into a cheap clone. It also keeps
@@ -325,6 +329,7 @@ pub fn sign_file<B: CryptoBackend>(
         algorithm,
         key,
         options,
+        timestamper,
     )?;
     let cert = win_certificate(&signature.pkcs7)?;
 
