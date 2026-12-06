@@ -1,14 +1,20 @@
+mod http;
+mod prompt;
+
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use endorse_config::{Config, Environment, Provider, TimestampSettings, process_var};
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
 use endorse_core::file_key::FileKey;
-use endorse_core::timestamp::{Rfc3161, Timestamper, Transport, TransportError};
+use endorse_core::timestamp::{DEFAULT_SERVERS, Rfc3161, Timestamper};
 use endorse_core::{DigestAlgorithm, pe};
 use zeroize::Zeroizing;
+
+use http::Http;
 
 /// Sign files with keys from files, PKCS#11 tokens or cloud services.
 #[derive(Parser)]
@@ -17,6 +23,16 @@ struct Cli {
     /// Say what was done for each file, and which timestamp server stamped it.
     #[arg(short, long, global = true)]
     verbose: bool,
+
+    /// Configuration file. Default: ENDORSE_CONFIG, or the nearest
+    /// endorse.toml in this folder or one above it.
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+
+    /// Profile from the configuration file. Default: ENDORSE_PROFILE, the
+    /// file's `default`, or its only profile.
+    #[arg(short, long, global = true, value_name = "NAME")]
+    profile: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -32,22 +48,29 @@ enum Command {
 
 #[derive(Args)]
 struct SignArgs {
-    /// Key file: PEM (PKCS#8 or PKCS#1, unencrypted) or PFX/PKCS#12.
-    #[arg(long, value_name = "FILE")]
-    key: PathBuf,
+    /// Key file, instead of a profile: PEM (PKCS#8 or PKCS#1, unencrypted)
+    /// or PFX/PKCS#12.
+    #[arg(long, value_name = "FILE", conflicts_with = "input")]
+    key: Option<PathBuf>,
 
     /// PEM file with the signing certificate and intermediates, when the
-    /// key file is PEM and doesn't hold them itself.
-    #[arg(long, value_name = "FILE")]
+    /// key file is PEM and doesn't hold them itself. Only with --key.
+    #[arg(long, value_name = "FILE", requires = "key")]
     cert: Option<PathBuf>,
 
-    /// Environment variable holding the PFX password.
-    #[arg(long, value_name = "NAME", default_value = "ENDORSE_KEY_PASSWORD")]
-    password_env: String,
+    /// Environment variable holding the PFX password. Only with --key.
+    #[arg(long, value_name = "NAME", requires = "key")]
+    password_env: Option<String>,
 
-    /// Digest algorithm: sha256, sha384 or sha512.
-    #[arg(long, default_value = "sha256", value_parser = parse_digest)]
-    digest: DigestAlgorithm,
+    /// Value for one of the profile's inputs, as NAME=VALUE. Repeatable.
+    /// Prefer the input's environment variable for secrets: command lines
+    /// can be seen by other programs.
+    #[arg(long, value_name = "NAME=VALUE", value_parser = parse_input)]
+    input: Vec<(String, String)>,
+
+    /// Digest algorithm: sha256 (the default), sha384 or sha512.
+    #[arg(long, value_parser = parse_digest)]
+    digest: Option<DigestAlgorithm>,
 
     /// Program name shown by Windows (signtool's /d).
     #[arg(long)]
@@ -97,7 +120,8 @@ struct TimestampCommandArgs {
 #[derive(Args)]
 struct TimestampArgs {
     /// RFC 3161 timestamp server, plain HTTP. Repeat to give fallbacks,
-    /// tried in order. Without it: Certum, then DigiCert, then Sectigo.
+    /// tried in order; replaces the profile's servers. Default: the
+    /// profile's, or Certum, then DigiCert, then Sectigo.
     #[arg(long, value_name = "URL")]
     timestamp_url: Vec<String>,
 
@@ -107,58 +131,9 @@ struct TimestampArgs {
     timestamp_digest: Option<DigestAlgorithm>,
 
     /// Attempts per server when it can't be reached, waiting 1 s, 2 s, ...
-    /// between them.
-    #[arg(long, value_name = "N", default_value_t = 3)]
-    timestamp_retries: u32,
-}
-
-/// How long one timestamp request may take.
-const TSA_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Plain-HTTP transport for timestamp requests.
-struct Http {
-    agent: ureq::Agent,
-}
-
-impl Http {
-    fn new() -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(TSA_TIMEOUT))
-            .http_status_as_error(false)
-            .user_agent(concat!("endorse/", env!("CARGO_PKG_VERSION")))
-            .build();
-        Self {
-            agent: ureq::Agent::new_with_config(config),
-        }
-    }
-}
-
-impl Transport for Http {
-    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, TransportError> {
-        if url.starts_with("https://") {
-            return Err(TransportError::permanent(
-                "HTTPS timestamp servers aren't supported yet; use the server's http:// URL",
-            ));
-        }
-        // Connection, timeout and transfer errors may pass; retry them.
-        let mut response = self
-            .agent
-            .post(url)
-            .header("Content-Type", "application/timestamp-query")
-            .send(request)
-            .map_err(|e| TransportError::retryable(e.to_string()))?;
-        let status = response.status();
-        if status.is_server_error() {
-            return Err(TransportError::retryable(format!("HTTP {status}")));
-        }
-        if !status.is_success() {
-            return Err(TransportError::permanent(format!("HTTP {status}")));
-        }
-        response
-            .body_mut()
-            .read_to_vec()
-            .map_err(|e| TransportError::retryable(e.to_string()))
-    }
+    /// between them. Default 3.
+    #[arg(long, value_name = "N")]
+    timestamp_retries: Option<u32>,
 }
 
 fn parse_digest(s: &str) -> Result<DigestAlgorithm, String> {
@@ -166,11 +141,18 @@ fn parse_digest(s: &str) -> Result<DigestAlgorithm, String> {
         .ok_or_else(|| format!("unknown digest {s:?}; use sha256, sha384 or sha512"))
 }
 
+fn parse_input(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .ok_or_else(|| format!("{s:?} isn't NAME=VALUE"))
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.command {
-        Command::Sign(args) => sign(&args, cli.verbose),
-        Command::Timestamp(args) => timestamp(&args, cli.verbose),
+    let result = match &cli.command {
+        Command::Sign(args) => sign(&cli, args),
+        Command::Timestamp(args) => timestamp(&cli, args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -181,6 +163,20 @@ fn main() -> ExitCode {
     }
 }
 
+/// The configuration for this run, if any: --config, ENDORSE_CONFIG, or
+/// the nearest endorse.toml.
+fn load_config(cli: &Cli) -> Result<Option<Config>, String> {
+    let from_env = process_var("ENDORSE_CONFIG").map(PathBuf::from);
+    let cwd = std::env::current_dir().map_err(|e| format!("finding the current folder: {e}"))?;
+    Config::discover(cli.config.as_deref(), from_env.as_deref(), &cwd).map_err(|e| e.to_string())
+}
+
+fn profile_name(cli: &Cli) -> Option<String> {
+    cli.profile
+        .clone()
+        .or_else(|| process_var("ENDORSE_PROFILE"))
+}
+
 fn is_pfx(path: &Path, data: &[u8]) -> bool {
     let ext = path
         .extension()
@@ -189,33 +185,58 @@ fn is_pfx(path: &Path, data: &[u8]) -> bool {
     matches!(ext.as_deref(), Some("pfx" | "p12")) || data.first() == Some(&0x30)
 }
 
-fn load_key(args: &SignArgs) -> Result<FileKey, String> {
-    let data = Zeroizing::new(
-        std::fs::read(&args.key).map_err(|e| format!("reading {}: {e}", args.key.display()))?,
-    );
-    if is_pfx(&args.key, &data) {
-        if args.cert.is_some() {
-            return Err(
-                "--cert is only for PEM keys; a PFX file holds its own certificates".into(),
-            );
+/// Loads a PEM or PFX key file.
+fn load_file_key(
+    key: &Path,
+    cert: Option<&Path>,
+    password: Option<&str>,
+) -> Result<FileKey, String> {
+    let data =
+        Zeroizing::new(std::fs::read(key).map_err(|e| format!("reading {}: {e}", key.display()))?);
+    if is_pfx(key, &data) {
+        if cert.is_some() {
+            return Err("a certificate file is only for PEM keys; a PFX file holds its own".into());
         }
-        let password = Zeroizing::new(std::env::var(&args.password_env).unwrap_or_default());
-        return FileKey::from_pfx(&data, &password).map_err(|e| e.to_string());
+        return FileKey::from_pfx(&data, password.unwrap_or_default())
+            .map_err(|e| format!("{}: {e}", key.display()));
     }
     let key_pem =
-        std::str::from_utf8(&data).map_err(|_| format!("{} isn't PEM text", args.key.display()))?;
-    let certs = match &args.cert {
+        std::str::from_utf8(&data).map_err(|_| format!("{} isn't PEM text", key.display()))?;
+    let certs = match cert {
         Some(path) => Zeroizing::new(
             std::fs::read_to_string(path)
                 .map_err(|e| format!("reading {}: {e}", path.display()))?,
         ),
         None => Zeroizing::new(key_pem.to_owned()),
     };
-    FileKey::from_pem(key_pem, &certs).map_err(|e| e.to_string())
+    FileKey::from_pem(key_pem, &certs).map_err(|e| format!("{}: {e}", key.display()))
 }
 
-fn timestamp_client(args: &TimestampArgs) -> Rfc3161<RustCrypto, Http> {
-    Rfc3161::new(args.timestamp_url.clone(), Http::new()).with_attempts(args.timestamp_retries)
+/// Timestamp settings after the command line has had its say.
+fn apply_flags(mut settings: TimestampSettings, args: &TimestampArgs) -> TimestampSettings {
+    if !args.timestamp_url.is_empty() {
+        settings.urls.clone_from(&args.timestamp_url);
+        settings.fallback = false;
+    }
+    if args.timestamp_digest.is_some() {
+        settings.digest = args.timestamp_digest;
+    }
+    if args.timestamp_retries.is_some() {
+        settings.retries = args.timestamp_retries;
+    }
+    settings
+}
+
+fn timestamp_client(settings: &TimestampSettings) -> Rfc3161<RustCrypto, Http> {
+    let mut urls = settings.urls.clone();
+    if settings.fallback {
+        for server in DEFAULT_SERVERS {
+            if !urls.iter().any(|u| u == server) {
+                urls.push(server.to_string());
+            }
+        }
+    }
+    Rfc3161::new(urls, Http::new()).with_attempts(settings.retries.unwrap_or(3))
 }
 
 fn check_output(output: Option<&PathBuf>, files: &[PathBuf]) -> Result<(), String> {
@@ -225,16 +246,95 @@ fn check_output(output: Option<&PathBuf>, files: &[PathBuf]) -> Result<(), Strin
     Ok(())
 }
 
-fn sign(args: &SignArgs, verbose: bool) -> Result<(), String> {
+/// Everything `sign` needs, from flags and, without --key, a profile.
+struct Plan {
+    key: FileKey,
+    digest: DigestAlgorithm,
+    options: SignOptions,
+    timestamp: TimestampSettings,
+}
+
+fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
+    let profile_settings;
+    let key;
+    if let Some(key_path) = &args.key {
+        if cli.profile.is_some() {
+            return Err("--key and --profile can't be used together".into());
+        }
+        let password = args
+            .password_env
+            .as_deref()
+            .or(Some("ENDORSE_KEY_PASSWORD"))
+            .and_then(process_var)
+            .map(Zeroizing::new);
+        key = load_file_key(
+            key_path,
+            args.cert.as_deref(),
+            password.as_deref().map(|p| p.as_str()),
+        )?;
+        profile_settings = None;
+    } else {
+        let config = load_config(cli)?.ok_or(
+            "nothing to sign with: pass --key, or add an endorse.toml with a profile (see the README)",
+        )?;
+        let profile = config
+            .profile(profile_name(cli).as_deref())
+            .map_err(|e| e.to_string())?;
+        let overrides: BTreeMap<String, String> = args.input.iter().cloned().collect();
+        let prompter = prompt::Terminal;
+        let env = Environment {
+            var: &process_var,
+            interactive: prompt::interactive(),
+            prompter: Some(&prompter),
+            overrides: &overrides,
+        };
+        let resolved = profile.resolve(&env).map_err(|e| e.to_string())?;
+        key = match &resolved.provider {
+            Provider::File {
+                key,
+                cert,
+                password,
+            } => load_file_key(key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))?,
+        };
+        profile_settings = Some(resolved);
+    }
+    let profile = profile_settings.as_ref();
+    let mut timestamp = apply_flags(
+        profile.map(|p| p.timestamp.clone()).unwrap_or_default(),
+        &args.timestamp,
+    );
+    if args.no_timestamp {
+        timestamp.enabled = false;
+    }
+    if args.no_preflight {
+        timestamp.preflight = false;
+    }
+    Ok(Plan {
+        key,
+        digest: args
+            .digest
+            .or(profile.and_then(|p| p.digest))
+            .unwrap_or(DigestAlgorithm::Sha256),
+        options: SignOptions {
+            description: args
+                .description
+                .clone()
+                .or_else(|| profile.and_then(|p| p.description.clone())),
+            url: args
+                .url
+                .clone()
+                .or_else(|| profile.and_then(|p| p.url.clone())),
+            timestamp_digest: timestamp.digest,
+        },
+        timestamp,
+    })
+}
+
+fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
     check_output(args.output.as_ref(), &args.files)?;
-    let key = load_key(args)?;
-    let options = SignOptions {
-        description: args.description.clone(),
-        url: args.url.clone(),
-        timestamp_digest: args.timestamp.timestamp_digest,
-    };
-    let tsa = timestamp_client(&args.timestamp);
-    if !args.no_timestamp && !args.no_preflight {
+    let plan = plan_signing(cli, args)?;
+    let tsa = timestamp_client(&plan.timestamp);
+    if plan.timestamp.enabled && plan.timestamp.preflight {
         // Before the key is used: no signature is spent if no server answers.
         let server = tsa.preflight().map_err(|e| match e {
             endorse_core::Error::Timestamp(msg) => {
@@ -242,17 +342,27 @@ fn sign(args: &SignArgs, verbose: bool) -> Result<(), String> {
             }
             other => format!("checking the timestamp servers: {other}"),
         })?;
-        if verbose {
+        if cli.verbose {
             eprintln!("timestamp server answering: {server}");
         }
     }
-    let timestamper: Option<&dyn Timestamper> = if args.no_timestamp { None } else { Some(&tsa) };
+    let timestamper: Option<&dyn Timestamper> = if plan.timestamp.enabled {
+        Some(&tsa)
+    } else {
+        None
+    };
     for file in &args.files {
         let output = args.output.as_deref().unwrap_or(file);
-        let report =
-            pe::sign_file::<RustCrypto>(file, output, args.digest, &key, &options, timestamper)
-                .map_err(|e| format!("{}: {e}", file.display()))?;
-        if verbose {
+        let report = pe::sign_file::<RustCrypto>(
+            file,
+            output,
+            plan.digest,
+            &plan.key,
+            &plan.options,
+            timestamper,
+        )
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+        if cli.verbose {
             match report.timestamp_server {
                 Some(server) => eprintln!("signed {} (timestamp: {server})", output.display()),
                 None => eprintln!("signed {} (no timestamp)", output.display()),
@@ -262,15 +372,43 @@ fn sign(args: &SignArgs, verbose: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn timestamp(args: &TimestampCommandArgs, verbose: bool) -> Result<(), String> {
+fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
     check_output(args.output.as_ref(), &args.files)?;
-    let tsa = timestamp_client(&args.timestamp);
+    // A profile's timestamp settings apply, but its key inputs aren't
+    // needed. Without --profile, a file with no usable profile is fine.
+    let named = profile_name(cli);
+    let mut settings = TimestampSettings::default();
+    if let Some(config) = load_config(cli)? {
+        let profile = match config.profile(named.as_deref()) {
+            Ok(p) => Some(p),
+            Err(e) if named.is_some() => return Err(e.to_string()),
+            Err(_) => None,
+        };
+        if let Some(profile) = profile {
+            let overrides = BTreeMap::new();
+            let prompter = prompt::Terminal;
+            let env = Environment {
+                var: &process_var,
+                interactive: prompt::interactive(),
+                prompter: Some(&prompter),
+                overrides: &overrides,
+            };
+            settings = profile.timestamp(&env).map_err(|e| e.to_string())?;
+        }
+    } else if let Some(name) = named {
+        return Err(format!(
+            "profile \"{name}\" asked for, but there's no endorse.toml"
+        ));
+    }
+    let settings = apply_flags(settings, &args.timestamp);
+    let tsa = timestamp_client(&settings);
     for file in &args.files {
         let output = args.output.as_deref().unwrap_or(file);
-        let report =
-            pe::timestamp_file::<RustCrypto>(file, output, &tsa, args.timestamp.timestamp_digest)
-                .map_err(|e| format!("{}: {e}", file.display()))?;
-        if verbose && let Some(server) = report.timestamp_server {
+        let report = pe::timestamp_file::<RustCrypto>(file, output, &tsa, settings.digest)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        if cli.verbose
+            && let Some(server) = report.timestamp_server
+        {
             eprintln!("timestamped {} ({server})", output.display());
         }
     }
@@ -283,7 +421,6 @@ mod tests {
 
     #[test]
     fn default_servers_are_plain_http() {
-        use endorse_core::timestamp::DEFAULT_SERVERS;
         assert!(DEFAULT_SERVERS.iter().all(|s| s.starts_with("http://")));
     }
 
@@ -291,5 +428,41 @@ mod tests {
     fn cli_definition_is_valid() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn inputs_parse() {
+        assert_eq!(
+            parse_input("pw=a=b").unwrap(),
+            ("pw".to_string(), "a=b".to_string())
+        );
+        assert!(parse_input("=x").is_err());
+        assert!(parse_input("novalue").is_err());
+    }
+
+    #[test]
+    fn flags_override_profile_timestamps() {
+        let profile = TimestampSettings {
+            urls: vec!["http://a".into()],
+            fallback: true,
+            retries: Some(5),
+            ..TimestampSettings::default()
+        };
+        let args = TimestampArgs {
+            timestamp_url: vec!["http://b".into()],
+            timestamp_digest: None,
+            timestamp_retries: None,
+        };
+        let s = apply_flags(profile.clone(), &args);
+        assert_eq!(s.urls, ["http://b"]);
+        assert!(
+            !s.fallback,
+            "named servers on the command line mean only those"
+        );
+        assert_eq!(s.retries, Some(5));
+
+        let client = timestamp_client(&profile);
+        assert_eq!(client.urls()[0], "http://a");
+        assert_eq!(&client.urls()[1..], DEFAULT_SERVERS);
     }
 }

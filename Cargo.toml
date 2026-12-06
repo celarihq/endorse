@@ -9,7 +9,8 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
-endorse-core = { path = "crates/endorse-core" }
+endorse-config = { path = "crates/endorse-config" }
+endorse-core = { path = "crates/endorse-core", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

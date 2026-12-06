@@ -31,6 +31,46 @@ Timestamp servers are reached over plain HTTP, as usual: the token is signed by 
 
 Before the key is used, `sign` checks that some timestamp server answers (`--no-preflight` skips this), so a server outage doesn't cost a signature. During signing, a server that can't be reached gets three attempts, 1 s and 2 s apart (`--timestamp-retries`), before the next is tried; a server whose reply fails the checks is skipped at once. Retries reuse the same signature value, so they never need the key again. After a server fails, the rest of the run starts with the one that last worked.
 
+## Profiles
+
+A project can keep its signing setup in an `endorse.toml`, committed with the code. It never holds secrets: values come from environment variables or, at a terminal, a prompt.
+
+```toml
+default = "release"
+
+[profiles.release]
+provider = "file"
+key = "keys/signer.pfx"              # relative to this file
+password = "${input.pfx_password}"
+description = "My App"
+
+[profiles.release.inputs.pfx_password]
+env = "SIGN_PFX_PASSWORD"            # checked first
+prompt = "Password for signer.pfx"   # asked at a terminal; leave out to never ask
+secret = true                        # hidden while typed, never logged
+
+[profiles.release.timestamp]         # or: timestamp = false
+urls = ["http://time.certum.pl"]     # replaces the built-in list...
+fallback = true                      # ...unless this adds it back after
+retries = 3
+preflight = true
+```
+
+```sh
+endorse sign app.exe              # the default profile
+endorse sign -p dev app.exe       # another profile
+```
+
+- The file is `--config`, then `ENDORSE_CONFIG`, then the nearest `endorse.toml` in the current folder or one above it.
+- The profile is `--profile`, then `ENDORSE_PROFILE`, then `default`, then the file's only profile.
+- `${input.name}` uses a declared input and `${env.NAME}` reads a variable; `$$` is a literal `$`. An input comes from `--input name=value`, then its environment variable, then a prompt.
+- Prompts happen only when standard input is a terminal and `CI` isn't set, so a CI job fails at once, naming the variable to set, instead of waiting. Every input is resolved before the key is used, and all missing ones are reported together.
+- Unknown settings are errors with their line number, so a typo can't be silently ignored.
+- Flags override the profile for one run. `--key` still works without any `endorse.toml`.
+- `endorse timestamp` uses a profile's timestamp settings without needing its key inputs.
+
+Only the `file` provider exists so far; PKCS#11 and Certum SimplySign come next.
+
 ## Checks
 
 ```sh
@@ -41,13 +81,14 @@ Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests com
 
 ## Layout
 
-- `crates/endorse-core`: key sources, hashing (behind a backend trait; RustCrypto by default) and signature building.
-- `crates/endorse`: the command-line tool.
+- `crates/endorse-core`: key sources, hashing (behind a backend trait; RustCrypto by default), signature building and timestamps. No network or config code.
+- `crates/endorse-config`: finding, reading and resolving `endorse.toml`.
+- `crates/endorse`: the command-line tool, including HTTP and terminal prompts.
 
 ## Plan
 
 1. ~~PE Authenticode with a file key (PFX or PEM), checked against `signtool`, with RFC 3161 timestamps.~~
-2. Profiles in a TOML file, with inputs that come from flags, environment variables or a prompt.
+2. ~~Profiles in a TOML file, with inputs that come from flags, environment variables or a prompt.~~
 3. PKCS#11, tested against SoftHSM and real tokens.
 4. Certum SimplySign: both login flows and both signing APIs, with sessions shared between runs.
 5. A PKCS#11 module backed by any key source, so other tools can use it.

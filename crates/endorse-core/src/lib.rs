@@ -101,8 +101,12 @@ pub(crate) mod oids {
     pub const TST_INFO: Oid = Oid::new_unwrap("1.2.840.113549.1.9.16.1.4");
     pub const RFC3161_COUNTER_SIGNATURE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.3.3.1");
 
+    // Used by the file key, which needs the rustcrypto feature.
+    #[cfg_attr(not(feature = "rustcrypto"), allow(dead_code))]
     pub const EKU: Oid = Oid::new_unwrap("2.5.29.37");
+    #[cfg_attr(not(feature = "rustcrypto"), allow(dead_code))]
     pub const EKU_CODE_SIGNING: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.3.3");
+    #[cfg_attr(not(feature = "rustcrypto"), allow(dead_code))]
     pub const EKU_ANY: Oid = Oid::new_unwrap("2.5.29.37.0");
 }
 

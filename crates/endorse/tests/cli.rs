@@ -1,0 +1,248 @@
+//! Runs the `endorse` binary against profiles in a temporary project.
+//! Timestamping is off or pointed at a closed local port, so no test uses
+//! the network.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../endorse-core/tests/fixtures"
+);
+
+/// A project folder with keys, an executable and an endorse.toml.
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str, toml: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("endorse-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("keys")).unwrap();
+        fs::create_dir_all(dir.join("build").join("out")).unwrap();
+        for f in ["leaf-aes.pfx", "leaf.key", "chain.pem"] {
+            fs::copy(Path::new(FIXTURES).join(f), dir.join("keys").join(f)).unwrap();
+        }
+        fs::copy(
+            Path::new(FIXTURES).join("tiny-x86_64.exe"),
+            dir.join("build").join("out").join("app.exe"),
+        )
+        .unwrap();
+        fs::write(dir.join("endorse.toml"), toml).unwrap();
+        Self(dir)
+    }
+
+    fn app(&self) -> PathBuf {
+        self.0.join("build").join("out").join("app.exe")
+    }
+
+    /// Runs endorse from `build/out`, so the config is found two levels up.
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_endorse"));
+        cmd.current_dir(self.0.join("build").join("out")).args(args);
+        for var in [
+            "ENDORSE_CONFIG",
+            "ENDORSE_PROFILE",
+            "ENDORSE_KEY_PASSWORD",
+            "SIGN_PFX_PASSWORD",
+            "CI",
+        ] {
+            cmd.env_remove(var);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+
+    fn is_signed(&self) -> bool {
+        let bytes = fs::read(self.app()).unwrap();
+        bytes.len()
+            > fs::metadata(Path::new(FIXTURES).join("tiny-x86_64.exe"))
+                .unwrap()
+                .len() as usize
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+const PFX_PROFILE: &str = r#"
+[profiles.release]
+provider = "file"
+key = "keys/leaf-aes.pfx"
+password = "${input.pfx_password}"
+description = "Test App"
+timestamp = false
+
+[profiles.release.inputs.pfx_password]
+env = "SIGN_PFX_PASSWORD"
+prompt = "Password for leaf-aes.pfx"
+secret = true
+"#;
+
+#[test]
+fn signs_with_a_profile_found_in_a_parent_folder() {
+    let p = Project::new("pfx", PFX_PROFILE);
+    let out = p.run(
+        &["-v", "sign", "app.exe"],
+        &[("SIGN_PFX_PASSWORD", "test-password")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("(no timestamp)"), "{}", stderr(&out));
+    assert!(p.is_signed());
+}
+
+#[test]
+fn a_missing_secret_in_ci_fails_naming_the_variable() {
+    let p = Project::new("ci", PFX_PROFILE);
+    let out = p.run(&["sign", "app.exe"], &[("CI", "true")]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("set SIGN_PFX_PASSWORD"), "{err}");
+    assert!(err.contains("profile \"release\""), "{err}");
+    assert!(!p.is_signed(), "nothing signed");
+}
+
+#[test]
+fn input_on_the_command_line() {
+    let p = Project::new("input", PFX_PROFILE);
+    let out = p.run(
+        &["sign", "--input", "pfx_password=test-password", "app.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p.is_signed());
+}
+
+#[test]
+fn a_wrong_password_is_reported() {
+    let p = Project::new("wrongpw", PFX_PROFILE);
+    let out = p.run(&["sign", "app.exe"], &[("SIGN_PFX_PASSWORD", "nope")]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("wrong password"), "{}", stderr(&out));
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn choosing_between_profiles() {
+    let two = format!(
+        "{PFX_PROFILE}\n[profiles.pem]\nprovider = \"file\"\nkey = \"keys/leaf.key\"\ncert = \"keys/chain.pem\"\ntimestamp = false\n"
+    );
+    let p = Project::new("two", &two);
+    let out = p.run(&["sign", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("choose one with --profile"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = p.run(&["sign", "-p", "pem", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p.is_signed());
+
+    let out = p.run(&["sign", "app.exe"], &[("ENDORSE_PROFILE", "nope")]);
+    assert!(
+        stderr(&out).contains("no profile \"nope\""),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn key_flag_still_works_without_a_config() {
+    let p = Project::new("adhoc", "");
+    fs::remove_file(p.0.join("endorse.toml")).unwrap();
+    let key = p.0.join("keys").join("leaf.key");
+    let chain = p.0.join("keys").join("chain.pem");
+    let out = p.run(
+        &[
+            "sign",
+            "--no-timestamp",
+            "--key",
+            key.to_str().unwrap(),
+            "--cert",
+            chain.to_str().unwrap(),
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = p.run(&["sign", "app.exe"], &[]);
+    assert!(
+        stderr(&out).contains("pass --key, or add an endorse.toml"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn key_and_profile_conflict() {
+    let p = Project::new("conflict", PFX_PROFILE);
+    let out = p.run(&["sign", "-p", "release", "--key", "x.pem", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--key and --profile"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_typo_in_the_file_is_an_error_with_its_line() {
+    let p = Project::new(
+        "typo",
+        "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\npasword = \"x\"\n",
+    );
+    let out = p.run(&["sign", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("line 4") && err.contains("pasword"), "{err}");
+}
+
+#[test]
+fn profile_timestamp_servers_are_used() {
+    // A closed local port: the preflight fails at once, naming the
+    // profile's server, and nothing is signed.
+    let toml = PFX_PROFILE.replace(
+        "timestamp = false",
+        "[profiles.release.timestamp]\nurls = [\"http://127.0.0.1:9\"]\nretries = 1",
+    );
+    let p = Project::new("tsprofile", &toml);
+    let out = p.run(
+        &["sign", "app.exe"],
+        &[("SIGN_PFX_PASSWORD", "test-password")],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("http://127.0.0.1:9") && err.contains("nothing was signed"),
+        "{err}"
+    );
+    assert!(!p.is_signed());
+
+    // Sign without a timestamp, then `endorse timestamp` uses the same
+    // server, without needing the key's password.
+    let out = p.run(
+        &["sign", "--no-timestamp", "app.exe"],
+        &[("SIGN_PFX_PASSWORD", "test-password")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = p.run(&["timestamp", "app.exe"], &[("CI", "true")]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("http://127.0.0.1:9"), "{err}");
+    assert!(
+        !err.contains("SIGN_PFX_PASSWORD"),
+        "no key inputs needed: {err}"
+    );
+}

@@ -1,0 +1,16 @@
+[package]
+name = "endorse-config"
+description = "Profiles for endorse: finding, reading and resolving endorse.toml"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+endorse-core.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+zeroize = "1.9.2"
+
+[lints]
+workspace = true
