@@ -494,6 +494,42 @@ fn a_renewed_certificate_mid_run_is_refused() {
 }
 
 #[test]
+fn signs_with_a_token_from_elsewhere() {
+    let fake = Fake::new();
+    let mut given = options();
+    given.credential = Credential::AccessToken {
+        token: Zeroizing::new(TOKEN.into()),
+        expires_at: 2_000_000_000,
+    };
+    let key = open(&fake, &given).unwrap();
+    assert_eq!(key.expires_at(), 2_000_000_000 - 120);
+    let digest = [1u8; 32];
+    assert_eq!(
+        key.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
+        test_key()
+            .sign_digest(DigestAlgorithm::Sha256, &digest)
+            .unwrap()
+    );
+    // Entra isn't asked for anything.
+    assert!(
+        fake.log
+            .borrow()
+            .iter()
+            .all(|l| l.url.starts_with(&format!("{ENDPOINT}/")))
+    );
+
+    given.credential = Credential::AccessToken {
+        token: Zeroizing::new("stale".into()),
+        expires_at: 2_000_000_000,
+    };
+    let err = open(&fake, &given).err().unwrap().to_string();
+    assert!(
+        err.contains("HTTP 401") && err.contains("token was refused"),
+        "{err}"
+    );
+}
+
+#[test]
 fn bad_settings_are_refused_before_any_request() {
     let fake = Fake::new();
     let mut bad = options();

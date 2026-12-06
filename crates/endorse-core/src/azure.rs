@@ -30,6 +30,8 @@ pub const AUTHORITY: &str = "https://login.microsoftonline.com";
 const API_VERSION: &str = "2024-06-15";
 /// The token scope for the code signing service.
 const SCOPE: &str = "https://codesigning.azure.net/.default";
+/// The resource tokens are for, as tools such as the Azure CLI name it.
+pub const RESOURCE: &str = "https://codesigning.azure.net";
 /// Polls of one signing operation before giving up.
 const MAX_POLLS: usize = 300;
 /// The wait between polls when the service doesn't give one.
@@ -50,6 +52,12 @@ pub enum Credential {
         tenant_id: String,
         client_id: String,
         secret: Zeroizing<String>,
+    },
+    /// A token for [`RESOURCE`] got some other way, such as from
+    /// the Azure CLI, and when it ends (seconds since 1970).
+    AccessToken {
+        token: Zeroizing<String>,
+        expires_at: u64,
     },
 }
 
@@ -102,17 +110,27 @@ impl<W: Web> AzureKey<W> {
         let authority = https_origin(&options.authority, "authority", AUTHORITY)?;
         let account = name(&options.account, "account")?;
         let profile = name(&options.profile, "certificate profile")?;
-        let (token, lifetime) = match &options.credential {
+        let (token, expires_at) = match &options.credential {
             Credential::ClientSecret {
                 tenant_id,
                 client_id,
                 secret,
-            } => client_secret_token(&web, &authority, tenant_id, client_id, secret)?,
+            } => {
+                let (token, lifetime) =
+                    client_secret_token(&web, &authority, tenant_id, client_id, secret)?;
+                (token, now() + lifetime)
+            }
+            Credential::AccessToken { token, expires_at } => {
+                if token.is_empty() {
+                    return Err(provider_err("the access token is empty"));
+                }
+                (token.clone(), *expires_at)
+            }
         };
         let mut key = Self {
             web,
             token,
-            expires_at: now() + lifetime.saturating_sub(EXPIRY_MARGIN_SECS),
+            expires_at: expires_at.saturating_sub(EXPIRY_MARGIN_SECS),
             profile_url: format!(
                 "{endpoint}/codesigningaccounts/{account}/certificateprofiles/{profile}"
             ),
@@ -281,6 +299,24 @@ impl<W: Web> KeySource for AzureKey<W> {
             .ok_or_else(|| provider_err("the signing result has no signature"))?;
         decode(signature).ok_or_else(|| provider_err("the signature isn't base64"))
     }
+}
+
+/// The token and its end (seconds since 1970) from the JSON that
+/// `az account get-access-token` prints. Without an end time, the token
+/// is taken to last ten minutes.
+pub fn token_from_azure_cli(json: &[u8]) -> Result<(Zeroizing<String>, u64), Error> {
+    let bad = || provider_err("the Azure CLI's token output isn't what endorse expects");
+    let json: Value = serde_json::from_slice(json).map_err(|_| bad())?;
+    let token = json
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(bad)?;
+    let expires_at = json
+        .get("expires_on")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or_else(|| now() + 600);
+    Ok((Zeroizing::new(token.to_string()), expires_at))
 }
 
 fn now() -> u64 {
@@ -577,6 +613,19 @@ mod tests {
         let err = api_error(&response(404, body), "signing").to_string();
         assert!(err.contains("NotFound: Profile not found"), "{err}");
         assert!(err.contains("region"), "{err}");
+    }
+
+    #[test]
+    fn azure_cli_tokens() {
+        let out = br#"{"accessToken": "tok", "expiresOn": "2026-12-06 18:00:00.000000",
+            "expires_on": 1796580000, "tenant": "t", "tokenType": "Bearer"}"#;
+        let (token, end) = token_from_azure_cli(out).unwrap();
+        assert_eq!((token.as_str(), end), ("tok", 1_796_580_000));
+        // Older versions give only the local time; assume ten minutes.
+        let (_, end) = token_from_azure_cli(br#"{"accessToken": "tok"}"#).unwrap();
+        assert!(end > now() + 590 && end <= now() + 600);
+        assert!(token_from_azure_cli(b"ERROR: Please run 'az login'").is_err());
+        assert!(token_from_azure_cli(br#"{"accessToken": ""}"#).is_err());
     }
 
     #[test]

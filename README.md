@@ -171,12 +171,26 @@ secret = true
 
 endorse signs as a service principal: an app registration in Entra ID with a client secret, given the Artifact Signing Certificate Profile Signer role on the account or the certificate profile. It gets a token from Entra ID, fetches the profile's certificate chain, and sends only the hash to be signed. The secret goes only to Entra ID and the token only to the endpoint.
 
+On your own machine you can skip the app registration and sign as yourself, through the Azure CLI:
+
+```toml
+[profiles.azure]
+provider            = "azure"
+auth                = "azure-cli"
+endpoint            = "https://eus.codesigning.azure.net"
+account             = "contoso"
+certificate_profile = "public-trust"
+tenant_id           = "contoso.onmicrosoft.com"   # optional: else az's current tenant
+```
+
+endorse runs `az account get-access-token` for the signing service (directly, with no shell), so run `az login` first. Your own account needs the Certificate Profile Signer role; owning the Artifact Signing account doesn't include it.
+
 Things to know:
 
 - The endpoint must be in the account's region, or signing fails.
 - Microsoft renews the certificate every few days, so the chain is fetched on every run. If it's renewed during a run, the signature is refused and you sign again.
 - Because the certificates are so short-lived, signatures from this provider must be timestamped; `timestamp = false` is an error.
-- Not yet tried against the real service.
+- Tried against the real service with the Azure CLI login: 64-bit and 32-bit PE files and an MSI, several in one run and through the agent, all accepted by Windows. The client-secret login is tested only against the fake service so far.
 
 ### Agent
 
@@ -208,7 +222,7 @@ It listens on a Unix socket in a folder only you can open: `$XDG_RUNTIME_DIR/end
 mise run check
 ```
 
-Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files (64-bit and 32-bit PE files, and an MSI), and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). MSI hashes are checked against signtool's for the same file, and a change to a stream after signing must be caught. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign, including MSIs with nested storages and an MSI signed by signtool that endorse then timestamps. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. Azure Artifact Signing is tested the same way, against a fake Entra token endpoint and signing service, including slow and failed operations, a refused secret, a missing role, and a certificate renewed mid-run. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
+Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files (64-bit and 32-bit PE files, and an MSI), and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). MSI hashes are checked against signtool's for the same file, and a change to a stream after signing must be caught. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign, including MSIs with nested storages and an MSI signed by signtool that endorse then timestamps. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. Azure Artifact Signing is tested the same way, against a fake Entra token endpoint and signing service, including slow and failed operations, a refused secret or token, a missing role, and a certificate renewed mid-run; the Azure CLI login is tested with a stand-in `az`. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
 
 The SoftHSM tests run only when `ENDORSE_TEST_SOFTHSM_MODULE` names SoftHSM's library. They need `softhsm2-util` and OpenSC's `pkcs11-tool`, which Debian and Ubuntu package (there's no current SoftHSM for Windows; WSL works). Each test builds its own token, and signing through it must give the same bytes as signing with the same key from PEM:
 
@@ -230,5 +244,5 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 4. ~~Certum SimplySign login and signing, tested against a fake service and live, with sessions shared between runs (cache or agent)~~.
 5. A PKCS#11 module backed by any key source, so other tools can use it.
 6. ~~MSI~~, checked against signtool.
-7. Azure Artifact Signing: service principal login done and tested against a fake service; next, GitHub Actions OIDC and a live run.
+7. Azure Artifact Signing: service principal and Azure CLI logins, tested against a fake service and (Azure CLI) live; next, GitHub Actions OIDC.
 8. CNG and other cloud services as needed.

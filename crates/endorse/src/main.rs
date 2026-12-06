@@ -1,4 +1,5 @@
 mod agent;
+mod azure_cli;
 mod http;
 mod prompt;
 mod session_cache;
@@ -9,8 +10,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use endorse_config::{
-    CodeSource, Config, Environment, Provider, SessionMode, TimestampSettings, TokenChoice,
-    UserConfig, process_var,
+    AzureLogin, CodeSource, Config, Environment, Provider, SessionMode, TimestampSettings,
+    TokenChoice, UserConfig, process_var,
 };
 use endorse_core::DigestAlgorithm;
 use endorse_core::KeySource;
@@ -450,19 +451,28 @@ fn open_provider(
             endpoint,
             account,
             certificate_profile,
-            tenant_id,
-            client_id,
-            client_secret,
+            login,
         } => {
-            let options = AzureOptions {
-                endpoint: endpoint.clone(),
-                account: account.clone(),
-                profile: certificate_profile.clone(),
-                credential: Credential::ClientSecret {
+            let credential = match login {
+                AzureLogin::ClientSecret {
+                    tenant_id,
+                    client_id,
+                    client_secret,
+                } => Credential::ClientSecret {
                     tenant_id: tenant_id.clone(),
                     client_id: client_id.clone(),
                     secret: client_secret.clone(),
                 },
+                AzureLogin::AzureCli { tenant_id } => {
+                    let (token, expires_at) = azure_cli::token(tenant_id.as_deref())?;
+                    Credential::AccessToken { token, expires_at }
+                }
+            };
+            let options = AzureOptions {
+                endpoint: endpoint.clone(),
+                account: account.clone(),
+                profile: certificate_profile.clone(),
+                credential,
                 authority: endorse_core::azure::AUTHORITY.to_string(),
             };
             let key = AzureKey::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;

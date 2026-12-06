@@ -383,17 +383,32 @@ pub enum Provider {
         /// Intermediate certificates (PEM).
         cert: Option<PathBuf>,
     },
-    /// An Azure Artifact Signing certificate profile, signed with as a
-    /// service principal.
+    /// An Azure Artifact Signing certificate profile.
     Azure {
         /// The account's regional endpoint.
         endpoint: String,
         account: String,
         certificate_profile: String,
+        login: AzureLogin,
+    },
+}
+
+/// `auth` values for the azure provider.
+const CLIENT_SECRET: &str = "client-secret";
+const AZURE_CLI: &str = "azure-cli";
+
+/// How an Azure profile gets its token.
+#[derive(Debug)]
+pub enum AzureLogin {
+    /// `auth = "client-secret"` (the default): a service principal.
+    ClientSecret {
         tenant_id: String,
         client_id: String,
         client_secret: Zeroizing<String>,
     },
+    /// `auth = "azure-cli"`: whoever ran `az login`, in `tenant_id` if
+    /// given, else the CLI's current tenant.
+    AzureCli { tenant_id: Option<String> },
 }
 
 /// Which setting gives a Certum login its one-time code.
@@ -680,21 +695,41 @@ impl<'a> Profile<'a> {
                 }
             }
             "azure" => {
-                let missing: Vec<&str> = [
+                let cli = match m.auth.as_deref() {
+                    None | Some(CLIENT_SECRET) => false,
+                    Some(AZURE_CLI) => true,
+                    Some(other) => {
+                        return Err(self.error(format!(
+                            "`auth` is \"{other}\"; use \"{CLIENT_SECRET}\" (the default) or \"{AZURE_CLI}\""
+                        )));
+                    }
+                };
+                let mut needed = vec![
                     ("endpoint", m.endpoint.is_none()),
                     ("account", m.account.is_none()),
                     ("certificate_profile", m.certificate_profile.is_none()),
-                    ("tenant_id", m.tenant_id.is_none()),
-                    ("client_id", m.client_id.is_none()),
-                    ("client_secret", m.client_secret.is_none()),
-                ]
-                .into_iter()
-                .filter_map(|(name, absent)| absent.then_some(name))
-                .collect();
+                ];
+                if !cli {
+                    needed.extend([
+                        ("tenant_id", m.tenant_id.is_none()),
+                        ("client_id", m.client_id.is_none()),
+                        ("client_secret", m.client_secret.is_none()),
+                    ]);
+                }
+                let missing: Vec<&str> = needed
+                    .into_iter()
+                    .filter_map(|(name, absent)| absent.then_some(name))
+                    .collect();
                 if !missing.is_empty() {
                     return Err(self.error(format!(
                         "the azure provider needs `{}`",
                         missing.join("`, `")
+                    )));
+                }
+                if cli && (m.client_id.is_some() || m.client_secret.is_some()) {
+                    return Err(self.error(format!(
+                        "`client_id` and `client_secret` aren't used with `auth = \"{AZURE_CLI}\"`, \
+                         which signs as whoever ran `az login`"
                     )));
                 }
                 // The certificates last a few days, so without a timestamp
@@ -751,6 +786,7 @@ impl<'a> Profile<'a> {
                 &["azure"],
             ),
             ("tenant_id", m.tenant_id.is_some(), &["azure"]),
+            ("auth", m.auth.is_some(), &["azure"]),
         ];
         let stray: Vec<String> = specific
             .iter()
@@ -995,14 +1031,23 @@ impl<'a> Profile<'a> {
                             .unwrap_or_else(|| unreachable!("checked: {setting}"));
                         values.expand(setting, v)
                     };
+                let login = if m.auth.as_deref() == Some(AZURE_CLI) {
+                    AzureLogin::AzureCli {
+                        tenant_id: text("tenant_id", &m.tenant_id)?,
+                    }
+                } else {
+                    AzureLogin::ClientSecret {
+                        tenant_id: required("tenant_id", &m.tenant_id)?.to_string(),
+                        client_id: required("client_id", &m.client_id)?.to_string(),
+                        client_secret: required("client_secret", &m.client_secret)?,
+                    }
+                };
                 Provider::Azure {
                     endpoint: required("endpoint", &m.endpoint)?.to_string(),
                     account: required("account", &m.account)?.to_string(),
                     certificate_profile: required("certificate_profile", &m.certificate_profile)?
                         .to_string(),
-                    tenant_id: required("tenant_id", &m.tenant_id)?.to_string(),
-                    client_id: required("client_id", &m.client_id)?.to_string(),
-                    client_secret: required("client_secret", &m.client_secret)?,
+                    login,
                 }
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),

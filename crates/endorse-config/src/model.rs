@@ -68,6 +68,8 @@ pub(crate) struct ProfileModel {
     pub account: Option<String>,
     pub certificate_profile: Option<String>,
     pub tenant_id: Option<String>,
+    /// `client-secret` (the default) or `azure-cli`.
+    pub auth: Option<String>,
     /// `login` (each run) or `cache` (keep the token in the OS keystore).
     pub session: Option<String>,
 }

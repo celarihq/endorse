@@ -748,9 +748,12 @@ fn azure_profiles_resolve() {
         endpoint,
         account,
         certificate_profile,
-        tenant_id,
-        client_id,
-        client_secret,
+        login:
+            AzureLogin::ClientSecret {
+                tenant_id,
+                client_id,
+                client_secret,
+            },
     } = &r.provider
     else {
         panic!("{:?}", r.provider);
@@ -762,6 +765,25 @@ fn azure_profiles_resolve() {
     assert_eq!(client_id, "client");
     assert_eq!(client_secret.as_str(), "secret");
     assert!(r.timestamp.enabled);
+
+    // Through the Azure CLI, only where to sign is needed.
+    let cli = config(
+        "[profiles.az]\nprovider = \"azure\"\nauth = \"azure-cli\"\n\
+         endpoint = \"https://eus.codesigning.azure.net\"\naccount = \"a\"\ncertificate_profile = \"p\"\n",
+    )
+    .unwrap();
+    let r = cli.profile(None).unwrap().resolve(&env).unwrap();
+    assert!(
+        matches!(
+            r.provider,
+            Provider::Azure {
+                login: AzureLogin::AzureCli { tenant_id: None },
+                ..
+            }
+        ),
+        "{:?}",
+        r.provider
+    );
 
     // With nothing set, every missing value is named at once.
     let empty = Fake::new(&[]);
@@ -807,6 +829,22 @@ fn azure_mistakes() {
         (
             format!("{full}session = \"cache\"\n"),
             "`session = \"cache\"` is for the certum provider, not azure",
+        ),
+        (
+            format!("{full}auth = \"azure-cli\"\n"),
+            "`client_id` and `client_secret` aren't used with `auth = \"azure-cli\"`",
+        ),
+        (
+            format!("{base}auth = \"azure-cli\"\naccount = \"a\"\n"),
+            "needs `endpoint`, `certificate_profile`",
+        ),
+        (
+            format!("{full}auth = \"managed\"\n"),
+            "`auth` is \"managed\"",
+        ),
+        (
+            "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nauth = \"azure-cli\"\n".to_string(),
+            "`auth` is for the azure provider, not file",
         ),
     ];
     for (text, expected) in cases {
