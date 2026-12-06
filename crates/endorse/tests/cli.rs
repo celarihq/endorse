@@ -20,7 +20,13 @@ impl Project {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("keys")).unwrap();
         fs::create_dir_all(dir.join("build").join("out")).unwrap();
-        for f in ["leaf-aes.pfx", "leaf.key", "leaf.pem", "chain.pem"] {
+        for f in [
+            "leaf-aes.pfx",
+            "leaf-aes.key",
+            "leaf.key",
+            "leaf.pem",
+            "chain.pem",
+        ] {
             fs::copy(Path::new(FIXTURES).join(f), dir.join("keys").join(f)).unwrap();
         }
         fs::copy(
@@ -579,4 +585,30 @@ fn an_idle_agent_stops_by_itself() {
     let out = agents.run(&["agent", "status"], &[]);
     assert!(!out.status.success(), "still running: {}", stderr(&out));
     assert_eq!(agents.sockets(), 0, "the socket is removed");
+}
+
+#[test]
+fn an_encrypted_pem_key_takes_its_password_from_the_environment() {
+    let p = Project::new("encrypted-pem", "");
+    fs::remove_file(p.0.join("endorse.toml")).unwrap();
+    let key = p.0.join("keys").join("leaf-aes.key");
+    let chain = p.0.join("keys").join("chain.pem");
+    let args = [
+        "sign",
+        "--no-timestamp",
+        "--key",
+        key.to_str().unwrap(),
+        "--cert",
+        chain.to_str().unwrap(),
+        "app.exe",
+    ];
+    let out = p.run(&args, &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("give its password"),
+        "{}",
+        stderr(&out)
+    );
+    let out = p.run(&args, &[("ENDORSE_KEY_PASSWORD", "test-password")]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }

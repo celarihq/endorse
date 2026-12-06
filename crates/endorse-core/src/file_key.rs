@@ -100,8 +100,19 @@ impl std::fmt::Debug for FileKey {
 
 impl FileKey {
     /// Loads a key from PEM text and certificates from PEM text. Both may be
-    /// the same text. Encrypted PEM keys aren't supported yet.
+    /// the same text. An encrypted key needs [`FileKey::from_pem_with_password`].
     pub fn from_pem(key_pem: &str, certs_pem: &str) -> Result<Self, Error> {
+        Self::from_pem_with_password(key_pem, certs_pem, None)
+    }
+
+    /// As [`FileKey::from_pem`], with the password of an encrypted PKCS#8
+    /// key ("ENCRYPTED PRIVATE KEY": PBES2 with PBKDF2 or scrypt, and AES
+    /// or 3DES). The password is ignored for an unencrypted key.
+    pub fn from_pem_with_password(
+        key_pem: &str,
+        certs_pem: &str,
+        password: Option<&str>,
+    ) -> Result<Self, Error> {
         let mut key = None;
         for (label, der) in pem_blocks(key_pem)? {
             let parsed = match label.as_str() {
@@ -111,9 +122,10 @@ impl FileKey {
                     .map_err(|e| e.to_string()),
                 "EC PRIVATE KEY" => PrivateKey::from_sec1(&der),
                 "ENCRYPTED PRIVATE KEY" => {
-                    return Err(Error::Key(
-                        "encrypted PEM keys aren't supported yet; use a PFX file".into(),
-                    ));
+                    let password = password.ok_or_else(|| {
+                        Error::Key("the private key is encrypted; give its password".into())
+                    })?;
+                    decrypt_pkcs8(&der, password).and_then(|d| PrivateKey::from_pkcs8(&d))
                 }
                 _ => continue,
             };
@@ -232,6 +244,26 @@ impl KeySource for FileKey {
 type PemBlock = (String, Zeroizing<Vec<u8>>);
 
 /// Splits PEM text into blocks, skipping text between them.
+/// Decrypts an EncryptedPrivateKeyInfo into PKCS#8 DER, zeroized on drop.
+fn decrypt_pkcs8(der: &[u8], password: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    let info = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der)
+        .map_err(|e| format!("reading the encrypted key: {e}"))?;
+    let doc = info.decrypt(password).map_err(|e| match e {
+        // A wrong password shows up as bad padding, or as a decrypted key
+        // that isn't valid DER.
+        pkcs8::Error::EncryptedPrivateKey(pkcs8::pkcs5::Error::DecryptFailed)
+        | pkcs8::Error::Asn1(_) => "the key's password is wrong".to_string(),
+        pkcs8::Error::EncryptedPrivateKey(
+            pkcs8::pkcs5::Error::UnsupportedAlgorithm { .. }
+            | pkcs8::pkcs5::Error::NoPbes1CryptSupport,
+        ) => "the key's encryption isn't supported (use PBES2 with AES or 3DES, as \
+              `openssl pkcs8 -topk8` writes)"
+            .to_string(),
+        other => format!("decrypting the key: {other}"),
+    })?;
+    Ok(Zeroizing::new(doc.as_bytes().to_vec()))
+}
+
 fn pem_blocks(text: &str) -> Result<Vec<PemBlock>, Error> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -246,6 +278,13 @@ fn pem_blocks(text: &str) -> Result<Vec<PemBlock>, Error> {
             .find(&end_marker)
             .ok_or_else(|| Error::Key(format!("PEM block \"{label}\" has no end line")))?;
         let block = &after[..end + end_marker.len()];
+        if block.contains("Proc-Type:") {
+            return Err(Error::Key(
+                "the key uses OpenSSL's old PEM encryption, which isn't supported; convert it \
+                 with `openssl pkcs8 -topk8 -in old.key -out new.key`"
+                    .into(),
+            ));
+        }
         let (decoded_label, der) = der::pem::decode_vec(block.as_bytes())
             .map_err(|e| Error::Key(format!("malformed PEM block \"{label}\": {e}")))?;
         out.push((decoded_label.to_string(), Zeroizing::new(der)));
@@ -304,6 +343,61 @@ mod tests {
             FileKey::from_pfx(&data, "nope"),
             Err(Error::Key(_))
         ));
+    }
+
+    #[test]
+    fn encrypted_pem_keys() {
+        for (name, certs, algorithm) in [
+            ("leaf-aes.key", "chain.pem", KeyAlgorithm::Rsa),
+            ("leaf-3des.key", "chain.pem", KeyAlgorithm::Rsa),
+            ("ec256-scrypt.key", "ec256.pem", KeyAlgorithm::EcP256),
+        ] {
+            let key =
+                FileKey::from_pem_with_password(&read(name), &read(certs), Some("test-password"))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(key.key_algorithm(), algorithm, "{name}");
+
+            let err = FileKey::from_pem(&read(name), &read(certs)).unwrap_err();
+            assert!(
+                err.to_string().contains("give its password"),
+                "{name}: {err}"
+            );
+            let err = FileKey::from_pem_with_password(&read(name), &read(certs), Some("nope"))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("password is wrong"),
+                "{name}: {err}"
+            );
+        }
+        // The decrypted key is the same key: same signature (RSA PKCS#1 v1.5
+        // is deterministic).
+        let digest = [7u8; 32];
+        let plain = FileKey::from_pem(&read("leaf.key"), &read("chain.pem")).unwrap();
+        let decrypted = FileKey::from_pem_with_password(
+            &read("leaf-aes.key"),
+            &read("chain.pem"),
+            Some("test-password"),
+        )
+        .unwrap();
+        assert_eq!(
+            plain.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
+            decrypted
+                .sign_digest(DigestAlgorithm::Sha256, &digest)
+                .unwrap()
+        );
+        // A password given for an unencrypted key is ignored.
+        FileKey::from_pem_with_password(&read("leaf.key"), &read("chain.pem"), Some("x")).unwrap();
+    }
+
+    #[test]
+    fn old_openssl_encryption_gets_a_hint() {
+        let err = FileKey::from_pem_with_password(
+            &read("leaf-legacy.key"),
+            &read("chain.pem"),
+            Some("test-password"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("openssl pkcs8 -topk8"), "{err}");
     }
 
     #[test]

@@ -662,6 +662,7 @@ dependencies = [
  "p12-keystore",
  "p256",
  "p384",
+ "pkcs8",
  "rsa",
  "serde_json",
  "sha1",
@@ -1217,7 +1218,9 @@ dependencies = [
  "aes-gcm",
  "cbc",
  "der",
+ "des",
  "pbkdf2",
+ "rand_core",
  "scrypt",
  "sha1",
  "sha2",
@@ -1231,6 +1234,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
 dependencies = [
  "der",
+ "pkcs5",
+ "rand_core",
  "spki",
 ]
 

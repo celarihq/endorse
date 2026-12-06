@@ -12,8 +12,9 @@ ENDORSE_KEY_PASSWORD=... endorse sign --key signer.pfx --digest sha384 -o signed
 ```
 
 - Keys: RSA, or ECDSA on P-256 or P-384.
-- PEM keys: PKCS#8, PKCS#1 (RSA) or SEC1 (`EC PRIVATE KEY`), unencrypted. `--cert` names a PEM file with the signing certificate and its intermediates; without it they're read from the key file.
-- PFX files: modern (AES) or legacy (3DES, RC2). The password comes from `ENDORSE_KEY_PASSWORD`, or the variable `--password-env` names.
+- PEM keys: PKCS#8, PKCS#1 (RSA) or SEC1 (`EC PRIVATE KEY`), or encrypted PKCS#8 (`ENCRYPTED PRIVATE KEY`, PBKDF2 or scrypt with AES or 3DES, as `openssl pkcs8 -topk8` writes). OpenSSL's older `Proc-Type` encryption isn't supported; convert such a key with `openssl pkcs8 -topk8`. `--cert` names a PEM file with the signing certificate and its intermediates; without it they're read from the key file.
+- PFX files: modern (AES) or legacy (3DES, RC2).
+- A key's password (PFX or encrypted PEM) comes from `ENDORSE_KEY_PASSWORD`, or the variable `--password-env` names.
 - `--description` and `--url` set what Windows shows for the program, as signtool's `/d` and `/du` do.
 - Files are signed in place unless `-o` is given. An existing signature is replaced.
 - The format comes from the file's content, not its name, so one command can sign a mix: `endorse sign Setup.exe Setup.msi`.

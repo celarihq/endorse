@@ -105,7 +105,7 @@ struct SignArgs {
     #[arg(long, value_name = "FILE", requires = "key")]
     cert: Option<PathBuf>,
 
-    /// Environment variable holding the PFX password. Only with --key.
+    /// Environment variable holding the key's password (PFX or encrypted PEM). Only with --key.
     #[arg(long, value_name = "NAME", requires = "key")]
     password_env: Option<String>,
 
@@ -267,7 +267,8 @@ fn load_file_key(
         ),
         None => Zeroizing::new(key_pem.to_owned()),
     };
-    FileKey::from_pem(key_pem, &certs).map_err(|e| format!("{}: {e}", key.display()))
+    FileKey::from_pem_with_password(key_pem, &certs, password)
+        .map_err(|e| format!("{}: {e}", key.display()))
 }
 
 /// Reads the PEM certificates in a file.

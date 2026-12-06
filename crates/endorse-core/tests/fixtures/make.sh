@@ -112,6 +112,16 @@ for curve in 256 384; do
 done
 openssl ec -in ec256.key -out ec256-sec1.key 2> /dev/null
 
+# Encrypted PEM keys with the password "test-password": PKCS#8 with PBES2
+# (PBKDF2 and AES-256, PBKDF2 and 3DES, scrypt and AES), and OpenSSL's old
+# "Proc-Type" encryption, which endorse refuses with a hint.
+openssl pkcs8 -topk8 -in leaf.key -v2 aes-256-cbc -v2prf hmacWithSHA256 \
+    -passout pass:test-password -out leaf-aes.key
+openssl pkcs8 -topk8 -in leaf.key -v2 des3 -passout pass:test-password -out leaf-3des.key
+openssl pkcs8 -topk8 -in ec256.key -scrypt -passout pass:test-password -out ec256-scrypt.key
+openssl rsa -in leaf.key -aes128 -traditional -passout pass:test-password \
+    -out leaf-legacy.key 2> /dev/null
+
 # --- AIA: certificates that point to their issuers, for fetching missing
 # intermediates. An RSA root, a P-384 intermediate whose AIA points to the
 # root, and an RSA leaf whose AIA points to the intermediate, so both RSA and
