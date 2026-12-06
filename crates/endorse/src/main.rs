@@ -504,7 +504,7 @@ fn complete_chain(key: Box<dyn KeySource>, verbose: bool) -> Box<dyn KeySource> 
     }
     if let Some(problem) = &done.problem {
         eprintln!(
-            "warning: the signature may lack intermediate certificates: {problem}.              Add them with --cert or the profile's `cert`"
+            "warning: the signature may lack intermediate certificates: {problem}. Add them with --cert or the profile's `cert`"
         );
     }
     if done.chain.len() == key.certificates().len() {
