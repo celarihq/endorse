@@ -60,6 +60,8 @@ impl Project {
         ] {
             cmd.env_remove(var);
         }
+        // Never the developer's own user file.
+        cmd.env("ENDORSE_USER_CONFIG", self.0.join("user-config.toml"));
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -611,4 +613,27 @@ fn an_encrypted_pem_key_takes_its_password_from_the_environment() {
     );
     let out = p.run(&args, &[("ENDORSE_KEY_PASSWORD", "test-password")]);
     assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn the_user_file_supplies_a_password_by_command() {
+    let p = Project::new("user-command", PFX_PROFILE);
+    let echo = if cfg!(windows) {
+        r#"["cmd", "/C", "echo test-password"]"#
+    } else {
+        r#"["sh", "-c", "echo test-password"]"#
+    };
+    fs::write(
+        p.0.join("user-config.toml"),
+        format!("[profiles.release.inputs.pfx_password]\ncommand = {echo}\n"),
+    )
+    .unwrap();
+    let out = p.run(&["sign", "app.exe"], &[("CI", "true")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p.is_signed());
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("test-password")
+            && !stderr(&out).contains("test-password"),
+        "the value is never shown"
+    );
 }

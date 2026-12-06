@@ -69,11 +69,23 @@ endorse sign -p dev app.exe       # another profile
 
 - The file is `--config`, then `ENDORSE_CONFIG`, then the nearest `endorse.toml` in the current folder or one above it.
 - The profile is `--profile`, then `ENDORSE_PROFILE`, then `default`, then the file's only profile.
-- `${input.name}` uses a declared input and `${env.NAME}` reads a variable; `$$` is a literal `$`. An input comes from `--input name=value`, then its environment variable, then a prompt.
+- `${input.name}` uses a declared input and `${env.NAME}` reads a variable; `$$` is a literal `$`. An input comes from `--input name=value`, then its environment variable, then a command from your own file (below), then a prompt.
 - Prompts happen only when standard input is a terminal and `CI` isn't set, so a CI job fails at once, naming the variable to set, instead of waiting. Every input is resolved before the key is used, and all missing ones are reported together.
 - Unknown settings are errors with their line number, so a typo can't be silently ignored.
 - Flags override the profile for one run. `--key` still works without any `endorse.toml`.
 - `endorse timestamp` uses a profile's timestamp settings without needing its key inputs.
+
+Settings that belong to one machine go in your own file, outside the project: `%APPDATA%\endorse\config.toml` on Windows, `~/Library/Application Support/endorse/config.toml` on macOS, `~/.config/endorse/config.toml` elsewhere, or the path in `ENDORSE_USER_CONFIG`. Its profiles change single settings of the profile with the same name in any project; tables such as `timestamp`, `env` and `module` merge key by key, and profiles a project doesn't have are ignored. Paths are still taken relative to the project's `endorse.toml`, so give absolute ones.
+
+```toml
+[profiles.yubikey]
+module.windows = "D:/Tools/Yubico/libykcs11.dll"
+
+[profiles.certum.inputs.seed]
+command = ["op", "read", "op://Private/Certum/seed"]   # no shell; its output is the value
+```
+
+Only this file may give an input a `command`, so a repository, or a pull request to one, can't make endorse run a program. The command runs only when the input's variable isn't set; it may ask for approval at the terminal, and what it prints is never shown.
 
 ### Tokens (PKCS#11)
 

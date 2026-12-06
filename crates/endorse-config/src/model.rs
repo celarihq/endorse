@@ -21,6 +21,8 @@ pub(crate) struct FileModel {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProfileModel {
+    /// Required in a project's file; a user's file may leave it out.
+    #[serde(default)]
     pub provider: String,
 
     // Common to every provider.
@@ -105,6 +107,20 @@ pub(crate) struct InputModel {
     /// Hide what's typed, never log the value, zeroize it after use.
     #[serde(default)]
     pub secret: bool,
+    /// A program to run for the value (its standard output), with its
+    /// arguments; no shell. Only a user's own file may set this.
+    pub command: Option<Vec<String>>,
+}
+
+/// A user's own file: settings that override single settings of the
+/// same-named profile in any project.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UserFileModel {
+    // Parsed only to check the file; the raw table is what gets merged.
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileModel>,
 }
 
 /// `timestamp = false`, or a `[profiles.X.timestamp]` table.

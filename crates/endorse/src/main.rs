@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use endorse_config::{
     CodeSource, Config, Environment, Provider, SessionMode, TimestampSettings, TokenChoice,
-    process_var,
+    UserConfig, process_var,
 };
 use endorse_core::DigestAlgorithm;
 use endorse_core::KeySource;
@@ -226,7 +226,17 @@ fn main() -> ExitCode {
 fn load_config(cli: &Cli) -> Result<Option<Config>, String> {
     let from_env = process_var("ENDORSE_CONFIG").map(PathBuf::from);
     let cwd = std::env::current_dir().map_err(|e| format!("finding the current folder: {e}"))?;
-    Config::discover(cli.config.as_deref(), from_env.as_deref(), &cwd).map_err(|e| e.to_string())
+    let user = match UserConfig::default_path(&process_var) {
+        Some(path) => UserConfig::load(&path).map_err(|e| e.to_string())?,
+        None => None,
+    };
+    Config::discover(
+        cli.config.as_deref(),
+        from_env.as_deref(),
+        &cwd,
+        user.as_ref(),
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn profile_name(cli: &Cli) -> Option<String> {

@@ -321,13 +321,13 @@ fn finds_the_file_in_a_parent_folder() {
     let root = std::env::temp_dir().join(format!("endorse-config-find-{}", std::process::id()));
     let deep = root.join("a").join("b");
     std::fs::create_dir_all(&deep).unwrap();
-    assert!(Config::discover(None, None, &deep).unwrap().is_none());
+    assert!(Config::discover(None, None, &deep, None).unwrap().is_none());
     std::fs::write(
         root.join(FILE_NAME),
         "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n",
     )
     .unwrap();
-    let found = Config::discover(None, None, &deep).unwrap().unwrap();
+    let found = Config::discover(None, None, &deep, None).unwrap().unwrap();
     assert_eq!(found.path(), root.join(FILE_NAME));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -755,4 +755,165 @@ fn agent_profiles_leave_the_key_to_the_agent() {
         profile.resolve_key(&env).unwrap().provider,
         Provider::File { .. }
     ));
+}
+
+fn user(text: &str) -> UserConfig {
+    UserConfig::parse(text, Path::new("/home/me/.config/endorse/config.toml")).unwrap()
+}
+
+fn with_user(text: &str, user_text: &str) -> Result<Config, Error> {
+    Config::parse_with_user(
+        text,
+        Path::new("/project/endorse.toml"),
+        Some(&user(user_text)),
+    )
+}
+
+/// A command that prints `value` and a line break.
+fn echo(value: &str) -> String {
+    if cfg!(windows) {
+        format!(r#"["cmd", "/C", "echo {value}"]"#)
+    } else {
+        format!(r#"["sh", "-c", "echo {value}"]"#)
+    }
+}
+
+fn exit_with(code: u8) -> String {
+    if cfg!(windows) {
+        format!(r#"["cmd", "/C", "exit {code}"]"#)
+    } else {
+        format!(r#"["sh", "-c", "exit {code}"]"#)
+    }
+}
+
+fn resolve_plain(
+    cfg: &Config,
+    profile: &str,
+    vars: &[(&'static str, &'static str)],
+) -> Result<Resolved, Error> {
+    let fake = Fake::new(vars);
+    let var = |n: &str| fake.var(n);
+    let overrides = BTreeMap::new();
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    cfg.profile(Some(profile)).unwrap().resolve(&env)
+}
+
+#[test]
+fn user_settings_override_single_settings_of_same_named_profiles() {
+    let cfg = with_user(
+        SAMPLE,
+        r#"
+        [profiles.release]
+        digest = "sha512"
+        [profiles.release.timestamp]
+        retries = 5
+        [profiles.elsewhere]
+        provider = "pkcs11"
+        "#,
+    )
+    .unwrap();
+    let r = resolve_plain(&cfg, "release", &[("SIGN_PFX_PASSWORD", "pw")]).unwrap();
+    assert_eq!(r.digest, Some(DigestAlgorithm::Sha512));
+    // The rest of the profile, including the rest of its timestamp table, stays.
+    assert_eq!(r.timestamp.retries, Some(5));
+    assert_eq!(r.timestamp.urls, ["http://time.certum.pl"]);
+    assert!(r.timestamp.fallback);
+    assert_eq!(file_parts(&r).2, Some("pw"));
+    // A profile the project doesn't have is ignored.
+    assert_eq!(cfg.profile_names(), ["dev", "release"]);
+}
+
+#[test]
+fn a_command_gives_an_input_after_the_environment() {
+    let cfg = with_user(
+        SAMPLE,
+        &format!(
+            "[profiles.release.inputs.pfx_password]\ncommand = {}\n",
+            echo("from-command")
+        ),
+    )
+    .unwrap();
+    let r = resolve_plain(&cfg, "release", &[]).unwrap();
+    assert_eq!(file_parts(&r).2, Some("from-command"));
+    // The environment still wins.
+    let r = resolve_plain(&cfg, "release", &[("SIGN_PFX_PASSWORD", "from-env")]).unwrap();
+    assert_eq!(file_parts(&r).2, Some("from-env"));
+}
+
+#[test]
+fn a_failing_command_is_an_error() {
+    let cfg = with_user(
+        SAMPLE,
+        &format!(
+            "[profiles.release.inputs.pfx_password]\ncommand = {}\n",
+            exit_with(3)
+        ),
+    )
+    .unwrap();
+    let err = resolve_plain(&cfg, "release", &[]).unwrap_err();
+    assert!(err.to_string().contains("failed"), "{err}");
+    assert!(err.to_string().contains("pfx_password"), "{err}");
+}
+
+#[test]
+fn a_project_file_may_not_run_commands() {
+    let text =
+        format!("{SAMPLE}\n[profiles.dev.inputs.x]\ncommand = [\"op\", \"read\", \"op://a/b\"]\n");
+    let err = config(&text).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("commands are only allowed in your own file"),
+        "{err}"
+    );
+}
+
+#[test]
+fn problems_from_the_user_file_say_so() {
+    let err = with_user(SAMPLE, "[profiles.release]\npin = \"1234\"\n").unwrap_err();
+    assert!(err.to_string().contains("with settings from"), "{err}");
+    assert!(
+        err.to_string().contains("`pin` is for the pkcs11 provider"),
+        "{err}"
+    );
+
+    let err = UserConfig::parse("[profiles.release]\npasword = \"x\"\n", Path::new("u.toml"))
+        .unwrap_err();
+    assert!(err.to_string().contains("pasword"), "{err}");
+    assert!(err.to_string().contains("line 2"), "{err}");
+}
+
+#[test]
+fn where_the_user_file_is() {
+    let fake = Fake::new(&[
+        ("ENDORSE_USER_CONFIG", "/elsewhere/endorse.toml"),
+        ("APPDATA", "C:/Users/me/AppData/Roaming"),
+        ("HOME", "/home/me"),
+    ]);
+    assert_eq!(
+        UserConfig::default_path(&|n| fake.var(n)),
+        Some(PathBuf::from("/elsewhere/endorse.toml"))
+    );
+    let fake = Fake::new(&[
+        ("APPDATA", "C:/Users/me/AppData/Roaming"),
+        ("HOME", "/home/me"),
+    ]);
+    let expected = if cfg!(windows) {
+        PathBuf::from("C:/Users/me/AppData/Roaming/endorse/config.toml")
+    } else if cfg!(target_os = "macos") {
+        PathBuf::from("/home/me/Library/Application Support/endorse/config.toml")
+    } else {
+        PathBuf::from("/home/me/.config/endorse/config.toml")
+    };
+    assert_eq!(UserConfig::default_path(&|n| fake.var(n)), Some(expected));
+    assert_eq!(
+        UserConfig::load(Path::new("/no/such/endorse-user.toml"))
+            .unwrap()
+            .map(|u| u.path().to_path_buf()),
+        None
+    );
 }

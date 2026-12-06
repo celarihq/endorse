@@ -51,26 +51,190 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// A user's own file, outside any project: per-machine settings that
+/// override single settings of the same-named profile in every project,
+/// and the only place an input may name a `command`.
+///
+/// ```toml
+/// [profiles.certum]
+/// seed = "${input.seed}"
+///
+/// [profiles.certum.inputs.seed]
+/// command = ["op", "read", "op://Private/Certum/seed"]
+/// secret = true
+/// ```
+#[derive(Debug, Clone)]
+pub struct UserConfig {
+    path: PathBuf,
+    /// The `profiles` table as written, merged into a project's.
+    profiles: toml::Table,
+}
+
+impl UserConfig {
+    /// Where the user's file is: `ENDORSE_USER_CONFIG`, else
+    /// `%APPDATA%\endorse\config.toml` on Windows,
+    /// `~/Library/Application Support/endorse/config.toml` on macOS, and
+    /// `$XDG_CONFIG_HOME/endorse/config.toml` (or `~/.config/…`) elsewhere.
+    pub fn default_path(var: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        if let Some(p) = var("ENDORSE_USER_CONFIG") {
+            return Some(PathBuf::from(p));
+        }
+        let base = if cfg!(windows) {
+            PathBuf::from(var("APPDATA")?)
+        } else if cfg!(target_os = "macos") {
+            PathBuf::from(var("HOME")?).join("Library/Application Support")
+        } else {
+            match var("XDG_CONFIG_HOME") {
+                Some(x) => PathBuf::from(x),
+                None => PathBuf::from(var("HOME")?).join(".config"),
+            }
+        };
+        Some(base.join("endorse").join("config.toml"))
+    }
+
+    /// Reads the file at `path`; `None` when there's no such file.
+    pub fn load(path: &Path) -> Result<Option<Self>, Error> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text, path).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error(format!("reading {}: {e}", path.display()))),
+        }
+    }
+
+    /// Parses `text` as if read from `path`.
+    pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
+        let err = |e: toml::de::Error| Error(format!("{}: {e}", path.display()));
+        // Typed first, so a typo gets its line number.
+        let _: model::UserFileModel = toml::from_str(text).map_err(err)?;
+        let mut table: toml::Table = toml::from_str(text).map_err(err)?;
+        let profiles = match table.remove("profiles") {
+            Some(toml::Value::Table(t)) => t,
+            _ => toml::Table::new(),
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            profiles,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Merges `over` into `base`: tables key by key, anything else replaced.
+fn merge(base: &mut toml::Table, over: &toml::Table) {
+    for (key, value) in over {
+        match (base.get_mut(key), value) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// Inputs in a project's file that name a command, which only a user's own
+/// file may do: a repository (or a pull request to it) mustn't be able to
+/// make endorse run programs.
+fn refuse_commands(table: &toml::Table, path: &Path) -> Result<(), Error> {
+    let Some(toml::Value::Table(profiles)) = table.get("profiles") else {
+        return Ok(());
+    };
+    for (name, profile) in profiles {
+        let Some(toml::Value::Table(inputs)) = profile.get("inputs") else {
+            continue;
+        };
+        for (input, spec) in inputs {
+            if spec.get("command").is_some() {
+                return Err(Error(format!(
+                    "{}: profile \"{name}\": input \"{input}\" has a `command`; commands are only \
+                     allowed in your own file ({}), so a repository can't make endorse run programs",
+                    path.display(),
+                    user_file_hint(),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn user_file_hint() -> &'static str {
+    if cfg!(windows) {
+        "%APPDATA%\\endorse\\config.toml"
+    } else if cfg!(target_os = "macos") {
+        "~/Library/Application Support/endorse/config.toml"
+    } else {
+        "~/.config/endorse/config.toml"
+    }
+}
+
 /// A loaded `endorse.toml`.
 #[derive(Debug)]
 pub struct Config {
     path: PathBuf,
     dir: PathBuf,
     model: FileModel,
+    /// The user's file, when it changed one of this file's profiles.
+    user_path: Option<PathBuf>,
+    /// The profiles it changed.
+    overridden: std::collections::BTreeSet<String>,
 }
 
 impl Config {
     /// Reads and checks the file at `path`.
     pub fn load(path: &Path) -> Result<Self, Error> {
+        Self::load_with_user(path, None)
+    }
+
+    /// Reads the file at `path` with a user's overrides, and checks the
+    /// result.
+    pub fn load_with_user(path: &Path, user: Option<&UserConfig>) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| Error(format!("reading {}: {e}", path.display())))?;
-        Self::parse(&text, path)
+        Self::parse_with_user(&text, path, user)
     }
 
     /// Parses `text` as if read from `path` (which locates relative paths).
     pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
-        let model: FileModel =
-            toml::from_str(text).map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        Self::parse_with_user(text, path, None)
+    }
+
+    /// As [`Config::parse`], with the settings of `user`'s same-named
+    /// profiles put over this file's. Profiles this file doesn't have are
+    /// ignored: they're for other projects.
+    pub fn parse_with_user(
+        text: &str,
+        path: &Path,
+        user: Option<&UserConfig>,
+    ) -> Result<Self, Error> {
+        let err = |e: toml::de::Error| Error(format!("{}: {e}", path.display()));
+        // Typed first, so a typo gets its line number.
+        let mut model: FileModel = toml::from_str(text).map_err(err)?;
+        let mut overridden = std::collections::BTreeSet::new();
+        let mut table: toml::Table = toml::from_str(text).map_err(err)?;
+        refuse_commands(&table, path)?;
+        if let Some(user) = user {
+            if let Some(toml::Value::Table(profiles)) = table.get_mut("profiles") {
+                for (name, over) in &user.profiles {
+                    if let (Some(toml::Value::Table(base)), toml::Value::Table(over)) =
+                        (profiles.get_mut(name), over)
+                    {
+                        merge(base, over);
+                        overridden.insert(name.clone());
+                    }
+                }
+            }
+            if !overridden.is_empty() {
+                model = toml::Value::Table(table).try_into().map_err(|e| {
+                    Error(format!(
+                        "{} with settings from {}: {e}",
+                        path.display(),
+                        user.path.display()
+                    ))
+                })?;
+            }
+        }
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -80,6 +244,10 @@ impl Config {
             path: path.to_path_buf(),
             dir,
             model,
+            user_path: user
+                .filter(|_| !overridden.is_empty())
+                .map(|u| u.path.clone()),
+            overridden,
         };
         if let Some(name) = &config.model.default
             && !config.model.profiles.contains_key(name)
@@ -109,10 +277,13 @@ impl Config {
         explicit: Option<&Path>,
         from_env: Option<&Path>,
         cwd: &Path,
+        user: Option<&UserConfig>,
     ) -> Result<Option<Self>, Error> {
         match explicit.or(from_env) {
-            Some(path) => Self::load(path).map(Some),
-            None => Self::find_from(cwd).map(|p| Self::load(&p)).transpose(),
+            Some(path) => Self::load_with_user(path, user).map(Some),
+            None => Self::find_from(cwd)
+                .map(|p| Self::load_with_user(&p, user))
+                .transpose(),
         }
     }
 
@@ -342,8 +513,14 @@ impl<'a> Profile<'a> {
     }
 
     fn error(&self, msg: impl fmt::Display) -> Error {
+        let with = match &self.config.user_path {
+            Some(user) if self.config.overridden.contains(self.name) => {
+                format!(" (with settings from {})", user.display())
+            }
+            _ => String::new(),
+        };
         Error(format!(
-            "{}: profile \"{}\": {msg}",
+            "{}: profile \"{}\"{with}: {msg}",
             self.config.path.display(),
             self.name
         ))
@@ -422,6 +599,12 @@ impl<'a> Profile<'a> {
     /// inputs, inputs with somewhere to come from, digest names.
     pub fn check(&self) -> Result<(), Error> {
         let m = self.model;
+        if m.provider.is_empty() {
+            return Err(self.error(format!(
+                "`provider` is missing; this version supports: {}",
+                PROVIDERS.join(", ")
+            )));
+        }
         if !PROVIDERS.contains(&m.provider.as_str()) {
             return Err(self.error(format!(
                 "unknown provider \"{}\"; this version supports: {}",
@@ -527,8 +710,15 @@ impl<'a> Profile<'a> {
             return Err(self.error(format!("{}, not {provider}", stray.join("; "))));
         }
         for (name, input) in &m.inputs {
-            if input.env.is_none() && input.prompt.is_none() {
-                return Err(self.error(format!("input \"{name}\" needs `env`, `prompt` or both")));
+            if input.env.is_none() && input.prompt.is_none() && input.command.is_none() {
+                return Err(self.error(format!(
+                    "input \"{name}\" needs `env`, `prompt` or (in your own file) `command`"
+                )));
+            }
+            if input.command.as_ref().is_some_and(|c| c.is_empty()) {
+                return Err(self.error(format!(
+                    "input \"{name}\": `command` needs at least the program"
+                )));
             }
         }
         for (setting, value) in self.templated().into_iter().chain(self.deferred()) {
@@ -885,6 +1075,7 @@ impl<'p, 'e> Values<'p, 'e> {
                 .as_deref()
                 .and_then(|e| (self.env.var)(e))
                 .is_some()
+            || spec.command.is_some()
             || (spec.prompt.is_some() && self.env.interactive && self.env.prompter.is_some());
         if given {
             Ok(())
@@ -893,8 +1084,8 @@ impl<'p, 'e> Values<'p, 'e> {
         }
     }
 
-    /// The value of input `name`: command line, then environment, then a
-    /// prompt when allowed.
+    /// The value of input `name`: command line, then environment, then the
+    /// user's command, then a prompt when allowed.
     fn input(&self, name: &str) -> Result<(), String> {
         if self.inputs.borrow().contains_key(name) {
             return Ok(());
@@ -904,6 +1095,10 @@ impl<'p, 'e> Values<'p, 'e> {
             v.clone()
         } else if let Some(v) = spec.env.as_deref().and_then(|e| (self.env.var)(e)) {
             v
+        } else if let Some(argv) = &spec.command {
+            let v = run_command(argv).map_err(|e| format!("input \"{name}\": {e}"))?;
+            self.inputs.borrow_mut().insert(name.to_string(), v);
+            return Ok(());
         } else {
             match (&spec.prompt, self.env.prompter) {
                 (Some(question), Some(prompter)) if self.env.interactive => prompter
@@ -939,6 +1134,35 @@ impl<'p, 'e> Values<'p, 'e> {
         }
         Ok(out)
     }
+}
+
+/// Runs a user's input command and returns what it printed, without the
+/// final line break. Standard input and error stay the terminal's, so a
+/// password manager can ask for approval; the output is never shown.
+fn run_command(argv: &[String]) -> Result<Zeroizing<String>, String> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or("`command` needs at least the program")?;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("running `{program}`: {e}"))?;
+    let stdout = Zeroizing::new(out.stdout);
+    if !out.status.success() {
+        return Err(format!("`{program}` failed ({})", out.status));
+    }
+    let text =
+        std::str::from_utf8(&stdout).map_err(|_| format!("`{program}` printed non-UTF-8"))?;
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if text.is_empty() {
+        return Err(format!("`{program}` printed nothing"));
+    }
+    Ok(Zeroizing::new(text.to_string()))
 }
 
 /// What to do about input `name` having no value.
