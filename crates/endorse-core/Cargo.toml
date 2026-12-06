@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 default = ["rustcrypto"]
 # Hashing, signature checks and file keys with the RustCrypto crates.
-rustcrypto = ["dep:rsa", "dep:sha2", "dep:p256", "dep:p384"]
+rustcrypto = ["dep:p12-keystore", "dep:p256", "dep:p384", "dep:rsa", "dep:sha2"]
 # Keys on PKCS#11 tokens (smart cards, YubiKey, HSMs), loaded at runtime.
 pkcs11 = ["dep:cryptoki", "rustcrypto"]
 # Certum SimplySign cloud certificates, over an HTTP client the caller gives.
@@ -23,7 +23,7 @@ cryptoki = { version = "0.12.1", optional = true }
 der = { version = "0.8.3", features = ["alloc", "oid", "pem", "std"] }
 getrandom = "0.4.3"
 hmac = { version = "0.13.0", optional = true }
-p12-keystore = "0.4.2"
+p12-keystore = { version = "0.4.2", optional = true }
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"], optional = true }
 p384 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"], optional = true }
 rsa = { version = "0.10.0", optional = true, features = ["pkcs1v15"] }
