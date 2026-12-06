@@ -120,7 +120,7 @@ Only the hash leaves the machine. Certum signs it in its HSM, and endorse checks
 
 Things to know:
 
-- A one-time code works once. Two runs started within the same 30 seconds can't both log in, so sign many files in one run (`endorse sign a.exe b.dll …`), which logs in once.
+- A one-time code works once. Two runs started within the same 30 seconds can't both log in, so sign many files in one run (`endorse sign a.exe b.dll â€¦`), which logs in once.
 - The login lasts about 30 minutes, which is plenty for one run.
 - Certum's keys are RSA; that's all endorse accepts from it for now.
 - Certum sends only your certificate. endorse fetches Certum's intermediate from its AIA link; for offline builds, give it with `cert`.
