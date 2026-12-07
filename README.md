@@ -130,6 +130,7 @@ endorse sign -p dev app.exe       # another profile
 - The file is `--config`, then `ENDORSE_CONFIG`, then the nearest `endorse.toml` in the current folder or one above it.
 - The profile is `--profile`, then `ENDORSE_PROFILE`, then `default`, then the file's only profile. `sign` can take several ([below](#several-profiles-in-one-run)).
 - `${input.name}` uses a declared input and `${env.NAME}` reads a variable; `$$` is a literal `$`. An input comes from `--input name=value`, then its environment variable, then a command from your own file (below), then a prompt.
+- endorse never prints a value it filled in from a variable or an input. Errors, warnings and `-v` output show where it came from (`${env.NAME}`, `${input.name}`) instead. Values shorter than four characters are shown as they are.
 - Prompts happen only when standard input is a terminal and `CI` isn't set, so a CI job fails at once, naming the variable to set, instead of waiting. Every input is resolved before the key is used, and all missing ones are reported together.
 - Unknown settings are errors with their line number, so a typo can't be silently ignored.
 - Flags override the profile for one run. `--key` still works without any `endorse.toml`.

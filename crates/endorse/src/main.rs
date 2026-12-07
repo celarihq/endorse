@@ -1,3 +1,8 @@
+// First, so its `eprintln!` and the other printing macros, which never
+// print a filled-in value, replace the standard ones in every module below.
+#[macro_use]
+mod redact;
+
 mod agent;
 mod azure_cli;
 mod http;
@@ -243,6 +248,14 @@ fn parse_input(s: &str) -> Result<(String, String), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let inputs = match &cli.command {
+        Command::Sign(args) => args.input.as_slice(),
+        Command::Agent(AgentCommand::Start(args)) => args.input.as_slice(),
+        _ => &[],
+    };
+    for (name, value) in inputs {
+        redact::note(&format!("${{input.{name}}}"), value);
+    }
     let result = match &cli.command {
         Command::Sign(args) => sign(&cli, args),
         Command::Timestamp(args) => timestamp(&cli, args),
@@ -1008,7 +1021,7 @@ fn plan_profiles(
     let overrides: BTreeMap<String, String> = args.input.iter().cloned().collect();
     let prompter = prompt::Terminal;
     let env = Environment {
-        var: &process_var,
+        var: &redact::var,
         interactive: prompt::interactive(),
         prompter: Some(&prompter),
         overrides: &overrides,
@@ -1643,7 +1656,7 @@ fn agent_start(cli: &Cli, args: &AgentStartArgs) -> Result<(), String> {
     let overrides: BTreeMap<String, String> = args.input.iter().cloned().collect();
     let prompter = prompt::Terminal;
     let env = Environment {
-        var: &process_var,
+        var: &redact::var,
         interactive: prompt::interactive(),
         prompter: Some(&prompter),
         overrides: &overrides,
@@ -1719,19 +1732,25 @@ fn agent_serve(cli: &Cli, args: &AgentServeArgs) -> Result<(), String> {
     let (config, name, path, listener) = match bound {
         Ok(b) => b,
         Err(e) => {
-            report(&format!("error\t{}", e.replace(['\n', '\t'], " ")));
+            report(&redact::text(&format!(
+                "error\t{}",
+                e.replace(['\n', '\t'], " ")
+            )));
             return Err(e);
         }
     };
     report("ready");
     let mut open = |inputs: &[(String, Zeroizing<String>)]| -> Result<Opened, String> {
         let profile = config.profile(Some(&name)).map_err(|e| e.to_string())?;
+        for (n, v) in inputs {
+            redact::note(&format!("${{input.{n}}}"), v);
+        }
         let overrides: BTreeMap<String, String> = inputs
             .iter()
             .map(|(n, v)| (n.clone(), v.to_string()))
             .collect();
         let env = Environment {
-            var: &process_var,
+            var: &redact::var,
             interactive: false,
             prompter: None,
             overrides: &overrides,
@@ -1787,7 +1806,7 @@ fn logout(cli: &Cli) -> Result<(), String> {
     let overrides = BTreeMap::new();
     let prompter = prompt::Terminal;
     let env = Environment {
-        var: &process_var,
+        var: &redact::var,
         interactive: prompt::interactive(),
         prompter: Some(&prompter),
         overrides: &overrides,
@@ -1834,7 +1853,7 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
             let overrides = BTreeMap::new();
             let prompter = prompt::Terminal;
             let env = Environment {
-                var: &process_var,
+                var: &redact::var,
                 interactive: prompt::interactive(),
                 prompter: Some(&prompter),
                 overrides: &overrides,

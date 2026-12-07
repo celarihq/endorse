@@ -290,9 +290,11 @@ pub fn serve(listener: UnixListener, path: PathBuf, idle: Duration, open: &mut O
     std::process::exit(0)
 }
 
+/// A failure reply. Every message the agent sends a client is built here,
+/// so this is where the values it filled in are kept out of them.
 fn failed(message: &str) -> Vec<u8> {
     let mut out = vec![FAILED];
-    out.extend_from_slice(message.as_bytes());
+    out.extend_from_slice(crate::redact::text(message).as_bytes());
     out
 }
 

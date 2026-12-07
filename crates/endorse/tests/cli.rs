@@ -503,7 +503,7 @@ fn logout_forgets_only_certum_sessions() {
     let out = p.run(&["logout"], &env);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("there was no saved Certum session for logout-test@example.com"),
+        stderr(&out).contains("there was no saved Certum session for ${env.CERTUM_EMAIL}"),
         "{}",
         stderr(&out)
     );
@@ -2316,4 +2316,163 @@ fn output_with_authenticode_skip_is_refused_up_front() {
     assert!(out.status.success(), "{}", stderr(&out));
     p.minisign_verify("out.exe", &p.out("out.exe.minisig"), "minisign-nopw.pub");
     assert!(p.app_unchanged());
+}
+
+// ---- filled-in values are never printed ----
+
+/// Both of a run's outputs, for checking what was printed anywhere.
+fn printed(o: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), stderr(o))
+}
+
+/// Asserts that `value` was printed nowhere and `label` was.
+fn assert_hidden(out: &Output, value: &str, label: &str) {
+    let all = printed(out);
+    assert!(!all.contains(value), "{value} printed: {all}");
+    assert!(all.contains(label), "{label} not printed: {all}");
+}
+
+const FILLED_KEY_PROFILE: &str = r#"
+[profiles.release]
+provider = "file"
+key = "keys/${env.KEY_NAME}"
+timestamp = false
+"#;
+
+#[test]
+fn a_key_path_from_a_variable_is_not_printed() {
+    let p = Project::new("redact-env", FILLED_KEY_PROFILE);
+    let out = p.run(&["sign", "app.exe"], &[("KEY_NAME", "hidden-key-name.pfx")]);
+    assert!(!out.status.success());
+    assert_hidden(&out, "hidden-key-name", "${env.KEY_NAME}");
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn a_key_path_from_an_input_is_not_printed() {
+    let p = Project::new(
+        "redact-input",
+        r#"
+[profiles.release]
+provider = "file"
+key = "keys/${input.name}"
+timestamp = false
+
+[profiles.release.inputs.name]
+env = "KEY_FILE_NAME"
+"#,
+    );
+    // From the input's variable: shown as that variable.
+    let out = p.run(
+        &["sign", "app.exe"],
+        &[("KEY_FILE_NAME", "hidden-input-name.pfx")],
+    );
+    assert!(!out.status.success());
+    assert_hidden(&out, "hidden-input-name", "${env.KEY_FILE_NAME}");
+
+    // From --input: shown as the input.
+    let out = p.run(
+        &["sign", "--input", "name=hidden-flag-name.pfx", "app.exe"],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert_hidden(&out, "hidden-flag-name", "${input.name}");
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn a_value_shorter_than_four_characters_is_printed() {
+    let p = Project::new("redact-short", FILLED_KEY_PROFILE);
+    let out = p.run(&["sign", "app.exe"], &[("KEY_NAME", "zq7")]);
+    assert!(!out.status.success());
+    let all = printed(&out);
+    assert!(all.contains("zq7"), "{all}");
+    assert!(!all.contains("${env.KEY_NAME}"), "{all}");
+}
+
+#[test]
+fn a_filled_value_in_normal_output_is_not_printed() {
+    // `logout` names the account it forgets, from `email`; nothing that
+    // `sign -v` prints on success comes from a profile's values without
+    // the network (the timestamp server, an AIA download, a Certum login).
+    let toml = CERTUM_PROFILE.replace(
+        "timestamp = false",
+        "timestamp = false\nsession = \"cache\"",
+    );
+    let p = Project::new("redact-logout", &toml);
+    p.user_file(CERTUM_USER);
+    let out = p.run(
+        &["-v", "logout"],
+        &[
+            ("CERTUM_EMAIL", "redact-test@example.com"),
+            ("CERTUM_CLIENT_ID", "id"),
+            ("CERTUM_CLIENT_SECRET", "secret"),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_hidden(&out, "redact-test@example.com", "${env.CERTUM_EMAIL}");
+}
+
+#[test]
+fn an_azure_account_from_a_variable_is_not_printed() {
+    // The account name is checked before any request is made.
+    let p = Project::new(
+        "redact-azure",
+        r#"
+[profiles.azure]
+provider = "azure"
+endpoint = "https://eus.codesigning.azure.net"
+account = "${env.ACCT}"
+certificate_profile = "public-trust"
+tenant_id = "tenant"
+client_id = "client"
+client_secret = "${input.secret}"
+
+[profiles.azure.inputs.secret]
+env = "AZURE_CLIENT_SECRET"
+secret = true
+"#,
+    );
+    let out = p.run(
+        &["sign", "--no-preflight", "app.exe"],
+        &[("ACCT", "hidden account"), ("AZURE_CLIENT_SECRET", "x")],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("the Azure account"), "{err}");
+    assert_hidden(&out, "hidden account", "${env.ACCT}");
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn the_agent_does_not_print_a_filled_value() {
+    // The client reads the input from its variable and hands it to the
+    // agent, which opens the key and sends back why it can't. The agent
+    // knows the value as the input it was handed, so the label it puts in
+    // is `${input.name}`; the client alone would have put in the variable.
+    let p = Project::new(
+        "redact-agent",
+        r#"
+[profiles.release]
+provider = "file"
+key = "keys/${input.name}"
+session = "agent"
+timestamp = false
+
+[profiles.release.inputs.name]
+env = "AGENT_KEY"
+"#,
+    );
+    let agents = Agents::new(&p, "redact");
+    let out = agents.run(
+        &["agent", "start"],
+        &[("AGENT_KEY", "hidden-agent-key.pfx")],
+    );
+    assert!(!out.status.success());
+    assert_hidden(&out, "hidden-agent-key", "${input.name}");
+    assert!(
+        !printed(&out).contains("${env.AGENT_KEY}"),
+        "{}",
+        printed(&out)
+    );
 }

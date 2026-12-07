@@ -11,9 +11,13 @@ impl Prompter for Terminal {
     fn ask(&self, question: &str, secret: bool) -> Result<String, String> {
         let question = format!("{}: ", question.trim_end_matches([':', ' ']));
         if secret {
-            return rpassword::prompt_password(question).map_err(|e| e.to_string());
+            let answer = rpassword::prompt_password(question).map_err(|e| e.to_string())?;
+            crate::redact::note("[hidden]", &answer);
+            return Ok(answer);
         }
-        eprint!("{question}");
+        // The question is the profile's `prompt`, fixed text with no
+        // placeholders, so it's printed as it is, not through `redact`.
+        std::eprint!("{question}");
         std::io::stderr().flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
         std::io::stdin()
