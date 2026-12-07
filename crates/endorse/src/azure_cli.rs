@@ -92,9 +92,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let path = dir.join("az");
+            // Here-documents, so quotes in the text reach the output as
+            // they are.
             let body = match stderr {
-                Some(e) => format!("#!/bin/sh\necho '{e}' >&2\nexit 1\n"),
-                None => format!("#!/bin/sh\necho '{stdout}'\n"),
+                Some(e) => format!("#!/bin/sh\ncat >&2 <<'EOF'\n{e}\nEOF\nexit 1\n"),
+                None => format!("#!/bin/sh\ncat <<'EOF'\n{stdout}\nEOF\n"),
             };
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
