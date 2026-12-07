@@ -249,13 +249,18 @@ fn profile_timestamp_servers_are_used() {
     );
     let p = Project::new("tsprofile", &toml);
     let out = p.run(
-        &["sign", "app.exe"],
+        &["-v", "sign", "app.exe"],
         &[("SIGN_PFX_PASSWORD", "test-password")],
     );
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(
         err.contains("http://127.0.0.1:9") && err.contains("nothing was signed"),
+        "{err}"
+    );
+    // Its own list means only those: no fallbacks.
+    assert!(
+        err.contains("timestamp servers: http://127.0.0.1:9\n"),
         "{err}"
     );
     assert!(!p.is_signed());
@@ -2942,6 +2947,41 @@ fn each_authenticode_profile_uses_its_own_timestamp_settings() {
     );
     assert!(p.app_unchanged());
     assert_eq!(p.out_entries(), ["app.exe"]);
+}
+
+#[test]
+fn verbose_names_each_steps_timestamp_servers() {
+    // Closed local ports and no fallbacks, so nothing real is asked.
+    let toml = format!(
+        "{}\n[profiles.stamped]\nprovider = \"file\"\nkey = \"keys/ec256.key\"\n\
+         cert = \"keys/ec256.pem\"\n\n[profiles.stamped.timestamp]\n\
+         urls = [\"http://127.0.0.1:9\", \"http://127.0.0.1:9/second\"]\nretries = 1\n",
+        two_signers()
+    );
+    let p = Project::new("multi-ts-v", &toml);
+
+    // Several Authenticode steps: the line names the profile. The one
+    // with timestamps off prints none.
+    let out = p.run(&["-v", "sign", "-p", "release,stamped", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "timestamp servers for \"stamped\": http://127.0.0.1:9, http://127.0.0.1:9/second\n"
+        ),
+        "{err}"
+    );
+    assert_eq!(err.matches("timestamp servers").count(), 1, "{err}");
+
+    // One step: no profile named.
+    let out = p.run(&["-v", "sign", "-p", "stamped", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("timestamp servers: http://127.0.0.1:9, http://127.0.0.1:9/second\n"),
+        "{err}"
+    );
+    assert!(p.app_unchanged());
 }
 
 // ---- filled-in values are never printed ----

@@ -28,7 +28,7 @@ use endorse_core::certum::{CertumKey, CertumOptions, Otp};
 use endorse_core::file_key::FileKey;
 use endorse_core::minisign;
 use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector};
-use endorse_core::timestamp::{DEFAULT_SERVERS, Rfc3161, Timestamper};
+use endorse_core::timestamp::{Rfc3161, Timestamper};
 use zeroize::Zeroizing;
 
 use http::{Http, ServiceWeb};
@@ -212,7 +212,8 @@ struct TimestampCommandArgs {
 struct TimestampArgs {
     /// RFC 3161 timestamp server, HTTP or HTTPS. Repeat to give fallbacks,
     /// tried in order; replaces the profile's servers. Default: the
-    /// profile's, or Certum, then DigiCert, then Sectigo.
+    /// profile's servers (its provider's, then the other profiles', then
+    /// DigiCert's), or with --key, DigiCert's.
     #[arg(long, value_name = "URL")]
     timestamp_url: Vec<String>,
 
@@ -635,11 +636,11 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Timestamp settings after the command line has had its say.
+/// Timestamp settings after the command line has had its say. Servers
+/// given with --timestamp-url replace the whole list.
 fn apply_flags(mut settings: TimestampSettings, args: &TimestampArgs) -> TimestampSettings {
     if !args.timestamp_url.is_empty() {
-        settings.urls.clone_from(&args.timestamp_url);
-        settings.fallback = false;
+        settings.servers.clone_from(&args.timestamp_url);
     }
     if args.timestamp_digest.is_some() {
         settings.digest = args.timestamp_digest;
@@ -650,16 +651,9 @@ fn apply_flags(mut settings: TimestampSettings, args: &TimestampArgs) -> Timesta
     settings
 }
 
+/// A client for `settings.servers`, tried in order.
 fn timestamp_client(settings: &TimestampSettings) -> Rfc3161<RustCrypto, Http> {
-    let mut urls = settings.urls.clone();
-    if settings.fallback {
-        for server in DEFAULT_SERVERS {
-            if !urls.iter().any(|u| u == server) {
-                urls.push(server.to_string());
-            }
-        }
-    }
-    Rfc3161::new(urls, Http::new()).with_attempts(settings.retries.unwrap_or(3))
+    Rfc3161::new(settings.servers.clone(), Http::new()).with_attempts(settings.retries.unwrap_or(3))
 }
 
 fn check_output(output: Option<&PathBuf>, files: &[PathBuf]) -> Result<(), String> {
@@ -1443,6 +1437,17 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
         .iter()
         .map(|a| a.timestamp.enabled.then(|| timestamp_client(&a.timestamp)))
         .collect();
+    if cli.verbose {
+        // With several Authenticode steps, each line names its profile.
+        let several = plan.authenticode.len() > 1;
+        for a in plan.authenticode.iter().filter(|a| a.timestamp.enabled) {
+            let servers = a.timestamp.servers.join(", ");
+            match &a.profile {
+                Some(name) if several => eprintln!("timestamp servers for \"{name}\": {servers}"),
+                _ => eprintln!("timestamp servers: {servers}"),
+            }
+        }
+    }
     // Before any key is used: no signature is spent if no server answers.
     // Steps with the same servers share one check.
     let mut checked: Vec<&TimestampSettings> = Vec::new();
@@ -1485,7 +1490,7 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
 /// Whether two steps' timestamp settings name the same servers, tried the
 /// same way, so that one preflight answers for both.
 fn same_servers(a: &TimestampSettings, b: &TimestampSettings) -> bool {
-    a.urls == b.urls && a.fallback == b.fallback && a.retries == b.retries
+    a.servers == b.servers && a.retries == b.retries
 }
 
 /// Signs one file with the steps of the plan that `todo` says sign it.
@@ -2062,6 +2067,7 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use endorse_core::timestamp::DEFAULT_SERVERS;
 
     #[test]
     fn default_servers_are_plain_http() {
@@ -2087,26 +2093,67 @@ mod tests {
     #[test]
     fn flags_override_profile_timestamps() {
         let profile = TimestampSettings {
-            urls: vec!["http://a".into()],
-            fallback: true,
+            servers: vec!["http://a".into(), DEFAULT_SERVERS[0].into()],
             retries: Some(5),
             ..TimestampSettings::default()
         };
         let args = TimestampArgs {
-            timestamp_url: vec!["http://b".into()],
+            timestamp_url: vec!["http://b".into(), "http://c".into()],
             timestamp_digest: None,
             timestamp_retries: None,
         };
         let s = apply_flags(profile.clone(), &args);
-        assert_eq!(s.urls, ["http://b"]);
-        assert!(
-            !s.fallback,
+        assert_eq!(
+            s.servers,
+            ["http://b", "http://c"],
             "named servers on the command line mean only those"
         );
         assert_eq!(s.retries, Some(5));
 
-        let client = timestamp_client(&profile);
-        assert_eq!(client.urls()[0], "http://a");
-        assert_eq!(&client.urls()[1..], DEFAULT_SERVERS);
+        // Without --timestamp-url, the profile's list stays.
+        let none = TimestampArgs {
+            timestamp_url: Vec::new(),
+            timestamp_digest: None,
+            timestamp_retries: None,
+        };
+        assert_eq!(apply_flags(profile.clone(), &none), profile);
+    }
+
+    #[test]
+    fn the_client_tries_the_settings_servers() {
+        let profile = TimestampSettings {
+            servers: vec!["http://a".into(), "http://b".into()],
+            ..TimestampSettings::default()
+        };
+        assert_eq!(timestamp_client(&profile).urls(), profile.servers);
+        let default = TimestampSettings::default();
+        assert_eq!(timestamp_client(&default).urls(), DEFAULT_SERVERS);
+    }
+
+    #[test]
+    fn steps_share_a_preflight_only_with_the_same_servers() {
+        let a = TimestampSettings {
+            servers: vec!["http://a".into(), "http://b".into()],
+            ..TimestampSettings::default()
+        };
+        assert!(same_servers(&a, &a.clone()));
+        let reordered = TimestampSettings {
+            servers: vec!["http://b".into(), "http://a".into()],
+            ..a.clone()
+        };
+        assert!(!same_servers(&a, &reordered), "the order counts");
+        let retried = TimestampSettings {
+            retries: Some(1),
+            ..a.clone()
+        };
+        assert!(!same_servers(&a, &retried));
+        let other_digest = TimestampSettings {
+            digest: Some(DigestAlgorithm::Sha512),
+            ..a.clone()
+        };
+        assert!(
+            same_servers(&a, &other_digest),
+            "the digest doesn't change who answers"
+        );
     }
 }

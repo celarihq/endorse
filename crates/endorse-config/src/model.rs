@@ -158,10 +158,13 @@ pub(crate) enum TimestampModel {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TimestampTable {
+    /// The profile's own servers, in place of its provider's.
     #[serde(default)]
     pub urls: Vec<String>,
-    #[serde(default)]
-    pub fallback: bool,
+    /// Whether the other profiles' servers and the built-in one follow the
+    /// profile's own. `None` when not written: then yes without `urls`,
+    /// and no with them.
+    pub fallback: Option<bool>,
     pub retries: Option<u32>,
     pub preflight: Option<bool>,
     pub digest: Option<String>,

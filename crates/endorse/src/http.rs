@@ -159,12 +159,52 @@ impl Transport for Http {
             .send(request)
             .map_err(transport_error)?;
         let status = response.status();
-        if status.is_server_error() {
-            return Err(TransportError::retryable(format!("HTTP {status}")));
+        // "Too many requests" and server errors may pass, after the wait
+        // the server asks for, if it says.
+        if status.is_server_error() || status.as_u16() == 429 {
+            let wait = response
+                .headers()
+                .get("Retry-After")
+                .and_then(|v| v.to_str().ok())
+                .and_then(retry_after);
+            return Err(TransportError::retryable(format!("HTTP {status}")).with_retry_after(wait));
         }
         if !status.is_success() {
             return Err(TransportError::permanent(format!("HTTP {status}")));
         }
         response.body_mut().read_to_vec().map_err(transport_error)
+    }
+}
+
+/// A `Retry-After` value that is a whole number of seconds. The HTTP-date
+/// form, and anything else, gives `None`.
+fn retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok().map(Duration::from_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_takes_whole_seconds_only() {
+        assert_eq!(retry_after("3"), Some(Duration::from_secs(3)));
+        assert_eq!(retry_after(" 120 "), Some(Duration::from_secs(120)));
+        assert_eq!(retry_after("0"), Some(Duration::ZERO));
+        for value in [
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+            "-5",
+            "+5",
+            "1.5",
+            "soon",
+            "",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(retry_after(value), None, "{value:?}");
+        }
     }
 }

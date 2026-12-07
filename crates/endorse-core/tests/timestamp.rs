@@ -1,9 +1,11 @@
-//! Timestamping against a fake RFC 3161 server (no network), plus an opt-in
-//! test against Certum's real server (`ENDORSE_LIVE_TSA=1`).
+//! Timestamping against a fake RFC 3161 server (no network), plus opt-in
+//! tests against the real servers endorse uses by default
+//! (`ENDORSE_LIVE_TSA=1`).
 
 mod common;
 
 use std::fs;
+use std::time::Duration;
 
 use common::{FakeTsa, Fault, Scratch, Servers, embedded_token, fixture, test_key};
 use endorse_core::authenticode::SignOptions;
@@ -171,21 +173,50 @@ impl endorse_core::timestamp::Transport for TinyHttp {
     }
 }
 
-#[test]
-fn live_certum_timestamp() {
+/// Signs with a real timestamp from `url` and checks the token, when
+/// `ENDORSE_LIVE_TSA` is set. `name` and `scratch` tell the cases apart.
+fn live_timestamp(name: &str, scratch: &str, url: &str) {
     if std::env::var_os("ENDORSE_LIVE_TSA").is_none() {
-        eprintln!("skipped: set ENDORSE_LIVE_TSA=1 to timestamp against time.certum.pl");
+        eprintln!("skipped: set ENDORSE_LIVE_TSA=1 to timestamp against {url}");
         return;
     }
-    let dir = Scratch::new("ts-live");
-    let tsa = quick_client(vec!["http://time.certum.pl".into()], TinyHttp);
-    let signed = sign_with(&dir, &tsa).unwrap();
-    let info = inspect_token::<RustCrypto>(&embedded_token(&signed).unwrap(), None, None).unwrap();
+    let dir = Scratch::new(scratch);
+    let tsa = quick_client(vec![url.into()], TinyHttp);
+    let signed = sign_with(&dir, &tsa).unwrap_or_else(|e| panic!("{name} ({url}): {e}"));
+    let token = embedded_token(&signed).unwrap_or_else(|| panic!("{name} ({url}): no token"));
+    let info = inspect_token::<RustCrypto>(&token, None, None)
+        .unwrap_or_else(|e| panic!("{name} ({url}): {e}"));
     assert!(
         info.signature_checked,
-        "Certum's token signature should be checked here"
+        "{name}'s token signature should be checked here ({url})"
     );
-    eprintln!("Certum timestamp: {}", info.gen_time);
+    eprintln!("{name} timestamp: {}", info.gen_time);
+}
+
+// The servers endorse uses by default: Certum's for certum profiles,
+// Microsoft's for azure profiles, and DigiCert's, the built-in one.
+
+#[test]
+fn live_certum_timestamp() {
+    live_timestamp("Certum", "ts-live-certum", "http://time.certum.pl");
+}
+
+#[test]
+fn live_microsoft_timestamp() {
+    live_timestamp(
+        "Microsoft",
+        "ts-live-microsoft",
+        "http://timestamp.acs.microsoft.com",
+    );
+}
+
+#[test]
+fn live_digicert_timestamp() {
+    live_timestamp(
+        "DigiCert",
+        "ts-live-digicert",
+        endorse_core::timestamp::DEFAULT_SERVERS[0],
+    );
 }
 
 fn servers(faults: &[Fault]) -> (Vec<String>, Servers) {
@@ -268,10 +299,89 @@ fn reports_the_server_that_stamped() {
     assert_eq!(report.timestamp_server.as_deref(), Some("fake://1"));
 }
 
+thread_local! {
+    /// The waits a client made on this thread, in order.
+    static WAITS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A client that records its waits in [`WAITS`] instead of sleeping.
+fn recording_client(faults: &[Fault]) -> Rfc3161<RustCrypto, Servers> {
+    WAITS.with(|w| w.borrow_mut().clear());
+    let (urls, s) = servers(faults);
+    Rfc3161::new(urls, s).with_sleep(|d| WAITS.with(|w| w.borrow_mut().push(d)))
+}
+
+fn waits() -> Vec<Duration> {
+    WAITS.with(|w| w.borrow().clone())
+}
+
+#[test]
+fn waits_as_long_as_the_server_asks() {
+    let tsa = recording_client(&[Fault::SlowDown {
+        times: 1,
+        seconds: 3,
+    }]);
+    assert_eq!(tsa.preflight().unwrap(), "fake://0");
+    assert_eq!(requests(&tsa), [2]);
+    assert_eq!(
+        waits(),
+        [Duration::from_secs(3)],
+        "the wait asked for, not the usual 1 s"
+    );
+}
+
+#[test]
+fn a_server_that_asks_for_too_long_is_left_for_the_next() {
+    let tsa = recording_client(&[
+        Fault::SlowDown {
+            times: 1,
+            seconds: 120,
+        },
+        Fault::None,
+    ]);
+    assert_eq!(tsa.preflight().unwrap(), "fake://1");
+    assert_eq!(requests(&tsa), [1, 1]);
+    assert!(waits().is_empty(), "{:?}", waits());
+
+    // When no server answers, the failure says what was asked.
+    let tsa = recording_client(&[Fault::SlowDown {
+        times: 1,
+        seconds: 120,
+    }]);
+    let msg = tsa.preflight().unwrap_err().to_string();
+    assert!(
+        msg.contains("fake://0: HTTP 429 Too Many Requests (asked to wait 120 s)"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn attempts_stay_bounded_when_the_server_asks_to_wait() {
+    let tsa = recording_client(&[
+        Fault::SlowDown {
+            times: 10,
+            seconds: 2,
+        },
+        Fault::None,
+    ])
+    .with_attempts(3);
+    assert_eq!(tsa.preflight().unwrap(), "fake://1");
+    assert_eq!(requests(&tsa), [3, 1]);
+    assert_eq!(waits(), [Duration::from_secs(2), Duration::from_secs(2)]);
+}
+
+#[test]
+fn without_a_wait_asked_for_the_waits_grow() {
+    let tsa = recording_client(&[Fault::Unreachable, Fault::None]);
+    assert_eq!(tsa.preflight().unwrap(), "fake://1");
+    assert_eq!(waits(), [Duration::from_secs(1), Duration::from_secs(2)]);
+}
+
 #[test]
 fn no_servers_means_the_built_in_list() {
     let tsa = Rfc3161::<RustCrypto, _>::new(Vec::new(), Servers(Vec::new()));
     assert_eq!(tsa.urls(), endorse_core::timestamp::DEFAULT_SERVERS);
+    assert_eq!(tsa.urls(), ["http://timestamp.digicert.com"]);
 }
 
 /// Signs without a timestamp, as `--no-timestamp` does.

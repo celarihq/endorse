@@ -23,13 +23,17 @@ use crate::asn1::{
 use crate::backend::CryptoBackend;
 use crate::{DigestAlgorithm, Error, oids};
 
-/// Public RFC 3161 servers whose certificates chain to roots Windows
-/// trusts, tried in this order when no servers are named. All plain HTTP.
-pub const DEFAULT_SERVERS: [&str; 3] = [
-    "http://time.certum.pl",
-    "http://timestamp.digicert.com",
-    "http://timestamp.sectigo.com",
-];
+/// The built-in timestamp server: a public RFC 3161 server whose
+/// certificate chains to a root Windows trusts, used when no servers are
+/// named. All plain HTTP. Certum's and Sectigo's servers aren't built in:
+/// a provider's own server is the default for that provider's profiles
+/// (see `endorse-config`), and Sectigo asks scripted clients to wait 15
+/// seconds between requests, which endorse doesn't do.
+pub const DEFAULT_SERVERS: [&str; 1] = ["http://timestamp.digicert.com"];
+
+/// The longest wait a server may ask for (HTTP `Retry-After`) and still be
+/// asked again. A server that asks for longer is left for the next one.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// A timestamp token and the server that issued it.
 #[derive(Debug, Clone)]
@@ -51,8 +55,12 @@ pub trait Timestamper {
 pub struct TransportError {
     pub message: String,
     /// Worth asking the same server again: timeouts, refused or dropped
-    /// connections, HTTP 5xx. Not for HTTP 4xx or unsupported URLs.
+    /// connections, HTTP 429 and 5xx. Not for other HTTP 4xx or
+    /// unsupported URLs.
     pub retryable: bool,
+    /// How long the server asked the client to wait before asking again
+    /// (HTTP `Retry-After`), when it said.
+    pub retry_after: Option<Duration>,
 }
 
 impl TransportError {
@@ -60,6 +68,7 @@ impl TransportError {
         Self {
             message: message.into(),
             retryable: true,
+            retry_after: None,
         }
     }
 
@@ -67,7 +76,14 @@ impl TransportError {
         Self {
             message: message.into(),
             retryable: false,
+            retry_after: None,
         }
+    }
+
+    /// The same error, saying how long the server asked the client to wait.
+    pub fn with_retry_after(mut self, wait: Option<Duration>) -> Self {
+        self.retry_after = wait;
+        self
     }
 }
 
@@ -78,7 +94,10 @@ pub trait Transport {
 
 /// An RFC 3161 client. Each server gets a few attempts with growing waits
 /// when it can't be reached, then the next is tried; a reply that fails
-/// our checks moves straight on, since asking again won't fix it. The data
+/// our checks moves straight on, since asking again won't fix it. A server
+/// that asks the client to wait (HTTP 429 or 5xx with `Retry-After`) is
+/// waited for, up to [`MAX_RETRY_AFTER`]; one that asks for longer is
+/// left for the next server. The data
 /// timestamped (a signature value) stays the same throughout, so retries
 /// never need the signing key. After a server fails, later requests start
 /// from the one that last worked.
@@ -171,8 +190,18 @@ impl<B: CryptoBackend, T: Transport> Rfc3161<B, T> {
                         }
                     });
                 }
+                Err(e) if e.retryable && e.retry_after.is_some_and(|w| w > MAX_RETRY_AFTER) => {
+                    let asked = e.retry_after.unwrap_or_default().as_secs();
+                    let after = if attempt > 1 {
+                        format!(", after {attempt} attempts")
+                    } else {
+                        String::new()
+                    };
+                    return Err(format!("{} (asked to wait {asked} s{after})", e.message));
+                }
                 Err(e) if e.retryable && attempt < self.attempts => {
-                    (self.sleep)(wait);
+                    // A wait the server asked for replaces the usual one.
+                    (self.sleep)(e.retry_after.unwrap_or(wait));
                     wait = wait.saturating_mul(2);
                     attempt += 1;
                 }
@@ -571,6 +600,12 @@ pub fn counter_signature_attribute(token: &[u8]) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_servers_are_plain_http() {
+        assert!(!DEFAULT_SERVERS.is_empty());
+        assert!(DEFAULT_SERVERS.iter().all(|s| s.starts_with("http://")));
+    }
 
     #[test]
     fn request_shape() {

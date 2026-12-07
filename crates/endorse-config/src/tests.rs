@@ -115,8 +115,11 @@ fn resolves_from_the_environment() {
         r.timestamp,
         TimestampSettings {
             enabled: true,
-            urls: vec!["http://time.certum.pl".into()],
-            fallback: true,
+            // Its own, then (dev has timestamps off) the built-in one.
+            servers: vec![
+                "http://time.certum.pl".into(),
+                "http://timestamp.digicert.com".into()
+            ],
             retries: Some(2),
             preflight: true,
             digest: None,
@@ -248,7 +251,10 @@ fn timestamp_settings_need_no_key_inputs() {
         overrides: &overrides,
     };
     let t = cfg.profile(None).unwrap().timestamp(&env).unwrap();
-    assert_eq!(t.urls, ["http://time.certum.pl"]);
+    assert_eq!(
+        t.servers,
+        ["http://time.certum.pl", "http://timestamp.digicert.com"]
+    );
 }
 
 #[test]
@@ -919,7 +925,10 @@ fn agent_profiles_leave_the_key_to_the_agent() {
     let r = profile.resolve(&ci).unwrap();
     assert!(matches!(r.provider, Provider::Agent));
     assert_eq!(r.description.as_deref(), Some("My App"));
-    assert_eq!(r.timestamp.urls, ["http://time.certum.pl"]);
+    assert_eq!(
+        r.timestamp.servers,
+        ["http://time.certum.pl", "http://timestamp.digicert.com"]
+    );
 
     // Starting the agent does, and they can all be collected for it.
     let err = profile.resolve_key(&ci).unwrap_err().to_string();
@@ -1005,8 +1014,11 @@ fn user_settings_override_single_settings_of_same_named_profiles() {
     assert_eq!(r.digest, Some(DigestAlgorithm::Sha512));
     // The rest of the profile, including the rest of its timestamp table, stays.
     assert_eq!(r.timestamp.retries, Some(5));
-    assert_eq!(r.timestamp.urls, ["http://time.certum.pl"]);
-    assert!(r.timestamp.fallback);
+    assert_eq!(
+        r.timestamp.servers,
+        ["http://time.certum.pl", "http://timestamp.digicert.com"],
+        "its own server, then (with fallback = true) the built-in one"
+    );
     assert_eq!(file_parts(&r).2, Some("pw"));
     // A profile the project doesn't have is ignored.
     assert_eq!(cfg.profile_names(), ["dev", "release"]);
@@ -2032,7 +2044,7 @@ fn values_that_leave_the_machine_are_plain_text_in_a_project_file() {
     let r = resolve_plain(&cfg, "p", &[("V", "1.2"), ("TSA", "tsa.test")]).unwrap();
     assert_eq!(r.description.as_deref(), Some("App 1.2"));
     assert_eq!(r.url.as_deref(), Some("https://x.test/1.2"));
-    assert_eq!(r.timestamp.urls, ["http://tsa.test"]);
+    assert_eq!(r.timestamp.servers, ["http://tsa.test"]);
     let cfg = with_user(
         mini,
         "[profiles.p]\ntrusted_comment = \"release ${env.V}\"\n",
@@ -2160,4 +2172,207 @@ env = "PIN"
     };
     assert_eq!(pin.as_ref().map(|p| p.as_str()), Some("1234"));
     assert_eq!(token, &TokenChoice::Label("t".into()));
+}
+
+const CERTUM_TSA: &str = "http://time.certum.pl";
+const MICROSOFT_TSA: &str = "http://timestamp.acs.microsoft.com";
+const DIGICERT_TSA: &str = "http://timestamp.digicert.com";
+
+/// One profile of each kind of provider server, none with a timestamp
+/// table.
+const THREE_PROVIDERS: &str = r#"
+[profiles.azure]
+provider = "azure"
+auth = "azure-cli"
+endpoint = "https://eus.codesigning.azure.net"
+account = "a"
+certificate_profile = "p"
+
+[profiles.certum]
+provider = "certum"
+email = "e@x.test"
+seed = "GEZA"
+client_id = "id"
+client_secret = "secret"
+
+[profiles.dev]
+provider = "file"
+key = "k"
+"#;
+
+/// The servers profile `name` uses, from `endorse timestamp`'s path
+/// ([`Profile::timestamp`]), after checking that resolving the whole
+/// profile gives the same.
+fn servers_of(cfg: &Config, name: &str, vars: &[(&'static str, &'static str)]) -> Vec<String> {
+    let fake = Fake::new(vars);
+    let var = |n: &str| fake.var(n);
+    let overrides = BTreeMap::new();
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let profile = cfg.profile(Some(name)).unwrap();
+    let t = profile.timestamp(&env).unwrap();
+    let r = profile.resolve(&env).unwrap();
+    assert_eq!(t, r.timestamp, "profile \"{name}\": both paths agree");
+    assert!(t.enabled);
+    t.servers
+}
+
+#[test]
+fn each_provider_has_its_own_timestamp_server_then_the_others() {
+    let cfg = config(THREE_PROVIDERS).unwrap();
+    assert_eq!(
+        servers_of(&cfg, "certum", &[]),
+        [CERTUM_TSA, MICROSOFT_TSA, DIGICERT_TSA]
+    );
+    assert_eq!(
+        servers_of(&cfg, "azure", &[]),
+        [MICROSOFT_TSA, CERTUM_TSA, DIGICERT_TSA]
+    );
+    assert_eq!(
+        servers_of(&cfg, "dev", &[]),
+        [DIGICERT_TSA, MICROSOFT_TSA, CERTUM_TSA]
+    );
+}
+
+#[test]
+fn urls_and_fallback_choose_the_timestamp_servers() {
+    let with = |table: &str| {
+        config(&format!(
+            "{THREE_PROVIDERS}\n[profiles.certum.timestamp]\n{table}\n"
+        ))
+        .unwrap()
+    };
+    // Fallbacks off: its own server only.
+    assert_eq!(
+        servers_of(&with("fallback = false"), "certum", &[]),
+        [CERTUM_TSA]
+    );
+    // A list of its own means only those.
+    assert_eq!(
+        servers_of(&with("urls = [\"http://x\"]"), "certum", &[]),
+        ["http://x"]
+    );
+    // Unless fallbacks are asked for.
+    assert_eq!(
+        servers_of(
+            &with("urls = [\"http://x\"]\nfallback = true"),
+            "certum",
+            &[]
+        ),
+        ["http://x", MICROSOFT_TSA, DIGICERT_TSA]
+    );
+    // `fallback = true` without a list is the same as not writing it.
+    assert_eq!(
+        servers_of(&with("fallback = true"), "certum", &[]),
+        [CERTUM_TSA, MICROSOFT_TSA, DIGICERT_TSA]
+    );
+    // A table without either is the same too.
+    assert_eq!(
+        servers_of(&with("retries = 2"), "certum", &[]),
+        [CERTUM_TSA, MICROSOFT_TSA, DIGICERT_TSA]
+    );
+}
+
+#[test]
+fn fallbacks_come_from_what_the_other_profiles_use() {
+    // Another profile's own list stands in for its provider's server.
+    let cfg = config(&format!(
+        "{THREE_PROVIDERS}\n[profiles.azure.timestamp]\nurls = [\"http://az.test\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        servers_of(&cfg, "certum", &[]),
+        [CERTUM_TSA, "http://az.test", DIGICERT_TSA]
+    );
+    assert_eq!(
+        servers_of(&cfg, "azure", &[]),
+        ["http://az.test"],
+        "its own list means only those"
+    );
+
+    // A URL with a placeholder belongs to its own profile's inputs.
+    let cfg = with_user(
+        THREE_PROVIDERS,
+        "[profiles.azure.timestamp]\nurls = [\"http://${env.TSA}\", \"http://plain.test\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        servers_of(&cfg, "certum", &[]),
+        [CERTUM_TSA, "http://plain.test", DIGICERT_TSA]
+    );
+    assert_eq!(
+        servers_of(&cfg, "azure", &[("TSA", "tsa.test")]),
+        ["http://tsa.test", "http://plain.test"]
+    );
+
+    // A Minisign profile and one with timestamps off add nothing.
+    let cfg = config(
+        r#"
+[profiles.dev]
+provider = "file"
+key = "k"
+
+[profiles.mini]
+format = "minisign"
+provider = "file"
+key = "k"
+
+[profiles.quiet]
+provider = "certum"
+email = "e@x.test"
+seed = "GEZA"
+client_id = "id"
+client_secret = "secret"
+timestamp = false
+"#,
+    )
+    .unwrap();
+    assert_eq!(servers_of(&cfg, "dev", &[]), [DIGICERT_TSA]);
+
+    // A server named by two profiles is listed once, where it first comes.
+    let cfg = config(&format!(
+        "{THREE_PROVIDERS}\n[profiles.certum2]\nprovider = \"certum\"\nemail = \"e@x.test\"\n\
+         seed = \"GEZA\"\nclient_id = \"id\"\nclient_secret = \"secret\"\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        servers_of(&cfg, "dev", &[]),
+        [DIGICERT_TSA, MICROSOFT_TSA, CERTUM_TSA]
+    );
+    assert_eq!(
+        servers_of(&cfg, "certum2", &[]),
+        [CERTUM_TSA, MICROSOFT_TSA, DIGICERT_TSA]
+    );
+}
+
+#[test]
+fn a_profile_alone_has_its_own_server_and_the_built_in_one() {
+    let cfg = config("[profiles.dev]\nprovider = \"file\"\nkey = \"k\"\n").unwrap();
+    assert_eq!(servers_of(&cfg, "dev", &[]), [DIGICERT_TSA]);
+    let cfg = config(
+        "[profiles.certum]\nprovider = \"certum\"\nemail = \"e@x.test\"\nseed = \"GEZA\"\n\
+         client_id = \"id\"\nclient_secret = \"secret\"\n",
+    )
+    .unwrap();
+    assert_eq!(servers_of(&cfg, "certum", &[]), [CERTUM_TSA, DIGICERT_TSA]);
+    // With --key there's no profile: the built-in server alone.
+    assert_eq!(TimestampSettings::default().servers, [DIGICERT_TSA]);
+}
+
+#[test]
+fn servers_from_the_users_file_take_part() {
+    let cfg = with_user(
+        THREE_PROVIDERS,
+        "[profiles.dev.timestamp]\nurls = [\"http://mine.test\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        servers_of(&cfg, "certum", &[]),
+        [CERTUM_TSA, MICROSOFT_TSA, "http://mine.test", DIGICERT_TSA]
+    );
+    assert_eq!(servers_of(&cfg, "dev", &[]), ["http://mine.test"]);
 }

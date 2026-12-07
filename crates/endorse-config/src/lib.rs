@@ -57,6 +57,18 @@ pub const FILE_NAME: &str = "endorse.toml";
 /// Providers this version understands.
 const PROVIDERS: &[&str] = &["file", "pkcs11", "certum", "azure"];
 
+/// The timestamp server a provider's profiles use by default, if it has
+/// one: Certum's for `certum`, and for `azure` the one Microsoft's
+/// documentation for Artifact Signing recommends. The others use the
+/// built-in server ([`endorse_core::timestamp::DEFAULT_SERVERS`]).
+fn provider_timestamp_server(provider: &str) -> Option<&'static str> {
+    match provider {
+        "certum" => Some("http://time.certum.pl"),
+        "azure" => Some("http://timestamp.acs.microsoft.com"),
+        _ => None,
+    }
+}
+
 /// A problem with the configuration, worded for the person reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(String);
@@ -799,25 +811,43 @@ fn parse_hex(s: &str) -> Option<Vec<u8>> {
 pub struct TimestampSettings {
     /// `timestamp = false` turns timestamping off.
     pub enabled: bool,
-    /// Servers to use; empty for the built-in list.
-    pub urls: Vec<String>,
-    /// Try the built-in list after `urls`.
-    pub fallback: bool,
+    /// The servers to try, in order; never empty when `enabled`. First the
+    /// profile's own: its `timestamp.urls`, else its provider's server,
+    /// else the built-in one. Then, when fallbacks are on, the servers the
+    /// configuration's other profiles use, in profile-name order, and the
+    /// built-in server. No server is listed twice.
+    pub servers: Vec<String>,
     pub retries: Option<u32>,
     pub preflight: bool,
     pub digest: Option<DigestAlgorithm>,
 }
 
 impl Default for TimestampSettings {
+    /// The built-in server alone: for `--key`, and `endorse timestamp`
+    /// without a profile.
     fn default() -> Self {
         Self {
             enabled: true,
-            urls: Vec::new(),
-            fallback: false,
+            servers: builtin_servers(),
             retries: None,
             preflight: true,
             digest: None,
         }
+    }
+}
+
+/// The built-in timestamp server, as a list.
+fn builtin_servers() -> Vec<String> {
+    endorse_core::timestamp::DEFAULT_SERVERS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Adds `server` to `servers` unless it's there already.
+fn add_server(servers: &mut Vec<String>, server: &str) {
+    if !servers.iter().any(|s| s == server) {
+        servers.push(server.to_string());
     }
 }
 
@@ -1707,25 +1737,72 @@ impl<'a> Profile<'a> {
     }
 
     fn timestamp_with(&self, values: &Values<'_, '_>) -> Result<TimestampSettings, Error> {
-        Ok(match &self.model.timestamp {
-            None => TimestampSettings::default(),
-            Some(TimestampModel::Off) => TimestampSettings {
-                enabled: false,
-                ..TimestampSettings::default()
-            },
-            Some(TimestampModel::On(t)) => TimestampSettings {
-                enabled: true,
-                urls: t
-                    .urls
-                    .iter()
-                    .map(|u| values.expand("timestamp.urls", u).map(|z| z.to_string()))
-                    .collect::<Result<_, _>>()?,
-                fallback: t.fallback,
-                retries: t.retries,
-                preflight: t.preflight.unwrap_or(true),
-                digest: t.digest.as_deref().and_then(DigestAlgorithm::from_name),
-            },
+        let unwritten = model::TimestampTable::default();
+        let t = match &self.model.timestamp {
+            Some(TimestampModel::Off) => {
+                return Ok(TimestampSettings {
+                    enabled: false,
+                    ..TimestampSettings::default()
+                });
+            }
+            Some(TimestampModel::On(t)) => t,
+            None => &unwritten,
+        };
+        // The profile's own servers.
+        let mut servers: Vec<String> = Vec::new();
+        for url in &t.urls {
+            let url = values.expand("timestamp.urls", url)?;
+            add_server(&mut servers, &url);
+        }
+        if servers.is_empty() {
+            match provider_timestamp_server(&self.model.provider) {
+                Some(server) => servers.push(server.to_string()),
+                None => servers = builtin_servers(),
+            }
+        }
+        // An explicit list means only those, unless `fallback` says otherwise.
+        if t.fallback.unwrap_or(t.urls.is_empty()) {
+            for other in self.config.model.profiles.keys() {
+                if other.as_str() == self.name {
+                    continue;
+                }
+                if let Some(other) = self.config.named_profile(other) {
+                    for server in other.servers_for_others() {
+                        add_server(&mut servers, &server);
+                    }
+                }
+            }
+            for server in builtin_servers() {
+                add_server(&mut servers, &server);
+            }
+        }
+        Ok(TimestampSettings {
+            enabled: true,
+            servers,
+            retries: t.retries,
+            preflight: t.preflight.unwrap_or(true),
+            digest: t.digest.as_deref().and_then(DigestAlgorithm::from_name),
         })
+    }
+
+    /// The servers this profile offers other profiles as fallbacks: its
+    /// `timestamp.urls` if it names any, else its provider's server. None
+    /// from a Minisign profile or one with `timestamp = false`. A URL with
+    /// a placeholder is left out: it needs this profile's inputs.
+    fn servers_for_others(&self) -> Vec<String> {
+        if self.format() != Format::Authenticode {
+            return Vec::new();
+        }
+        match &self.model.timestamp {
+            Some(TimestampModel::Off) => Vec::new(),
+            Some(TimestampModel::On(t)) if !t.urls.is_empty() => {
+                t.urls.iter().filter_map(|u| plain_text(u)).collect()
+            }
+            _ => provider_timestamp_server(&self.model.provider)
+                .map(str::to_string)
+                .into_iter()
+                .collect(),
+        }
     }
 }
 

@@ -103,6 +103,12 @@ pub enum Fault {
     Flaky(usize),
     /// Answer HTTP 404 (not worth retrying).
     NotFound,
+    /// Answer HTTP 429 asking the client to wait `seconds` this many times,
+    /// then answer.
+    SlowDown {
+        times: usize,
+        seconds: u64,
+    },
 }
 
 /// An RFC 3161 server in memory, signing with the test TSA key.
@@ -245,6 +251,10 @@ impl Transport for FakeTsa {
                 Err(TransportError::retryable("connection reset"))
             }
             Fault::NotFound => Err(TransportError::permanent("HTTP 404 Not Found")),
+            Fault::SlowDown { times, seconds } if n <= times => {
+                Err(TransportError::retryable("HTTP 429 Too Many Requests")
+                    .with_retry_after(Some(std::time::Duration::from_secs(seconds))))
+            }
             _ => Ok(self.reply(request)),
         }
     }

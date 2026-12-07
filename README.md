@@ -18,9 +18,9 @@ ENDORSE_KEY_PASSWORD=... endorse sign --key signer.pfx --digest sha384 -o signed
 - `--description` and `--url` set what Windows shows for the program, as signtool's `/d` and `/du` do.
 - Files are signed in place unless `-o` is given. What happens to a file that's already signed is up to `--if-signed` ([below](#files-that-are-already-signed)); by default its signature is replaced.
 - The format comes from the file's content, not its name, so one command can sign a mix: `endorse sign Setup.exe Setup.msi`.
-- Signatures are timestamped. Without `--timestamp-url` the servers are Certum's, DigiCert's and Sectigo's, tried in that order; with it (repeatable), only those named. `--timestamp-digest` picks the request's digest (signtool's `/td`); `--no-timestamp` leaves the timestamp out.
+- Signatures are timestamped. With `--timestamp-url` (repeatable), only the servers named are used, in order. Without it, `--key` uses DigiCert's server. A profile uses its provider's server: Certum's for `certum`, Microsoft's for `azure`, DigiCert's for `file` and `pkcs11`. Then come the servers the configuration's other profiles use, in profile-name order, then DigiCert's. A profile for a certificate from another CA should name that CA's server in `timestamp.urls` ([below](#profiles)). `--timestamp-digest` picks the request's digest (signtool's `/td`); `--no-timestamp` leaves the timestamp out.
 - Missing intermediates are fetched (below); `--no-aia` turns that off.
-- `-v` says what was done for each file and which server stamped it.
+- `-v` says which timestamp servers each step will use, in order, and what was done for each file and which server stamped it.
 
 ```sh
 endorse sign --no-timestamp --key signer.key --cert chain.pem app.exe
@@ -35,7 +35,7 @@ Timestamp servers are reached over plain HTTP, as usual: the token is signed by 
 
 A signature should carry the certificates between the signing certificate and the root, or Windows may not trust it offline. When the key comes with only its own certificate (Certum sends just that, and tokens may hold no intermediates), endorse downloads the missing ones from the certificate's Authority Information Access (AIA) link, as Windows does. A download is used only if it really issued the certificate below it: the names match, it's a CA, and its key verifies that certificate's signature. The root is left out, as signtool leaves it out. When intermediates are given (`--cert`, `cert` in a profile, or from the key file or token), nothing is fetched. If the chain can't be completed, endorse signs anyway and warns, since Windows may still find the intermediates itself. For builds without network access, give the intermediates with `cert` and pass `--no-aia`.
 
-Before the key is used, `sign` checks that some timestamp server answers (`--no-preflight` skips this), so a server outage doesn't cost a signature. During signing, a server that can't be reached gets three attempts, 1 s and 2 s apart (`--timestamp-retries`), before the next is tried; a server whose reply fails the checks is skipped at once. Retries reuse the same signature value, so they never need the key again. After a server fails, the rest of the run starts with the one that last worked.
+Before the key is used, `sign` checks that some timestamp server answers (`--no-preflight` skips this), so a server outage doesn't cost a signature. During signing, a server that can't be reached gets three attempts, 1 s and 2 s apart (`--timestamp-retries`), before the next is tried; a server whose reply fails the checks is skipped at once. A server that answers HTTP 429 (too many requests) or 5xx is tried again too. If it says how long to wait (`Retry-After`, in seconds), endorse waits that long instead, up to 30 seconds; a server that asks for longer is left for the next one, and the error says how long it asked for. Retries reuse the same signature value, so they never need the key again. After a server fails, the rest of the run starts with the one that last worked.
 
 ## Minisign
 
@@ -138,8 +138,8 @@ prompt = "Password for signer.pfx"   # asked at a terminal; leave out to never a
 secret = true                        # hidden while typed, never logged
 
 [profiles.release.timestamp]         # or: timestamp = false
-urls = ["http://time.certum.pl"]     # replaces the built-in list...
-fallback = true                      # ...unless this adds it back after
+urls = ["http://time.certum.pl"]     # replaces the profile's own server, and means only these...
+fallback = true                      # ...unless this adds the others after
 retries = 3
 preflight = true
 ```
@@ -158,6 +158,8 @@ endorse sign -p dev app.exe       # another profile
 - Flags override the profile for one run. `--key` still works without any `endorse.toml`.
 - `if_signed` ([above](#files-that-are-already-signed)) works for both formats, except `append`, which is for Authenticode. An unknown value, or `append` in a Minisign profile, is an error when the file is read.
 - `endorse timestamp` uses a profile's timestamp settings without needing its key inputs.
+- A profile's timestamp servers are its own (`timestamp.urls`, else its provider's server), then, as fallbacks, the servers the file's other Authenticode profiles use, in profile-name order, then DigiCert's. No server is listed twice. Without `urls`, fallbacks are on; with `urls`, they're off unless `fallback = true`. Another profile's URL with a placeholder isn't used as a fallback, since it needs that profile's inputs. `-v` shows the servers each step will use.
+- A fallback to another provider's server counts against that provider's limits on timestamp requests; `fallback = false` turns fallbacks off.
 
 Settings that belong to one machine go in your own file, outside the project: `%APPDATA%\endorse\config.toml` on Windows, `~/Library/Application Support/endorse/config.toml` on macOS, `~/.config/endorse/config.toml` elsewhere, or the path in `ENDORSE_USER_CONFIG`. Its profiles change single settings of the profile with the same name in any project; tables such as `timestamp`, `env` and `module` merge key by key, and profiles a project doesn't have are ignored. Paths are still taken relative to the project's `endorse.toml`, so give absolute ones.
 
@@ -292,6 +294,7 @@ Things to know:
 - Certum's keys are RSA; that's all endorse accepts from it for now.
 - Certum sends only your certificate. endorse fetches Certum's intermediate from its AIA link; for offline builds, give it with `cert`.
 - Another address for Certum's service (`endpoint`, for testing) can be set only in your own file.
+- Timestamps come from Certum's server, `http://time.certum.pl`, unless the profile names others in `timestamp.urls`.
 
 #### Keeping the session between runs
 
@@ -353,6 +356,7 @@ Things to know:
 - The endpoint must be in the account's region, or signing fails. In a project's file it must be Microsoft's service, `https://REGION.codesigning.azure.net`, once any placeholders are filled; another address goes in your own file.
 - Microsoft renews the certificate every few days, so the chain is fetched on every run. If it's renewed during a run, the signature is refused and you sign again.
 - Because the certificates are so short-lived, signatures from this provider must be timestamped; `timestamp = false` is an error.
+- Timestamps come from Microsoft's server, `http://timestamp.acs.microsoft.com`, which Microsoft's documentation for Artifact Signing recommends, unless the profile names others in `timestamp.urls`.
 - Tried against the real service with the Azure CLI login: 64-bit and 32-bit PE files and an MSI, several in one run and through the agent, all accepted by Windows. The client-secret and GitHub Actions logins are tested only against the fake service so far.
 
 ### Agent
