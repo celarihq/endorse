@@ -26,6 +26,8 @@ impl Project {
             "leaf.key",
             "leaf.pem",
             "chain.pem",
+            "tls.key",
+            "tls.pem",
         ] {
             fs::copy(Path::new(FIXTURES).join(f), dir.join("keys").join(f)).unwrap();
         }
@@ -387,6 +389,89 @@ fn a_certificate_alone_gets_a_warning_unless_aia_is_off() {
 }
 
 #[test]
+fn a_tls_certificate_is_refused_before_anything_else() {
+    // The timestamp server is a closed local port: had the certificate not
+    // been refused first, the preflight would fail instead.
+    let p = Project::new(
+        "tls",
+        r#"
+[profiles.tls]
+provider = "file"
+key = "keys/tls.key"
+cert = "keys/tls.pem"
+
+[profiles.tls.timestamp]
+urls = ["http://127.0.0.1:9"]
+retries = 1
+"#,
+    );
+    let key = p.0.join("keys").join("tls.key");
+    let cert = p.0.join("keys").join("tls.pem");
+    let out = p.run(
+        &[
+            "sign",
+            "--timestamp-url",
+            "http://127.0.0.1:9",
+            "--key",
+            key.to_str().unwrap(),
+            "--cert",
+            cert.to_str().unwrap(),
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "{}: the certificate isn't for code signing (its Extended Key Usage leaves it out)",
+            key.display()
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("127.0.0.1"), "no preflight: {err}");
+    assert!(!p.is_signed());
+
+    let out = p.run(&["sign", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("tls.key: the certificate isn't for code signing"),
+        "{err}"
+    );
+    assert!(!err.contains("127.0.0.1"), "no preflight: {err}");
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn a_key_without_a_certificate_cannot_sign_authenticode() {
+    let p = Project::new("nocert", "");
+    fs::remove_file(p.0.join("endorse.toml")).unwrap();
+    // leaf.key holds the key alone. The timestamp server is a closed local
+    // port: the key is refused before the preflight would reach it.
+    let key = p.0.join("keys").join("leaf.key");
+    let out = p.run(
+        &[
+            "sign",
+            "--timestamp-url",
+            "http://127.0.0.1:9",
+            "--key",
+            key.to_str().unwrap(),
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("Authenticode needs a signing certificate") && err.contains("--cert"),
+        "{err}"
+    );
+    assert!(!err.contains("127.0.0.1"), "no preflight: {err}");
+    assert!(!p.is_signed());
+}
+
+#[test]
 fn logout_forgets_only_certum_sessions() {
     let toml = CERTUM_PROFILE.replace(
         "timestamp = false",
@@ -598,6 +683,45 @@ fn logging_in_ahead_with_agent_start() {
     let out = agents.run(&["sign", "app.exe"], &[("CI", "true")]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(p.is_signed());
+}
+
+#[test]
+fn an_agent_holds_a_key_without_a_certificate() {
+    let p = Project::new(
+        "agent-bare",
+        r#"
+[profiles.bare]
+provider = "file"
+key = "keys/leaf.key"
+session = "agent"
+timestamp = false
+"#,
+    );
+    let agents = Agents::new(&p, "bare");
+    let out = agents.run(&["agent", "start"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "logged in through the agent for profile \"bare\": an RSA key with no certificate"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    let out = agents.run(&["agent", "status"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("an RSA key with no certificate"),
+        "{}",
+        stderr(&out)
+    );
+    let out = agents.run(&["sign", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("Authenticode needs a signing certificate"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!p.is_signed());
 }
 
 #[test]

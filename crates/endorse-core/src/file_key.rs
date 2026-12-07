@@ -9,7 +9,8 @@ use rsa::signature::hazmat::PrehashSigner;
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, asn1, oids};
+use crate::backend::{CryptoBackend, RustCrypto};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme, asn1, oids};
 
 /// The private key. Each type zeroizes itself when dropped.
 enum PrivateKey {
@@ -83,9 +84,12 @@ fn pkcs8_algorithm(der: &[u8]) -> Option<KeyAlgorithm> {
 }
 
 /// A key from a file, with its certificate chain (signing certificate
-/// first). The private key is zeroized when dropped.
+/// first), which is empty when the file gave no certificates. The private
+/// key is zeroized when dropped.
 pub struct FileKey {
     key: PrivateKey,
+    /// The DER SubjectPublicKeyInfo.
+    public: Vec<u8>,
     chain: Vec<Certificate>,
 }
 
@@ -100,7 +104,8 @@ impl std::fmt::Debug for FileKey {
 
 impl FileKey {
     /// Loads a key from PEM text and certificates from PEM text. Both may be
-    /// the same text. An encrypted key needs [`FileKey::from_pem_with_password`].
+    /// the same text. With no certificates at all, the key loads bare, with
+    /// an empty chain. An encrypted key needs [`FileKey::from_pem_with_password`].
     pub fn from_pem(key_pem: &str, certs_pem: &str) -> Result<Self, Error> {
         Self::from_pem_with_password(key_pem, certs_pem, None)
     }
@@ -177,44 +182,56 @@ impl FileKey {
     }
 
     /// Pairs a key with certificates: finds the certificate for the key,
-    /// orders the chain up from it, drops roots, and checks it may sign code.
+    /// orders the chain up from it and drops roots. With no certificates at
+    /// all, the key stands alone with an empty chain.
     fn with_certificates(key: PrivateKey, certs: Vec<Certificate>) -> Result<Self, Error> {
         let public = key
             .public_key_der()
             .map_err(|e| Error::Key(format!("encoding the public key: {e}")))?;
+        if certs.is_empty() {
+            return Ok(Self {
+                key,
+                public,
+                chain: Vec::new(),
+            });
+        }
         let spki = |c: &Certificate| c.tbs_certificate().subject_public_key_info().to_der().ok();
         let leaf_index = certs
             .iter()
             .position(|c| spki(c).as_deref() == Some(public.as_slice()))
             .ok_or_else(|| Error::Key("none of the certificates matches the private key".into()))?;
         let chain = crate::chain::order_chain(certs, leaf_index);
-        crate::chain::check_code_signing(&chain[0])?;
-        Ok(Self { key, chain })
+        Ok(Self { key, public, chain })
     }
 }
 
 impl KeySource for FileKey {
-    fn certificates(&self) -> &[Certificate] {
-        &self.chain
+    fn public_key(&self) -> &[u8] {
+        &self.public
     }
 
     fn key_algorithm(&self) -> KeyAlgorithm {
         self.key.algorithm()
     }
 
-    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error> {
-        if digest.len() != algorithm.output_len() {
-            return Err(Error::DigestLength {
-                expected: algorithm.output_len(),
-                actual: digest.len(),
-            });
+    fn certificates(&self) -> &[Certificate] {
+        &self.chain
+    }
+
+    fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let algorithm = self.key.algorithm();
+        if !scheme.fits(algorithm) {
+            return Err(scheme.unfit(algorithm));
         }
+        let (Scheme::RsaPkcs1v15(digest_algorithm) | Scheme::Ecdsa(digest_algorithm)) = scheme;
+        let digest = RustCrypto::digest(digest_algorithm, message);
+        let digest = digest.as_bytes();
         let failed = |e: rsa::signature::Error| Error::Provider(format!("signing failed: {e}"));
         match &self.key {
             PrivateKey::Rsa(key) => {
                 use rsa::pkcs1v15::SigningKey;
                 let key = key.clone();
-                let sig = match algorithm {
+                let sig = match digest_algorithm {
                     DigestAlgorithm::Sha256 => {
                         SigningKey::<sha2::Sha256>::new(key).sign_prehash(digest)
                     }
@@ -371,7 +388,8 @@ mod tests {
         }
         // The decrypted key is the same key: same signature (RSA PKCS#1 v1.5
         // is deterministic).
-        let digest = [7u8; 32];
+        let message = [7u8; 32];
+        let scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
         let plain = FileKey::from_pem(&read("leaf.key"), &read("chain.pem")).unwrap();
         let decrypted = FileKey::from_pem_with_password(
             &read("leaf-aes.key"),
@@ -380,10 +398,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            plain.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
-            decrypted
-                .sign_digest(DigestAlgorithm::Sha256, &digest)
-                .unwrap()
+            plain.sign(scheme, &message).unwrap(),
+            decrypted.sign(scheme, &message).unwrap()
         );
         // A password given for an unencrypted key is ignored.
         FileKey::from_pem_with_password(&read("leaf.key"), &read("chain.pem"), Some("x")).unwrap();
@@ -407,30 +423,62 @@ mod tests {
     }
 
     #[test]
-    fn tls_certificate_is_refused() {
-        let err = FileKey::from_pem(&read("tls.key"), &read("tls.pem")).unwrap_err();
-        assert!(err.to_string().contains("isn't for code signing"), "{err}");
+    fn a_tls_certificate_loads_for_authenticode_to_refuse() {
+        // The certificate's use is Authenticode's business, not the key's.
+        let key = FileKey::from_pem(&read("tls.key"), &read("tls.pem")).unwrap();
+        assert_eq!(key.certificates().len(), 1);
     }
 
     #[test]
-    fn no_eku_means_any_use() {
-        let root = Certificate::from_der(&pem_blocks(&read("root.pem")).unwrap()[0].1).unwrap();
-        assert!(crate::chain::check_code_signing(&root).is_ok());
+    fn a_key_without_certificates_loads_bare() {
+        for (name, algorithm) in [
+            ("leaf.key", KeyAlgorithm::Rsa),
+            ("ec256.key", KeyAlgorithm::EcP256),
+        ] {
+            let key = FileKey::from_pem(&read(name), "").unwrap();
+            assert!(key.certificates().is_empty(), "{name}");
+            assert_eq!(key.key_algorithm(), algorithm, "{name}");
+            assert_eq!(KeyAlgorithm::of_spki(key.public_key()), Some(algorithm));
+        }
+        // The same public key as the certificate's.
+        let bare = FileKey::from_pem(&read("leaf.key"), "").unwrap();
+        let spki = Certificate::from_der(&pem_blocks(&read("leaf.pem")).unwrap()[0].1)
+            .unwrap()
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()
+            .unwrap();
+        assert_eq!(bare.public_key(), spki.as_slice());
+    }
+
+    #[test]
+    fn a_scheme_that_does_not_fit_is_refused() {
+        let rsa = FileKey::from_pem(&read("leaf.key"), &read("leaf.pem")).unwrap();
+        let err = rsa
+            .sign(Scheme::Ecdsa(DigestAlgorithm::Sha256), b"hello")
+            .unwrap_err();
+        assert!(matches!(err, Error::Key(_)), "{err}");
+        assert!(err.to_string().contains("can't sign with"), "{err}");
+        let ec = FileKey::from_pem(&read("ec256.key"), &read("ec256.pem")).unwrap();
+        let err = ec
+            .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), b"hello")
+            .unwrap_err();
+        assert!(matches!(err, Error::Key(_)), "{err}");
     }
 
     #[test]
     fn signs_and_verifies() {
-        use crate::backend::{CryptoBackend, RustCrypto};
         let key = FileKey::from_pem(&read("leaf.key"), &read("leaf.pem")).unwrap();
         let digest = RustCrypto::digest(DigestAlgorithm::Sha256, b"hello");
         let sig = key
-            .sign_digest(DigestAlgorithm::Sha256, digest.as_bytes())
+            .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), b"hello")
             .unwrap();
         let spki = key.certificates()[0]
             .tbs_certificate()
             .subject_public_key_info()
             .to_der()
             .unwrap();
+        assert_eq!(key.public_key(), spki.as_slice());
         RustCrypto::verify(&spki, DigestAlgorithm::Sha256, digest.as_bytes(), &sig).unwrap();
         let other = RustCrypto::digest(DigestAlgorithm::Sha256, b"other");
         assert!(
@@ -440,7 +488,6 @@ mod tests {
 
     #[test]
     fn ec_keys_from_pem_sec1_and_pfx() {
-        use crate::backend::{CryptoBackend, RustCrypto};
         let pfx = |name: &str| std::fs::read(format!("{FIXTURES}/{name}")).unwrap();
         let cases = [
             (
@@ -477,17 +524,12 @@ mod tests {
                 DigestAlgorithm::Sha512,
             ] {
                 let digest = RustCrypto::digest(digest_algorithm, b"hello");
-                let sig = key
-                    .sign_digest(digest_algorithm, digest.as_bytes())
-                    .unwrap();
+                let scheme = Scheme::Ecdsa(digest_algorithm);
+                let sig = key.sign(scheme, b"hello").unwrap();
                 assert_eq!(sig[0], 0x30, "DER-encoded ECDSA signature");
                 RustCrypto::verify(&spki, digest_algorithm, digest.as_bytes(), &sig).unwrap();
-                // RFC 6979: the same digest gives the same signature.
-                assert_eq!(
-                    sig,
-                    key.sign_digest(digest_algorithm, digest.as_bytes())
-                        .unwrap()
-                );
+                // RFC 6979: the same message gives the same signature.
+                assert_eq!(sig, key.sign(scheme, b"hello").unwrap());
             }
         }
     }
@@ -496,17 +538,5 @@ mod tests {
     fn an_ec_key_with_another_certificate_is_refused() {
         let err = FileKey::from_pem(&read("ec256.key"), &read("ec384.pem")).unwrap_err();
         assert!(err.to_string().contains("matches the private key"), "{err}");
-    }
-
-    #[test]
-    fn wrong_digest_length() {
-        let key = FileKey::from_pem(&read("leaf.key"), &read("leaf.pem")).unwrap();
-        assert!(matches!(
-            key.sign_digest(DigestAlgorithm::Sha256, &[0; 20]),
-            Err(Error::DigestLength {
-                expected: 32,
-                actual: 20
-            })
-        ));
     }
 }

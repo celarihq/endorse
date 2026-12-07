@@ -12,8 +12,9 @@
 //! them too) in a folder only this user can open: `$XDG_RUNTIME_DIR` or
 //! `~/.cache` on Linux, `$TMPDIR` on macOS, `%LOCALAPPDATA%` on Windows,
 //! or `ENDORSE_AGENT_DIR`. There's one socket per configuration file and
-//! profile. Hashes go to the agent and signatures come back; the key, PINs
-//! and tokens stay in its memory. It exits when stopped or after a spell
+//! profile. What's to be signed (a signature's attributes, not the file)
+//! goes to the agent and signatures come back; the key, PINs and tokens
+//! stay in its memory. It exits when stopped or after a spell
 //! with nothing to do.
 
 use std::cell::RefCell;
@@ -27,7 +28,7 @@ use std::time::Duration;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use endorse_core::backend::{CryptoBackend, RustCrypto};
-use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
+use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 #[cfg(windows)]
 use uds_windows::{UnixListener, UnixStream};
 use x509_cert::Certificate;
@@ -41,9 +42,13 @@ const MAX_FRAME: usize = 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 const OP_INFO: u8 = 1;
-const OP_SIGN: u8 = 2;
+// 2 was a signature over a digest; it's retired, so an agent from an older
+// build answers a signature request with "unknown request" rather than
+// misreading it.
 const OP_STOP: u8 = 3;
 const OP_OPEN: u8 = 4;
+/// A signature over a message: the scheme, then the message.
+const OP_SIGN: u8 = 5;
 
 const OK: u8 = 0;
 const FAILED: u8 = 1;
@@ -125,12 +130,12 @@ fn algorithm_of(code: u8) -> Option<KeyAlgorithm> {
     }
 }
 
-fn digest_code(d: DigestAlgorithm) -> u8 {
+fn digest_code(d: DigestAlgorithm) -> Option<u8> {
     match d {
-        DigestAlgorithm::Sha256 => 1,
-        DigestAlgorithm::Sha384 => 2,
-        DigestAlgorithm::Sha512 => 3,
-        _ => 0,
+        DigestAlgorithm::Sha256 => Some(1),
+        DigestAlgorithm::Sha384 => Some(2),
+        DigestAlgorithm::Sha512 => Some(3),
+        _ => None,
     }
 }
 
@@ -139,6 +144,23 @@ fn digest_of(code: u8) -> Option<DigestAlgorithm> {
         1 => Some(DigestAlgorithm::Sha256),
         2 => Some(DigestAlgorithm::Sha384),
         3 => Some(DigestAlgorithm::Sha512),
+        _ => None,
+    }
+}
+
+/// A scheme on the wire: its kind, then its digest (0 for none).
+fn scheme_code(scheme: Scheme) -> Option<[u8; 2]> {
+    match scheme {
+        Scheme::RsaPkcs1v15(d) => Some([1, digest_code(d)?]),
+        Scheme::Ecdsa(d) => Some([2, digest_code(d)?]),
+        _ => None,
+    }
+}
+
+fn scheme_of(kind: u8, digest: u8) -> Option<Scheme> {
+    match kind {
+        1 => Some(Scheme::RsaPkcs1v15(digest_of(digest)?)),
+        2 => Some(Scheme::Ecdsa(digest_of(digest)?)),
         _ => None,
     }
 }
@@ -174,6 +196,9 @@ fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<Zeroizing<Vec<u
 /// What `info` reports about the agent's key.
 pub struct Info {
     pub algorithm: KeyAlgorithm,
+    /// The key's DER SubjectPublicKeyInfo.
+    pub public_key: Vec<u8>,
+    /// Empty for a key with no certificate.
     pub chain: Vec<Certificate>,
     /// When its login ends, in seconds since 1970; then it's empty again.
     pub expires_at: Option<u64>,
@@ -280,10 +305,14 @@ fn answer(
             let Some(h) = held else {
                 return (vec![EMPTY], false);
             };
+            // OK, key type, login end, idle end, public key, certificates.
             let mut out = vec![OK, algorithm_code(h.key.key_algorithm())];
             out.extend_from_slice(&h.expires_at.unwrap_or(0).to_be_bytes());
             let idle_until = last_used.load(Ordering::Relaxed) + idle.as_secs();
             out.extend_from_slice(&idle_until.to_be_bytes());
+            let public = h.key.public_key();
+            out.extend_from_slice(&(public.len() as u32).to_be_bytes());
+            out.extend_from_slice(public);
             out.extend_from_slice(&(h.chain.len() as u16).to_be_bytes());
             for der in &h.chain {
                 out.extend_from_slice(&(der.len() as u32).to_be_bytes());
@@ -291,14 +320,14 @@ fn answer(
             }
             (out, false)
         }
-        Some((&OP_SIGN, [alg, digest @ ..])) => {
+        Some((&OP_SIGN, [kind, digest, message @ ..])) => {
             let Some(h) = held else {
                 return (vec![EMPTY], false);
             };
-            let Some(alg) = digest_of(*alg) else {
-                return (failed("unknown digest algorithm"), false);
+            let Some(scheme) = scheme_of(*kind, *digest) else {
+                return (failed("unknown signature scheme"), false);
             };
-            match h.key.sign_digest(alg, digest) {
+            match h.key.sign(scheme, message) {
                 Ok(signature) => {
                     let mut out = vec![OK];
                     out.extend_from_slice(&signature);
@@ -390,17 +419,25 @@ fn parse_info(reply: &[u8]) -> Option<Info> {
     let algorithm = algorithm_of(alg)?;
     let expires_at = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
     let idle_until = u64::from_be_bytes(rest.get(8..16)?.try_into().ok()?);
-    let count = u16::from_be_bytes(rest.get(16..18)?.try_into().ok()?);
-    let mut at = 18;
+    let public_len = u32::from_be_bytes(rest.get(16..20)?.try_into().ok()?) as usize;
+    let mut at: usize = 20;
+    let public_key = rest.get(at..at.checked_add(public_len)?)?.to_vec();
+    at += public_len;
+    if KeyAlgorithm::of_spki(&public_key) != Some(algorithm) {
+        return None;
+    }
+    let count = u16::from_be_bytes(rest.get(at..at + 2)?.try_into().ok()?);
+    at += 2;
     let mut chain = Vec::new();
     for _ in 0..count {
         let len = u32::from_be_bytes(rest.get(at..at + 4)?.try_into().ok()?) as usize;
         at += 4;
-        chain.push(Certificate::from_der(rest.get(at..at + len)?).ok()?);
+        chain.push(Certificate::from_der(rest.get(at..at.checked_add(len)?)?).ok()?);
         at += len;
     }
-    (at == rest.len() && !chain.is_empty()).then_some(Info {
+    (at == rest.len()).then_some(Info {
         algorithm,
+        public_key,
         chain,
         expires_at: (expires_at != 0).then_some(expires_at),
         idle_until,
@@ -445,6 +482,7 @@ pub fn stop(path: &Path, profile: &str) -> Result<bool, String> {
 pub struct AgentKey {
     stream: RefCell<UnixStream>,
     algorithm: KeyAlgorithm,
+    public: Vec<u8>,
     chain: Vec<Certificate>,
 }
 
@@ -460,23 +498,42 @@ impl AgentKey {
         Ok(Some(Self {
             stream: RefCell::new(stream),
             algorithm: info.algorithm,
+            public: info.public_key,
             chain: info.chain,
         }))
     }
 }
 
 impl KeySource for AgentKey {
-    fn certificates(&self) -> &[Certificate] {
-        &self.chain
+    fn public_key(&self) -> &[u8] {
+        &self.public
     }
 
     fn key_algorithm(&self) -> KeyAlgorithm {
         self.algorithm
     }
 
-    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut request = vec![OP_SIGN, digest_code(algorithm)];
-        request.extend_from_slice(digest);
+    fn certificates(&self) -> &[Certificate] {
+        &self.chain
+    }
+
+    fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
+        if !scheme.fits(self.algorithm) {
+            return Err(scheme.unfit(self.algorithm));
+        }
+        let code = scheme_code(scheme).ok_or_else(|| {
+            Error::Provider(format!("the agent can't be asked for {scheme} signatures"))
+        })?;
+        let mut request = vec![OP_SIGN];
+        request.extend_from_slice(&code);
+        request.extend_from_slice(message);
+        // The frame's length is checked when it's read; refuse here what
+        // the agent would refuse.
+        if request.len() > MAX_FRAME {
+            return Err(Error::Provider(
+                "the message is too long to sign through the agent".into(),
+            ));
+        }
         match call(&mut self.stream.borrow_mut(), &request) {
             Ok(Reply::Ok(signature)) => Ok(signature),
             Ok(Reply::Empty) => Err(Error::Provider(
@@ -559,6 +616,72 @@ mod tests {
         for bad in ["", "0", "5d", "m", "-1m"] {
             assert!(parse_duration(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn schemes_round_trip() {
+        for d in [
+            DigestAlgorithm::Sha256,
+            DigestAlgorithm::Sha384,
+            DigestAlgorithm::Sha512,
+        ] {
+            for scheme in [Scheme::RsaPkcs1v15(d), Scheme::Ecdsa(d)] {
+                let [kind, digest] = scheme_code(scheme).unwrap();
+                assert_eq!(scheme_of(kind, digest), Some(scheme));
+            }
+        }
+        assert_eq!(scheme_of(9, 1), None);
+        assert_eq!(scheme_of(1, 9), None);
+    }
+
+    /// An INFO reply as the agent writes it.
+    fn info_reply(algorithm: u8, public: &[u8], chain: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![algorithm];
+        out.extend_from_slice(&5u64.to_be_bytes());
+        out.extend_from_slice(&7u64.to_be_bytes());
+        out.extend_from_slice(&(public.len() as u32).to_be_bytes());
+        out.extend_from_slice(public);
+        out.extend_from_slice(&(chain.len() as u16).to_be_bytes());
+        for der in chain {
+            out.extend_from_slice(&(der.len() as u32).to_be_bytes());
+            out.extend_from_slice(der);
+        }
+        out
+    }
+
+    #[test]
+    fn info_with_and_without_certificates() {
+        use x509_cert::der::DecodePem;
+        let pem = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../endorse-core/tests/fixtures/leaf.pem"
+        ))
+        .unwrap();
+        let cert = Certificate::from_pem(pem).unwrap();
+        let spki = cert
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()
+            .unwrap();
+        let der = cert.to_der().unwrap();
+
+        let info = parse_info(&info_reply(1, &spki, std::slice::from_ref(&der))).unwrap();
+        assert_eq!(info.algorithm, KeyAlgorithm::Rsa);
+        assert_eq!(info.public_key, spki);
+        assert_eq!(info.chain, [cert]);
+        assert_eq!((info.expires_at, info.idle_until), (Some(5), 7));
+
+        let info = parse_info(&info_reply(1, &spki, &[])).unwrap();
+        assert!(info.chain.is_empty());
+        assert_eq!(info.public_key, spki);
+
+        // A public key of another type, a short or a long reply.
+        assert!(parse_info(&info_reply(2, &spki, &[])).is_none());
+        let reply = info_reply(1, &spki, &[der]);
+        assert!(parse_info(&reply[..reply.len() - 1]).is_none());
+        let mut long = reply.clone();
+        long.push(0);
+        assert!(parse_info(&long).is_none());
     }
 
     #[test]

@@ -28,7 +28,8 @@ use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use crate::asn1::{OCTET_STRING, algorithm, sequence, tlv};
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
+use crate::backend::{CryptoBackend, RustCrypto};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 
 /// Which token to use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -242,16 +243,14 @@ pub(crate) fn build_chain(
     leaf: Certificate,
     token_certs: &[CertEntry],
     extra: &[Certificate],
-) -> Result<Vec<Certificate>, Error> {
+) -> Vec<Certificate> {
     let mut all = vec![leaf];
     for c in token_certs.iter().map(|c| &c.cert).chain(extra) {
         if !all.contains(c) {
             all.push(c.clone());
         }
     }
-    let chain = crate::chain::order_chain(all, 0);
-    crate::chain::check_code_signing(&chain[0])?;
-    Ok(chain)
+    crate::chain::order_chain(all, 0)
 }
 
 /// DigestInfo for PKCS#1 v1.5, which `CKM_RSA_PKCS` signs as given.
@@ -299,6 +298,8 @@ pub struct Pkcs11Key {
     session: Mutex<Option<Session>>,
     key: ObjectHandle,
     algorithm: KeyAlgorithm,
+    /// The signing certificate's DER SubjectPublicKeyInfo.
+    public: Vec<u8>,
     chain: Vec<Certificate>,
     /// The key wants the PIN for every signature. Set from the token's
     /// CKA_ALWAYS_AUTHENTICATE, or once a signature is refused for want of
@@ -499,13 +500,19 @@ impl Pkcs11Key {
 
         let index = choose_key(&keys, &certs, &options.key)?;
         let leaf = find_certificate(&keys[index], &certs, &options.extra_certificates)?;
-        let chain = build_chain(leaf, &certs, &options.extra_certificates)?;
+        let public = leaf
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()
+            .map_err(|e| key_err(format!("encoding the certificate's public key: {e}")))?;
+        let chain = build_chain(leaf, &certs, &options.extra_certificates);
         let algorithm = keys[index].algorithm.expect("checked by choose_key");
         Ok(Self {
             module,
             session: Mutex::new(Some(session)),
             key: key_handles[index],
             algorithm,
+            public,
             chain,
             always_authenticate: AtomicBool::new(always[index]),
             pin,
@@ -528,21 +535,26 @@ impl Drop for Pkcs11Key {
 }
 
 impl KeySource for Pkcs11Key {
-    fn certificates(&self) -> &[Certificate] {
-        &self.chain
+    fn public_key(&self) -> &[u8] {
+        &self.public
     }
 
     fn key_algorithm(&self) -> KeyAlgorithm {
         self.algorithm
     }
 
-    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error> {
-        if digest.len() != algorithm.output_len() {
-            return Err(Error::DigestLength {
-                expected: algorithm.output_len(),
-                actual: digest.len(),
-            });
+    fn certificates(&self) -> &[Certificate] {
+        &self.chain
+    }
+
+    fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
+        if !scheme.fits(self.algorithm) {
+            return Err(scheme.unfit(self.algorithm));
         }
+        let (Scheme::RsaPkcs1v15(algorithm) | Scheme::Ecdsa(algorithm)) = scheme;
+        // The token signs the digest, hashed here.
+        let digest = RustCrypto::digest(algorithm, message);
+        let digest = digest.as_bytes();
         // RSA signs a DigestInfo; ECDSA signs the bare digest.
         let (mechanism, data) = match self.algorithm {
             KeyAlgorithm::Rsa => (Mechanism::RsaPkcs, digest_info(algorithm, digest)?),
@@ -756,23 +768,22 @@ mod tests {
     }
 
     #[test]
-    fn chain_is_ordered_and_checked() {
+    fn chain_is_ordered() {
         let chain = build_chain(
             cert("leaf.pem"),
             &[],
             &[cert("root.pem"), cert("intermediate.pem")],
-        )
-        .unwrap();
+        );
         assert_eq!(
             chain.len(),
             2,
             "leaf and intermediate; the root is left out"
         );
         assert_eq!(chain[1], cert("intermediate.pem"));
-        assert!(
-            build_chain(cert("tls.pem"), &[], &[]).is_err(),
-            "not for code signing"
-        );
+        // What the certificate may be used for is Authenticode's check.
+        let tls = build_chain(cert("tls.pem"), &[], &[]);
+        assert_eq!(tls, [cert("tls.pem")]);
+        assert!(crate::authenticode::check_certificate(&tls[0]).is_err());
     }
 
     #[test]

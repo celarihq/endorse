@@ -18,7 +18,7 @@ use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{AuthorityInfoAccessSyntax, BasicConstraints};
 
 use crate::backend::CryptoBackend;
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 
 /// id-ad-caIssuers: where the issuer's certificate can be downloaded.
 const CA_ISSUERS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.2");
@@ -129,16 +129,20 @@ impl WithChain {
 }
 
 impl KeySource for WithChain {
-    fn certificates(&self) -> &[Certificate] {
-        &self.chain
+    fn public_key(&self) -> &[u8] {
+        self.key.public_key()
     }
 
     fn key_algorithm(&self) -> KeyAlgorithm {
         self.key.key_algorithm()
     }
 
-    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error> {
-        self.key.sign_digest(algorithm, digest)
+    fn certificates(&self) -> &[Certificate] {
+        &self.chain
+    }
+
+    fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
+        self.key.sign(scheme, message)
     }
 }
 

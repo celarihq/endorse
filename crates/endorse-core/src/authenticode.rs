@@ -1,10 +1,11 @@
 //! The Authenticode signature: a CMS (PKCS#7) SignedData whose content is a
 //! Microsoft SpcIndirectDataContent holding the file's digest.
 //!
-//! Only the hash of the signed attributes is handed to the key source, so a
-//! remote signer never sees the file.
+//! Only the signed attributes (which hold the file's digest) are handed to
+//! the key source, so a remote signer never sees the file.
 
-use der::Encode;
+use der::{Decode, Encode};
+use x509_cert::Certificate;
 
 use crate::asn1::{
     BIT_STRING, OCTET_STRING, algorithm, constructed, content_of, context, context_primitive, oid,
@@ -13,7 +14,7 @@ use crate::asn1::{
 use crate::asn1::{INTEGER, OID, Reader, SEQUENCE, SET, Tlv, parse_oid, read_single};
 use crate::backend::CryptoBackend;
 use crate::timestamp::{Stamp, Timestamper, counter_signature_attribute};
-use crate::{DigestAlgorithm, Error, KeySource, oids};
+use crate::{DigestAlgorithm, Error, KeySource, Scheme, oids};
 
 /// What the signature says about the signed content, shown by Windows in
 /// the UAC prompt and the file's properties.
@@ -69,9 +70,7 @@ pub fn sign<B: CryptoBackend>(
         });
     }
     let certs = key.certificates();
-    let leaf = certs
-        .first()
-        .ok_or_else(|| Error::Key("the key source has no certificate".into()))?;
+    let leaf = signing_certificate(key)?;
 
     let digest_alg = algorithm(digest_algorithm.oid())?;
     let indirect = indirect_data(subject, &digest_alg, file_digest)?;
@@ -83,7 +82,8 @@ pub fn sign<B: CryptoBackend>(
     // The signature covers the attributes encoded as a SET ...
     let attrs_set = set_of(attrs.clone());
     let attrs_digest = B::digest(digest_algorithm, &attrs_set);
-    let signature_value = key.sign_digest(digest_algorithm, attrs_digest.as_bytes())?;
+    let scheme = Scheme::for_key(key.key_algorithm(), digest_algorithm);
+    let signature_value = key.sign(scheme, &attrs_set)?;
 
     let spki = leaf.tbs_certificate().subject_public_key_info().to_der()?;
     B::verify(
@@ -158,6 +158,44 @@ pub fn sign<B: CryptoBackend>(
         signature_value,
         timestamp_server,
     })
+}
+
+/// The certificate `key` signs Authenticode with: it must have one, and
+/// that certificate must allow code signing. [`sign`] checks this itself;
+/// callers use it to refuse a key before anything else is done with it.
+pub fn signing_certificate(key: &dyn KeySource) -> Result<&Certificate, Error> {
+    let leaf = key.certificates().first().ok_or_else(|| {
+        Error::Key(
+            "Authenticode needs a signing certificate, and this key has none; give one with \
+             --cert, or `cert` in the profile"
+                .into(),
+        )
+    })?;
+    check_certificate(leaf)?;
+    Ok(leaf)
+}
+
+/// Refuses a signing certificate whose Extended Key Usage leaves out code
+/// signing. (No EKU at all means any use, as Windows treats it.)
+pub fn check_certificate(cert: &Certificate) -> Result<(), Error> {
+    let Some(exts) = cert.tbs_certificate().extensions() else {
+        return Ok(());
+    };
+    let Some(eku) = exts.iter().find(|e| e.extn_id == oids::EKU) else {
+        return Ok(());
+    };
+    let usages = Vec::<der::asn1::ObjectIdentifier>::from_der(eku.extn_value.as_bytes())
+        .map_err(|e| Error::Key(format!("reading the certificate's key usage: {e}")))?;
+    if usages
+        .iter()
+        .any(|u| *u == oids::EKU_CODE_SIGNING || *u == oids::EKU_ANY)
+    {
+        Ok(())
+    } else {
+        Err(Error::Key(
+            "the certificate isn't for code signing (its Extended Key Usage leaves it out)".into(),
+        ))
+    }
 }
 
 /// What an existing Authenticode signature says about the file.
@@ -430,6 +468,28 @@ fn signed_attributes(message_digest: &[u8], options: &SignOptions) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use der::DecodePem;
+
+    fn fixture_cert(name: &str) -> Certificate {
+        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        Certificate::from_pem(std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn tls_certificate_is_refused() {
+        let err = check_certificate(&fixture_cert("tls.pem")).unwrap_err();
+        assert!(err.to_string().contains("isn't for code signing"), "{err}");
+    }
+
+    #[test]
+    fn code_signing_certificate_is_accepted() {
+        check_certificate(&fixture_cert("leaf.pem")).unwrap();
+    }
+
+    #[test]
+    fn no_eku_means_any_use() {
+        check_certificate(&fixture_cert("root.pem")).unwrap();
+    }
 
     #[test]
     fn pe_image_data_matches_signtool() {

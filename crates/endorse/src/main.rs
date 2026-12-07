@@ -16,7 +16,7 @@ use endorse_config::{
 use endorse_core::DigestAlgorithm;
 use endorse_core::KeySource;
 use endorse_core::aia::{self, WithChain};
-use endorse_core::authenticode::SignOptions;
+use endorse_core::authenticode::{self, SignOptions};
 use endorse_core::azure::{AzureKey, AzureOptions, Credential};
 use endorse_core::backend::RustCrypto;
 use endorse_core::certum::{CertumKey, CertumOptions, Otp};
@@ -571,6 +571,7 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
             args.cert.as_deref(),
             password.as_deref().map(|p| p.as_str()),
         )?) as Box<dyn KeySource>;
+        check_signing_certificate(key.as_ref(), Some(key_path))?;
         profile_settings = None;
     } else {
         let config = load_config(cli)?.ok_or(
@@ -594,6 +595,13 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
             let login_code = || profile.login_code(&env).map_err(|e| e.to_string());
             open_provider(&resolved.provider, &login_code, cli.verbose)?.0
         };
+        // Errors name what they named when the key source made this check.
+        let origin = match &resolved.provider {
+            Provider::File { key, .. } => Some(key.as_path()),
+            Provider::Pkcs11 { module, .. } => Some(module.as_path()),
+            _ => None,
+        };
+        check_signing_certificate(key.as_ref(), origin)?;
         profile_settings = Some(resolved);
     }
     let key = if args.no_aia {
@@ -631,6 +639,19 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
         },
         timestamp,
     })
+}
+
+/// Refuses a key Authenticode can't sign with (no certificate, or one that
+/// isn't for code signing) as soon as it's open: before the timestamp
+/// preflight and before any file is touched. `origin` (the key file or
+/// PKCS#11 module) prefixes the error.
+fn check_signing_certificate(key: &dyn KeySource, origin: Option<&Path>) -> Result<(), String> {
+    authenticode::signing_certificate(key)
+        .map(|_| ())
+        .map_err(|e| match origin {
+            Some(path) => format!("{}: {e}", path.display()),
+            None => e.to_string(),
+        })
 }
 
 /// Adds intermediates from the signing certificate's AIA link when the key
@@ -711,6 +732,15 @@ fn agent_profile(cli: &Cli) -> Result<(Config, String), String> {
 
 fn subject(cert: &x509_cert::Certificate) -> String {
     cert.tbs_certificate().subject().to_string()
+}
+
+/// The agent's key, by its certificate's subject, or by its type when it
+/// has no certificate.
+fn describe_agent_key(info: &agent::Info) -> String {
+    match info.chain.first() {
+        Some(cert) => subject(cert),
+        None => format!("an {} key with no certificate", info.algorithm),
+    }
 }
 
 fn minutes_until(t: u64) -> u64 {
@@ -836,7 +866,7 @@ fn agent_start(cli: &Cli, args: &AgentStartArgs) -> Result<(), String> {
     if let Some(info) = agent::info(&path, &name)? {
         eprintln!(
             "the agent for profile \"{name}\" is already logged in: {}",
-            subject(&info.chain[0])
+            describe_agent_key(&info)
         );
         return Ok(());
     }
@@ -852,7 +882,7 @@ fn agent_start(cli: &Cli, args: &AgentStartArgs) -> Result<(), String> {
     let info = agent::info(&path, &name)?.ok_or("the agent's login didn't hold")?;
     eprintln!(
         "logged in through the agent for profile \"{name}\": {}",
-        subject(&info.chain[0])
+        describe_agent_key(&info)
     );
     match info.expires_at {
         Some(t) => eprintln!(
@@ -963,7 +993,10 @@ fn agent_status(cli: &Cli) -> Result<(), String> {
         );
         return Ok(());
     };
-    eprintln!("agent for profile \"{name}\": {}", subject(&info.chain[0]));
+    eprintln!(
+        "agent for profile \"{name}\": {}",
+        describe_agent_key(&info)
+    );
     eprintln!(
         "stops in {} min with nothing to sign{}",
         minutes_until(info.idle_until),

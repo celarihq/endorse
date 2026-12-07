@@ -9,7 +9,7 @@ use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
 use endorse_core::file_key::FileKey;
 use endorse_core::pe::{self, Checksum};
-use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
+use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 use x509_cert::Certificate;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -250,13 +250,16 @@ struct WrongKey {
 }
 
 impl KeySource for WrongKey {
-    fn certificates(&self) -> &[Certificate] {
-        self.inner.certificates()
+    fn public_key(&self) -> &[u8] {
+        self.inner.public_key()
     }
     fn key_algorithm(&self) -> KeyAlgorithm {
         KeyAlgorithm::Rsa
     }
-    fn sign_digest(&self, _: DigestAlgorithm, _: &[u8]) -> Result<Vec<u8>, Error> {
+    fn certificates(&self) -> &[Certificate] {
+        self.inner.certificates()
+    }
+    fn sign(&self, _: Scheme, _: &[u8]) -> Result<Vec<u8>, Error> {
         Ok(vec![0x42; 256])
     }
 }
@@ -279,6 +282,54 @@ fn a_bad_signature_leaves_the_file_alone() {
     assert!(matches!(err, Error::BadSignature(_)), "{err}");
     assert_eq!(fs::read(&p).unwrap(), before);
     assert_eq!(dir.entries(), ["app.exe"], "no temporary files left");
+}
+
+/// Signs a fresh copy of the test executable with `key`, and checks that a
+/// failure leaves it alone.
+fn sign_copy(dir: &Scratch, key: &dyn KeySource) -> Result<(), Error> {
+    let p = dir.path("app.exe");
+    fs::copy(fixture("tiny-x86_64.exe"), &p).unwrap();
+    let before = fs::read(&p).unwrap();
+    let result = pe::sign_file::<RustCrypto>(
+        &p,
+        &p,
+        DigestAlgorithm::Sha256,
+        key,
+        &SignOptions::default(),
+        None,
+    )
+    .map(|_| ());
+    if result.is_err() {
+        assert_eq!(fs::read(&p).unwrap(), before);
+    }
+    assert_eq!(dir.entries(), ["app.exe"], "no temporary files left");
+    result
+}
+
+#[test]
+fn a_key_without_a_certificate_is_refused() {
+    let dir = Scratch::new("nocert");
+    let key = FileKey::from_pem(&fs::read_to_string(fixture("leaf.key")).unwrap(), "").unwrap();
+    assert!(key.certificates().is_empty());
+    let err = sign_copy(&dir, &key).unwrap_err();
+    assert!(matches!(err, Error::Key(_)), "{err}");
+    let err = err.to_string();
+    assert!(
+        err.contains("Authenticode needs a signing certificate") && err.contains("--cert"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_tls_certificate_is_refused() {
+    let dir = Scratch::new("tlscert");
+    let key = FileKey::from_pem(
+        &fs::read_to_string(fixture("tls.key")).unwrap(),
+        &fs::read_to_string(fixture("tls.pem")).unwrap(),
+    )
+    .unwrap();
+    let err = sign_copy(&dir, &key).unwrap_err();
+    assert!(err.to_string().contains("isn't for code signing"), "{err}");
 }
 
 #[test]

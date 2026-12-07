@@ -22,7 +22,7 @@ use der::{DecodePem, Encode};
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
 use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector};
-use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, pe};
+use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme, pe};
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
@@ -255,6 +255,11 @@ fn signs_the_same_bytes_as_the_pem_key() {
         2,
         "leaf from the token, intermediate from extra"
     );
+    assert_eq!(key.public_key(), test_key().public_key());
+    let err = key
+        .sign(Scheme::Ecdsa(DigestAlgorithm::Sha256), b"message")
+        .unwrap_err();
+    assert!(matches!(err, Error::Key(_)), "{err}");
 
     let from_token = sign(&token.dir, "token.exe", &key);
     let from_pem = sign(&token.dir, "pem.exe", &test_key());

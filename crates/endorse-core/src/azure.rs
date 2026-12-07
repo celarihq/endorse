@@ -24,8 +24,9 @@ use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use crate::asn1::{self, Reader};
+use crate::backend::{CryptoBackend, RustCrypto};
 use crate::web::{Method, Request, Response, Web, form_encode};
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 
 /// Microsoft Entra ID's public cloud login host.
 pub const AUTHORITY: &str = "https://login.microsoftonline.com";
@@ -102,6 +103,8 @@ pub struct AzureKey<W> {
     expires_at: u64,
     /// `https://<endpoint>/codesigningaccounts/<account>/certificateprofiles/<profile>`
     profile_url: String,
+    /// The signing certificate's DER SubjectPublicKeyInfo.
+    public: Vec<u8>,
     chain: Vec<Certificate>,
     sleep: fn(Duration),
 }
@@ -166,10 +169,11 @@ impl<W: Web> AzureKey<W> {
             profile_url: format!(
                 "{endpoint}/codesigningaccounts/{account}/certificateprofiles/{profile}"
             ),
+            public: Vec::new(),
             chain: Vec::new(),
             sleep,
         };
-        key.chain = key.fetch_chain()?;
+        (key.chain, key.public) = key.fetch_chain()?;
         Ok(key)
     }
 
@@ -205,7 +209,9 @@ impl<W: Web> AzureKey<W> {
         }
     }
 
-    fn fetch_chain(&self) -> Result<Vec<Certificate>, Error> {
+    /// The chain, signing certificate first, and that certificate's DER
+    /// SubjectPublicKeyInfo.
+    fn fetch_chain(&self) -> Result<(Vec<Certificate>, Vec<u8>), Error> {
         let url = format!(
             "{}/sign/certchain?api-version={API_VERSION}",
             self.profile_url
@@ -231,8 +237,7 @@ impl<W: Web> AzureKey<W> {
                 "the certificate's key isn't RSA; endorse only signs with RSA keys here",
             ));
         }
-        crate::chain::check_code_signing(&chain[0])?;
-        Ok(chain)
+        Ok((chain, spki))
     }
 
     /// Polls the operation until it ends; its `result` on success.
@@ -282,22 +287,26 @@ impl<W: Web> AzureKey<W> {
 }
 
 impl<W: Web> KeySource for AzureKey<W> {
-    fn certificates(&self) -> &[Certificate] {
-        &self.chain
+    fn public_key(&self) -> &[u8] {
+        &self.public
     }
 
     fn key_algorithm(&self) -> KeyAlgorithm {
         KeyAlgorithm::Rsa
     }
 
-    /// The service signs the digest with PKCS#1 v1.5 (RS256 and so on).
-    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error> {
-        if digest.len() != algorithm.output_len() {
-            return Err(Error::DigestLength {
-                expected: algorithm.output_len(),
-                actual: digest.len(),
-            });
-        }
+    fn certificates(&self) -> &[Certificate] {
+        &self.chain
+    }
+
+    /// The message is hashed here; the service signs the digest with
+    /// PKCS#1 v1.5 (RS256 and so on).
+    fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let Scheme::RsaPkcs1v15(algorithm) = scheme else {
+            return Err(scheme.unfit(KeyAlgorithm::Rsa));
+        };
+        let digest = RustCrypto::digest(algorithm, message);
+        let digest = digest.as_bytes();
         let name = match algorithm {
             DigestAlgorithm::Sha256 => "RS256",
             DigestAlgorithm::Sha384 => "RS384",

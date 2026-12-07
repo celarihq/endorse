@@ -222,7 +222,7 @@ endorse agent status       # what it holds, and when it stops
 endorse agent stop
 ```
 
-The first `endorse sign` with the profile starts an agent if none is running. Finding it empty, that run gathers the profile's inputs (at its terminal, or from the environment or `--input`) and hands them to the agent, which opens the key and keeps it; this is the only login. Later runs send hashes to the agent and get signatures back, each checked against the certificate as usual. Runs that arrive while it's logging in wait, and don't log in themselves.
+The first `endorse sign` with the profile starts an agent if none is running. Finding it empty, that run gathers the profile's inputs (at its terminal, or from the environment or `--input`) and hands them to the agent, which opens the key and keeps it; this is the only login. Later runs send what's to be signed (the signature's attributes, which hold the file's hash, never the file) to the agent and get signatures back, each checked against the certificate as usual. Runs that arrive while it's logging in wait, and don't log in themselves.
 
 `endorse agent start` logs in through the agent ahead of time, which suits tools that hide prompts, such as Velopack: run it at a terminal before the build. The agent stops on `endorse agent stop` or after 15 minutes with nothing to do (`agent start --idle 30s`, `2h`, …; an agent `sign` starts uses 15 minutes). When a Certum or Azure login ends, the agent holds nothing again and the next run logs in through it. Nothing is written to disk.
 

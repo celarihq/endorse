@@ -26,10 +26,11 @@ use serde_json::Value;
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
+use crate::backend::{CryptoBackend, RustCrypto};
 use crate::totp::Totp;
 use crate::web::form_encode;
 pub use crate::web::{Method, Request, Response, Web};
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 
 /// Certum's SimplySign service.
 pub const ENDPOINT: &str = "https://cloudsign.webnotarius.pl";
@@ -94,6 +95,8 @@ pub struct CertumKey<W> {
     /// The certificate exactly as Certum sent it; signature requests must
     /// send it back unchanged.
     certificate: Vec<u8>,
+    /// The certificate's DER SubjectPublicKeyInfo.
+    public: Vec<u8>,
     chain: Vec<Certificate>,
 }
 
@@ -158,13 +161,12 @@ impl<W: Web> CertumKey<W> {
             }
         };
         let leaf = parse_certificate(&certificate)?;
-        let algorithm = KeyAlgorithm::of_spki(
-            &leaf
-                .tbs_certificate()
-                .subject_public_key_info()
-                .to_der()
-                .map_err(|e| provider_err(format!("reading the certificate's key: {e}")))?,
-        );
+        let public = leaf
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()
+            .map_err(|e| provider_err(format!("reading the certificate's key: {e}")))?;
+        let algorithm = KeyAlgorithm::of_spki(&public);
         if algorithm != Some(KeyAlgorithm::Rsa) {
             return Err(provider_err(
                 "the certificate's key isn't RSA; endorse only signs with RSA Certum keys so far",
@@ -177,12 +179,12 @@ impl<W: Web> CertumKey<W> {
             }
         }
         let chain = crate::chain::order_chain(all, 0);
-        crate::chain::check_code_signing(&chain[0])?;
         Ok(Self {
             session,
             resumed: was_resumed,
             card,
             certificate,
+            public,
             chain,
         })
     }
@@ -220,24 +222,26 @@ fn login_code(otp: &Otp<'_>) -> Result<Zeroizing<String>, Error> {
 }
 
 impl<W: Web> KeySource for CertumKey<W> {
-    fn certificates(&self) -> &[Certificate] {
-        &self.chain
+    fn public_key(&self) -> &[u8] {
+        &self.public
     }
 
     fn key_algorithm(&self) -> KeyAlgorithm {
         KeyAlgorithm::Rsa
     }
 
-    /// Certum signs the bare digest with PKCS#1 v1.5, adding the
-    /// DigestInfo itself.
-    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error> {
-        if digest.len() != algorithm.output_len() {
-            return Err(Error::DigestLength {
-                expected: algorithm.output_len(),
-                actual: digest.len(),
-            });
-        }
-        let digest_hex = hex(digest);
+    fn certificates(&self) -> &[Certificate] {
+        &self.chain
+    }
+
+    /// The message is hashed here; Certum signs the bare digest with
+    /// PKCS#1 v1.5, adding the DigestInfo itself.
+    fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let Scheme::RsaPkcs1v15(algorithm) = scheme else {
+            return Err(scheme.unfit(KeyAlgorithm::Rsa));
+        };
+        let digest = RustCrypto::digest(algorithm, message);
+        let digest_hex = hex(digest.as_bytes());
         let digest_type = match algorithm {
             DigestAlgorithm::Sha256 => "SHA256",
             DigestAlgorithm::Sha384 => "SHA384",

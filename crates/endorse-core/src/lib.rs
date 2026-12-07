@@ -1,7 +1,8 @@
 //! Core of endorse: where signing keys come from, and building signatures
 //! with them.
 //!
-//! A [`KeySource`] hands out a certificate chain and signs digests. Files,
+//! A [`KeySource`] hands out a public key, any certificate chain, and signs
+//! small messages under a [`Scheme`]. Files,
 //! PKCS#11 modules, CNG and cloud services such as Certum SimplySign each
 //! implement it, so the file formats never need to know where the key lives.
 //! Hashing and signature checks go through a [`backend::CryptoBackend`].
@@ -202,16 +203,93 @@ impl KeyAlgorithm {
     }
 }
 
-/// A signing key and its certificate chain.
+/// How a signature is made over a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Scheme {
+    /// RSA PKCS#1 v1.5 over the message's digest.
+    RsaPkcs1v15(DigestAlgorithm),
+    /// ECDSA over the message's digest, on the key's curve; the signature is
+    /// DER-encoded.
+    Ecdsa(DigestAlgorithm),
+}
+
+impl Scheme {
+    /// The scheme CMS signatures use for a key of this type.
+    pub fn for_key(key: KeyAlgorithm, digest: DigestAlgorithm) -> Self {
+        match key {
+            KeyAlgorithm::Rsa => Self::RsaPkcs1v15(digest),
+            KeyAlgorithm::EcP256 | KeyAlgorithm::EcP384 => Self::Ecdsa(digest),
+        }
+    }
+
+    /// The digest the message is hashed with, if the scheme hashes it first.
+    pub fn digest(self) -> Option<DigestAlgorithm> {
+        match self {
+            Self::RsaPkcs1v15(d) | Self::Ecdsa(d) => Some(d),
+        }
+    }
+
+    /// Whether a key of this type can sign with the scheme.
+    pub fn fits(self, key: KeyAlgorithm) -> bool {
+        match self {
+            Self::RsaPkcs1v15(_) => key == KeyAlgorithm::Rsa,
+            Self::Ecdsa(_) => matches!(key, KeyAlgorithm::EcP256 | KeyAlgorithm::EcP384),
+        }
+    }
+
+    /// The error a key source gives for a scheme its key can't sign with.
+    pub fn unfit(self, key: KeyAlgorithm) -> Error {
+        Error::Key(format!("an {key} key can't sign with {self}"))
+    }
+}
+
+impl std::fmt::Display for Scheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RsaPkcs1v15(d) => write!(f, "RSA PKCS#1 v1.5 over {d}"),
+            Self::Ecdsa(d) => write!(f, "ECDSA over {d}"),
+        }
+    }
+}
+
+impl std::fmt::Display for KeyAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Rsa => "RSA",
+            Self::EcP256 => "ECDSA P-256",
+            Self::EcP384 => "ECDSA P-384",
+        })
+    }
+}
+
+impl std::fmt::Display for DigestAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Sha256 => "SHA-256",
+            Self::Sha384 => "SHA-384",
+            Self::Sha512 => "SHA-512",
+        })
+    }
+}
+
+/// A signing key: its public key, the certificates that go with it (if
+/// any), and signatures over small messages.
 pub trait KeySource {
-    /// The signing certificate first, then intermediates in order. The root
-    /// is left out.
-    fn certificates(&self) -> &[Certificate];
+    /// The key's DER-encoded SubjectPublicKeyInfo.
+    fn public_key(&self) -> &[u8];
 
     fn key_algorithm(&self) -> KeyAlgorithm;
 
-    /// Signs a precomputed digest. RSA keys return a PKCS#1 v1.5 signature.
-    fn sign_digest(&self, algorithm: DigestAlgorithm, digest: &[u8]) -> Result<Vec<u8>, Error>;
+    /// The signing certificate first, then intermediates in order. The root
+    /// is left out. Empty for a key with no certificate.
+    fn certificates(&self) -> &[Certificate];
+
+    /// Signs `message` (the bytes the signature covers, not their digest)
+    /// under `scheme`. Messages are small (signed attributes, a prehash); a
+    /// source that can only sign digests hashes it itself. A scheme that
+    /// doesn't fit the key (see [`Scheme::fits`]) is refused.
+    fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error>;
 }
 
 /// Object identifiers used across the crate.
@@ -240,12 +318,8 @@ pub(crate) mod oids {
     pub const TST_INFO: Oid = Oid::new_unwrap("1.2.840.113549.1.9.16.1.4");
     pub const RFC3161_COUNTER_SIGNATURE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.3.3.1");
 
-    // Used by the file key, which needs the rustcrypto feature.
-    #[cfg_attr(not(feature = "rustcrypto"), allow(dead_code))]
     pub const EKU: Oid = Oid::new_unwrap("2.5.29.37");
-    #[cfg_attr(not(feature = "rustcrypto"), allow(dead_code))]
     pub const EKU_CODE_SIGNING: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.3.3");
-    #[cfg_attr(not(feature = "rustcrypto"), allow(dead_code))]
     pub const EKU_ANY: Oid = Oid::new_unwrap("2.5.29.37.0");
 }
 
@@ -271,5 +345,32 @@ mod tests {
             Some(DigestAlgorithm::Sha512)
         );
         assert_eq!(DigestAlgorithm::from_name("md5"), None);
+    }
+
+    #[test]
+    fn schemes_for_keys() {
+        let d = DigestAlgorithm::Sha384;
+        assert_eq!(
+            Scheme::for_key(KeyAlgorithm::Rsa, d),
+            Scheme::RsaPkcs1v15(d)
+        );
+        assert_eq!(Scheme::for_key(KeyAlgorithm::EcP256, d), Scheme::Ecdsa(d));
+        assert_eq!(Scheme::for_key(KeyAlgorithm::EcP384, d), Scheme::Ecdsa(d));
+        for key in [
+            KeyAlgorithm::Rsa,
+            KeyAlgorithm::EcP256,
+            KeyAlgorithm::EcP384,
+        ] {
+            let scheme = Scheme::for_key(key, d);
+            assert!(scheme.fits(key), "{scheme:?} for {key:?}");
+            assert_eq!(scheme.digest(), Some(d));
+        }
+        assert!(!Scheme::RsaPkcs1v15(d).fits(KeyAlgorithm::EcP256));
+        assert!(!Scheme::RsaPkcs1v15(d).fits(KeyAlgorithm::EcP384));
+        assert!(!Scheme::Ecdsa(d).fits(KeyAlgorithm::Rsa));
+        assert_eq!(
+            Scheme::Ecdsa(d).unfit(KeyAlgorithm::Rsa).to_string(),
+            Error::Key("an RSA key can't sign with ECDSA over SHA-384".into()).to_string()
+        );
     }
 }

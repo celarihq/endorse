@@ -33,6 +33,25 @@ pub fn test_key() -> FileKey {
     .unwrap()
 }
 
+/// What a remote signer holding the test key returns for a digest: an RSA
+/// PKCS#1 v1.5 signature over it, made here with the `rsa` crate directly.
+pub fn sign_digest_with_test_key(
+    algorithm: endorse_core::DigestAlgorithm,
+    digest: &[u8],
+) -> Vec<u8> {
+    use endorse_core::DigestAlgorithm;
+    let key =
+        rsa::PrivateKey::from_pkcs8_pem(&fs::read_to_string(fixture("leaf.key")).unwrap()).unwrap();
+    match algorithm {
+        DigestAlgorithm::Sha256 => SigningKey::<sha2::Sha256>::new(key).sign_prehash(digest),
+        DigestAlgorithm::Sha384 => SigningKey::<sha2::Sha384>::new(key).sign_prehash(digest),
+        DigestAlgorithm::Sha512 => SigningKey::<sha2::Sha512>::new(key).sign_prehash(digest),
+        other => panic!("unexpected digest {other:?}"),
+    }
+    .unwrap()
+    .to_vec()
+}
+
 /// A scratch folder per test, removed at the end.
 pub struct Scratch(pub PathBuf);
 

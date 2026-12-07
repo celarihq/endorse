@@ -11,14 +11,14 @@ use std::fs;
 use std::time::Duration;
 
 use base64ct::{Base64, Encoding};
-use common::{Scratch, fixture, test_key};
+use common::{Scratch, fixture, sign_digest_with_test_key, test_key};
 use der::Encode;
 use endorse_core::asn1::{self, constructed, context, sequence, small_integer};
 use endorse_core::authenticode::SignOptions;
 use endorse_core::azure::{AzureKey, AzureOptions, Credential};
 use endorse_core::backend::RustCrypto;
 use endorse_core::web::{Method, Request, Response, Web};
-use endorse_core::{DigestAlgorithm, Error, KeySource, pe};
+use endorse_core::{DigestAlgorithm, Error, KeySource, Scheme, pe};
 use serde_json::{Value, json};
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
@@ -247,7 +247,7 @@ impl Fake {
             other => panic!("unexpected algorithm {other}"),
         };
         let digest = Base64::decode_vec(body["digest"].as_str().unwrap()).unwrap();
-        let signature = test_key().sign_digest(alg, &digest).unwrap();
+        let signature = sign_digest_with_test_key(alg, &digest);
         let mut ops = self.operations.borrow_mut();
         ops.push(signature);
         json_response(
@@ -404,12 +404,20 @@ fn signs_the_same_bytes_as_the_pem_key() {
     assert!(through_azure == from_pem, "the signed files differ");
 
     for alg in [DigestAlgorithm::Sha384, DigestAlgorithm::Sha512] {
-        let digest = vec![7u8; alg.output_len()];
+        let scheme = Scheme::RsaPkcs1v15(alg);
+        let message = vec![7u8; alg.output_len()];
         assert_eq!(
-            key.sign_digest(alg, &digest).unwrap(),
-            test_key().sign_digest(alg, &digest).unwrap()
+            key.sign(scheme, &message).unwrap(),
+            test_key().sign(scheme, &message).unwrap()
         );
     }
+    // The service's keys are RSA; nothing is sent for another scheme.
+    let sent = fake.log.borrow().len();
+    let err = key
+        .sign(Scheme::Ecdsa(DigestAlgorithm::Sha256), b"message")
+        .unwrap_err();
+    assert!(matches!(err, Error::Key(_)), "{err}");
+    assert_eq!(fake.log.borrow().len(), sent);
 
     // The secret went only to the token endpoint, the token only to the
     // signing service, and only digests were sent to be signed.
@@ -445,12 +453,11 @@ fn polls_until_the_operation_ends() {
     let fake = Fake::with(Fault::Slow(3));
     let key = open(&fake, &options()).unwrap();
     SLEPT.with(|s| s.set(Duration::ZERO));
-    let digest = [1u8; 32];
+    let scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+    let message = [1u8; 32];
     assert_eq!(
-        key.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
-        test_key()
-            .sign_digest(DigestAlgorithm::Sha256, &digest)
-            .unwrap()
+        key.sign(scheme, &message).unwrap(),
+        test_key().sign(scheme, &message).unwrap()
     );
     assert_eq!(fake.polls.get(), 4);
     // Half a second before the first poll, then the Retry-After of 1 s.
@@ -481,14 +488,12 @@ fn a_wrong_secret_gets_entras_reason_but_not_the_secret() {
 
 #[test]
 fn service_failures_are_explained() {
-    let digest = [1u8; 32];
+    let scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+    let message = [1u8; 32];
 
     let fake = Fake::with(Fault::Fails);
     let key = open(&fake, &options()).unwrap();
-    let err = key
-        .sign_digest(DigestAlgorithm::Sha256, &digest)
-        .unwrap_err()
-        .to_string();
+    let err = key.sign(scheme, &message).unwrap_err().to_string();
     assert!(
         err.contains("signing failed: SigningFailed: the HSM said no"),
         "{err}"
@@ -496,10 +501,7 @@ fn service_failures_are_explained() {
 
     let fake = Fake::with(Fault::Forbidden);
     let key = open(&fake, &options()).unwrap();
-    let err = key
-        .sign_digest(DigestAlgorithm::Sha256, &digest)
-        .unwrap_err()
-        .to_string();
+    let err = key.sign(scheme, &message).unwrap_err().to_string();
     assert!(
         err.contains("HTTP 403") && err.contains("Certificate Profile Signer"),
         "{err}"
@@ -516,7 +518,7 @@ fn a_renewed_certificate_mid_run_is_refused() {
     let fake = Fake::with(Fault::RolledOver);
     let key = open(&fake, &options()).unwrap();
     let err = key
-        .sign_digest(DigestAlgorithm::Sha256, &[1u8; 32])
+        .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), &[1u8; 32])
         .unwrap_err()
         .to_string();
     assert!(
@@ -535,12 +537,11 @@ fn signs_with_a_token_from_elsewhere() {
     };
     let key = open(&fake, &given).unwrap();
     assert_eq!(key.expires_at(), 2_000_000_000 - 120);
-    let digest = [1u8; 32];
+    let scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+    let message = [1u8; 32];
     assert_eq!(
-        key.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
-        test_key()
-            .sign_digest(DigestAlgorithm::Sha256, &digest)
-            .unwrap()
+        key.sign(scheme, &message).unwrap(),
+        test_key().sign(scheme, &message).unwrap()
     );
     // Entra isn't asked for anything.
     assert!(
@@ -576,12 +577,11 @@ fn github_options(request_token: &str) -> AzureOptions {
 fn signs_with_github_actions_oidc() {
     let fake = Fake::new();
     let key = open(&fake, &github_options(RUNNER_TOKEN)).unwrap();
-    let digest = [1u8; 32];
+    let scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+    let message = [1u8; 32];
     assert_eq!(
-        key.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
-        test_key()
-            .sign_digest(DigestAlgorithm::Sha256, &digest)
-            .unwrap()
+        key.sign(scheme, &message).unwrap(),
+        test_key().sign(scheme, &message).unwrap()
     );
     // The runner's token went only to GitHub, GitHub's token only to
     // Entra, and Entra's only to the signing service.

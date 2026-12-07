@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::time::Duration;
 
-use common::{Scratch, fixture, test_key};
+use common::{Scratch, fixture, sign_digest_with_test_key, test_key};
 use der::DecodePem;
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
@@ -19,7 +19,7 @@ use endorse_core::certum::{
     CertumKey, CertumOptions, Method, Otp, Request, Response, SavedSession, Web,
 };
 use endorse_core::totp::Totp;
-use endorse_core::{DigestAlgorithm, Error, KeySource, pe};
+use endorse_core::{DigestAlgorithm, Error, KeySource, Scheme, pe};
 use serde_json::{Value, json};
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
@@ -330,9 +330,7 @@ impl Fake {
                     "SHA512" => DigestAlgorithm::Sha512,
                     other => panic!("digest type {other}"),
                 };
-                let mut signature = test_key()
-                    .sign_digest(algorithm, &unhex(&digest_hex))
-                    .unwrap();
+                let mut signature = sign_digest_with_test_key(algorithm, &unhex(&digest_hex));
                 if self.fault == Fault::BadSignature {
                     signature[10] ^= 1;
                 }
@@ -412,12 +410,18 @@ fn signs_the_same_bytes_as_the_pem_key() {
 
     // Every digest algorithm reaches Certum by name.
     for alg in [DigestAlgorithm::Sha384, DigestAlgorithm::Sha512] {
-        let digest = vec![7u8; alg.output_len()];
+        let scheme = Scheme::RsaPkcs1v15(alg);
+        let message = vec![7u8; alg.output_len()];
         assert_eq!(
-            key.sign_digest(alg, &digest).unwrap(),
-            test_key().sign_digest(alg, &digest).unwrap()
+            key.sign(scheme, &message).unwrap(),
+            test_key().sign(scheme, &message).unwrap()
         );
     }
+    // Certum's keys are RSA.
+    let err = key
+        .sign(Scheme::Ecdsa(DigestAlgorithm::Sha256), b"message")
+        .unwrap_err();
+    assert!(matches!(err, Error::Key(_)), "{err}");
 
     // The bearer token only ever went to the card service, and nothing
     // left the endpoint.
@@ -501,7 +505,7 @@ fn task_failures_and_expiry_are_reported() {
     let fake = Fake::with(Fault::ExpiredForSigning);
     let key = open(&fake, &options(code())).unwrap();
     let err = key
-        .sign_digest(DigestAlgorithm::Sha256, &[0; 32])
+        .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), &[0; 32])
         .unwrap_err()
         .to_string();
     assert!(
@@ -607,12 +611,11 @@ fn a_saved_session_is_resumed_without_a_login() {
     assert!(key.resumed());
     assert_eq!(asked.get(), 0, "no code needed");
     assert_eq!(logins(&second), 0, "no login");
-    let digest = [9u8; 32];
+    let scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+    let message = [9u8; 32];
     assert_eq!(
-        key.sign_digest(DigestAlgorithm::Sha256, &digest).unwrap(),
-        test_key()
-            .sign_digest(DigestAlgorithm::Sha256, &digest)
-            .unwrap()
+        key.sign(scheme, &message).unwrap(),
+        test_key().sign(scheme, &message).unwrap()
     );
 }
 
