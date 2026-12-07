@@ -18,6 +18,18 @@
 //! prompt = "Password for signer.pfx"
 //! secret = true
 //! ```
+//!
+//! A project's file may be read in a job that holds signing credentials
+//! while the repository's content isn't trusted, so it mustn't be able to
+//! make endorse run a program or load code, send a credential to a server
+//! of its choosing, or write an environment variable into a signature or a
+//! timestamp request. It may not give an input a `command`, set `module`
+//! or `env`, set a Certum `endpoint` or an Azure `endpoint` that isn't
+//! Microsoft's service, or use placeholders in `description`, `url`,
+//! `trusted_comment` or `timestamp.urls`. Those belong in the user's own
+//! file ([`UserConfig`]). Every such rule is in one function,
+//! `check_project_file`, apart from the Azure endpoint, which is checked
+//! again once its placeholders are filled.
 
 mod model;
 mod template;
@@ -52,8 +64,13 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// A user's own file, outside any project: per-machine settings that
-/// override single settings of the same-named profile in every project,
-/// and the only place an input may name a `command`.
+/// override single settings of the same-named profile in every project.
+///
+/// It's the only place for what a project's file may not set: an input's
+/// `command`, a PKCS#11 `module` and its `env`, a Certum `endpoint`, an
+/// Azure `endpoint` other than Microsoft's service, and placeholders in
+/// `description`, `url`, `trusted_comment` and `timestamp.urls`. Nothing
+/// in it is restricted.
 ///
 /// ```toml
 /// [profiles.certum]
@@ -62,6 +79,9 @@ impl std::error::Error for Error {}
 /// [profiles.certum.inputs.seed]
 /// command = ["op", "read", "op://Private/Certum/seed"]
 /// secret = true
+///
+/// [profiles.yubikey]
+/// module.windows = "C:/Program Files/Yubico/Yubico PIV Tool/bin/libykcs11.dll"
 /// ```
 #[derive(Debug, Clone)]
 pub struct UserConfig {
@@ -134,29 +154,179 @@ fn merge(base: &mut toml::Table, over: &toml::Table) {
     }
 }
 
-/// Inputs in a project's file that name a command, which only a user's own
-/// file may do: a repository (or a pull request to it) mustn't be able to
-/// make endorse run programs.
-fn refuse_commands(table: &toml::Table, path: &Path) -> Result<(), Error> {
+/// What a project's file may not set, checked on the file as written,
+/// before a user's file is merged in. This is the whole trust boundary:
+/// reading a project's file must be safe in a job that holds signing
+/// credentials even when the repository's content isn't trusted (a pull
+/// request, say). So the file mustn't be able to make endorse run a program
+/// or load code, send a credential to a server of its choosing, or write an
+/// environment variable into a signature or a timestamp request. Everything
+/// refused here may be set in the user's own file, which `user` names.
+///
+/// An Azure `endpoint` with placeholders can't be checked until they're
+/// filled; [`Profile::resolve`] checks it then.
+fn check_project_file(table: &toml::Table, path: &Path, user: &str) -> Result<(), Error> {
     let Some(toml::Value::Table(profiles)) = table.get("profiles") else {
         return Ok(());
     };
     for (name, profile) in profiles {
-        let Some(toml::Value::Table(inputs)) = profile.get("inputs") else {
+        let Some(profile) = profile.as_table() else {
             continue;
         };
-        for (input, spec) in inputs {
-            if spec.get("command").is_some() {
-                return Err(Error(format!(
-                    "{}: profile \"{name}\": input \"{input}\" has a `command`; commands are only \
-                     allowed in your own file ({}), so a repository can't make endorse run programs",
-                    path.display(),
-                    user_file_hint(),
-                )));
+        let refuse = |msg: String| {
+            Err(Error(format!(
+                "{}: profile \"{name}\": {msg}",
+                path.display()
+            )))
+        };
+
+        // Nothing that runs programs.
+        if let Some(toml::Value::Table(inputs)) = profile.get("inputs") {
+            for (input, spec) in inputs {
+                if spec.get("command").is_some() {
+                    return refuse(format!(
+                        "input \"{input}\" has a `command`; commands are only allowed in your own \
+                         file ({user}), so a repository can't make endorse run programs"
+                    ));
+                }
             }
+        }
+
+        // Nothing that loads code. (This `env` is the PKCS#11 table; an
+        // input's `env` names a variable to read, and stays allowed.)
+        let what = match (profile.contains_key("module"), profile.contains_key("env")) {
+            (true, true) => Some("`module` and `env` are"),
+            (true, false) => Some("`module` is"),
+            (false, true) => Some("`env` is"),
+            (false, false) => None,
+        };
+        if let Some(what) = what {
+            return refuse(format!(
+                "{what} only allowed in your own file ({user}), under [profiles.{name}]: endorse \
+                 loads the PKCS#11 module into itself, so a repository mustn't be able to choose \
+                 it or its environment"
+            ));
+        }
+
+        // No credential sent to a server the repository chooses.
+        if let Some(endpoint) = profile.get("endpoint") {
+            match profile.get("provider").and_then(toml::Value::as_str) {
+                Some("certum") => return refuse(certum_endpoint_refused(user, name)),
+                Some("azure") => {
+                    if let Some(text) = endpoint.as_str().and_then(plain_text)
+                        && !is_azure_endpoint(&text)
+                    {
+                        return refuse(azure_endpoint_refused(&text, false, user, name));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // No environment copied into what leaves the machine.
+        for (setting, flag) in [
+            ("description", "--description"),
+            ("url", "--url"),
+            ("trusted_comment", "--trusted-comment"),
+        ] {
+            if let Some(placeholder) = profile
+                .get(setting)
+                .and_then(toml::Value::as_str)
+                .and_then(first_placeholder)
+            {
+                return refuse(format!(
+                    "`{setting}` uses {placeholder}; in a project's file it must be plain text, \
+                     because it's written into the signature and a repository could use it to \
+                     copy a value out. Pass {flag}, or set it in your own file ({user})"
+                ));
+            }
+        }
+        if let Some(toml::Value::Table(timestamp)) = profile.get("timestamp")
+            && let Some(toml::Value::Array(urls)) = timestamp.get("urls")
+            && let Some(placeholder) = urls
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .find_map(first_placeholder)
+        {
+            return refuse(format!(
+                "`timestamp.urls` uses {placeholder}; in a project's file it must be plain text, \
+                 because endorse connects to it and a repository could use it to copy a value \
+                 out. Pass --timestamp-url, or set it in your own file ({user})"
+            ));
         }
     }
     Ok(())
+}
+
+/// The first `${env.NAME}` or `${input.name}` in `value`, as written. A
+/// value that doesn't parse is left for [`Profile::check`] to report.
+fn first_placeholder(value: &str) -> Option<String> {
+    template::parse(value)
+        .ok()?
+        .into_iter()
+        .find_map(|part| match part {
+            Part::Text(_) => None,
+            Part::Input(name) => Some(format!("${{input.{name}}}")),
+            Part::Env(name) => Some(format!("${{env.{name}}}")),
+        })
+}
+
+/// `value` with `$$` made `$`, when it has no placeholders (and parses).
+fn plain_text(value: &str) -> Option<String> {
+    template::parse(value)
+        .ok()?
+        .into_iter()
+        .map(|part| match part {
+            Part::Text(t) => Some(t),
+            Part::Input(_) | Part::Env(_) => None,
+        })
+        .collect()
+}
+
+/// Whether `endpoint` is Azure Artifact Signing's own service,
+/// `https://REGION.codesigning.azure.net`: https, and a host under
+/// `.codesigning.azure.net` with no path, user or port.
+fn is_azure_endpoint(endpoint: &str) -> bool {
+    const SUFFIX: &str = ".codesigning.azure.net";
+    let endpoint = endpoint.trim().trim_end_matches('/');
+    let Some((scheme, host)) = endpoint.split_once("://") else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    scheme.eq_ignore_ascii_case("https")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"/?#@\\:".contains(&b))
+        && host.len() > SUFFIX.len()
+        && host.ends_with(SUFFIX)
+}
+
+fn certum_endpoint_refused(user: &str, profile: &str) -> String {
+    format!(
+        "`endpoint` is only allowed in your own file ({user}), under [profiles.{profile}]: the \
+         Certum login and its secrets are sent there, so a repository mustn't be able to choose it"
+    )
+}
+
+/// `written` is the setting as it is in the file. When `filled` (it has
+/// placeholders, and what they gave was refused), that value isn't shown:
+/// an error mustn't print the environment.
+fn azure_endpoint_refused(written: &str, filled: bool, user: &str, profile: &str) -> String {
+    let what = if filled {
+        format!(
+            "`endpoint` is {written:?}, and what that gives isn't Azure's own service; a \
+             project's file may only name https://REGION.codesigning.azure.net"
+        )
+    } else {
+        format!(
+            "`endpoint` is {written:?}; a project's file may only name Azure's own service, \
+             https://REGION.codesigning.azure.net"
+        )
+    };
+    format!(
+        "{what}, because the access token is sent there. Any other address goes in your own \
+         file ({user}), under [profiles.{profile}]"
+    )
 }
 
 fn user_file_hint() -> &'static str {
@@ -179,6 +349,12 @@ pub struct Config {
     user_path: Option<PathBuf>,
     /// The profiles it changed.
     overridden: std::collections::BTreeSet<String>,
+    /// The user's file, as named in errors: its path when one was loaded,
+    /// else where it usually is.
+    user_file: String,
+    /// The profiles whose `endpoint` is this file's, not replaced by the
+    /// user's: checked again once their placeholders are filled.
+    project_endpoints: std::collections::BTreeSet<String>,
 }
 
 impl Config {
@@ -213,7 +389,24 @@ impl Config {
         let mut model: FileModel = toml::from_str(text).map_err(err)?;
         let mut overridden = std::collections::BTreeSet::new();
         let mut table: toml::Table = toml::from_str(text).map_err(err)?;
-        refuse_commands(&table, path)?;
+        let user_file = match user {
+            Some(u) => u.path.display().to_string(),
+            None => user_file_hint().to_string(),
+        };
+        check_project_file(&table, path, &user_file)?;
+        let project_endpoints = match table.get("profiles") {
+            Some(toml::Value::Table(profiles)) => profiles
+                .iter()
+                .filter(|(name, profile)| {
+                    profile.get("endpoint").is_some()
+                        && !user
+                            .and_then(|u| u.profiles.get(*name))
+                            .is_some_and(|over| over.get("endpoint").is_some())
+                })
+                .map(|(name, _)| name.clone())
+                .collect(),
+            _ => std::collections::BTreeSet::new(),
+        };
         if let Some(user) = user {
             if let Some(toml::Value::Table(profiles)) = table.get_mut("profiles") {
                 for (name, over) in &user.profiles {
@@ -248,6 +441,8 @@ impl Config {
                 .filter(|_| !overridden.is_empty())
                 .map(|u| u.path.clone()),
             overridden,
+            user_file,
+            project_endpoints,
         };
         if let Some(name) = &config.model.default
             && !config.model.profiles.contains_key(name)
@@ -815,8 +1010,11 @@ impl<'a> Profile<'a> {
             }
             "pkcs11" => {
                 if m.module.is_none() {
-                    return Err(self
-                        .error("the pkcs11 provider needs `module`, the token's PKCS#11 library"));
+                    return Err(self.error(format!(
+                        "the pkcs11 provider needs `module`, the token's PKCS#11 library; set it \
+                         in your own file ({}), under [profiles.{}]",
+                        self.config.user_file, self.name
+                    )));
                 }
                 if m.password.is_some() {
                     return Err(self.error("`password` is for key files; a token uses `pin`"));
@@ -1185,6 +1383,14 @@ impl<'a> Profile<'a> {
                             std::env::consts::OS
                         ))
                     })?;
+                // A relative path would be taken inside the repository,
+                // which would hand it the choice of library again.
+                let module = values.expand("module", module)?.to_string();
+                if !Path::new(&module).is_absolute() {
+                    return Err(self.error(format!(
+                        "`module` is {module:?}; give the library's full path"
+                    )));
+                }
                 let (key_label, key_id) = match &m.key {
                     Some(KeyModel::Text(label)) => {
                         (Some(values.expand("key", label)?.to_string()), None)
@@ -1208,7 +1414,7 @@ impl<'a> Profile<'a> {
                     TokenChoice::Only
                 };
                 Provider::Pkcs11 {
-                    module: self.config.dir.join(&*values.expand("module", module)?),
+                    module: PathBuf::from(module),
                     token,
                     key_label,
                     key_id,
@@ -1233,6 +1439,13 @@ impl<'a> Profile<'a> {
                             .unwrap_or_else(|| unreachable!("checked: {setting}"));
                         values.expand(setting, v)
                     };
+                // Refused when the file was read if the project's profile
+                // said certum; this catches a provider set in the user's file.
+                if self.config.project_endpoints.contains(self.name) {
+                    return Err(
+                        self.error(certum_endpoint_refused(&self.config.user_file, self.name))
+                    );
+                }
                 Provider::Certum {
                     endpoint: text("endpoint", &m.endpoint)?,
                     email: required("email", &m.email)?.to_string(),
@@ -1273,8 +1486,23 @@ impl<'a> Profile<'a> {
                         client_secret: required("client_secret", &m.client_secret)?,
                     },
                 };
+                // The access token goes to the endpoint, so the project's
+                // may only be Azure's own service, once its placeholders
+                // are filled. One from the user's file is theirs to choose.
+                let endpoint = required("endpoint", &m.endpoint)?.to_string();
+                if self.config.project_endpoints.contains(self.name)
+                    && !is_azure_endpoint(&endpoint)
+                {
+                    let written = m.endpoint.as_deref().unwrap_or_default();
+                    return Err(self.error(azure_endpoint_refused(
+                        written,
+                        plain_text(written).is_none(),
+                        &self.config.user_file,
+                        self.name,
+                    )));
+                }
                 Provider::Azure {
-                    endpoint: required("endpoint", &m.endpoint)?.to_string(),
+                    endpoint,
                     account: required("account", &m.account)?.to_string(),
                     certificate_profile: required("certificate_profile", &m.certificate_profile)?
                         .to_string(),

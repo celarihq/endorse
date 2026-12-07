@@ -48,6 +48,12 @@ impl Project {
         self.0.join("build").join("out").join("app.exe")
     }
 
+    /// Writes the user's own file that every run here reads, for what a
+    /// project's file may not set.
+    fn user_file(&self, toml: &str) {
+        fs::write(self.0.join("user-config.toml"), toml).unwrap();
+    }
+
     /// Runs endorse from `build/out`, so the config is found two levels up.
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_endorse"));
@@ -272,7 +278,6 @@ fn profile_timestamp_servers_are_used() {
 const CERTUM_PROFILE: &str = r#"
 [profiles.certum]
 provider = "certum"
-endpoint = "http://127.0.0.1:9"
 email = "${env.CERTUM_EMAIL}"
 otp = "${input.otp}"
 client_id = "${env.CERTUM_CLIENT_ID}"
@@ -285,9 +290,14 @@ prompt = "Certum one-time code"
 secret = true
 "#;
 
+/// A closed local port for Certum's service: only the user's file may name
+/// another one.
+const CERTUM_USER: &str = "[profiles.certum]\nendpoint = \"http://127.0.0.1:9\"\n";
+
 #[test]
 fn a_certum_profile_in_ci_names_what_is_missing() {
     let p = Project::new("certum-ci", CERTUM_PROFILE);
+    p.user_file(CERTUM_USER);
     let out = p.run(&["sign", "app.exe"], &[("CI", "true")]);
     assert!(!out.status.success());
     let err = stderr(&out);
@@ -331,6 +341,7 @@ client_id = "c"
 fn an_unreachable_certum_fails_without_touching_the_file() {
     // A closed local port: the login can't start.
     let p = Project::new("certum-down", CERTUM_PROFILE);
+    p.user_file(CERTUM_USER);
     let out = p.run(
         &["sign", "app.exe"],
         &[
@@ -483,6 +494,7 @@ fn logout_forgets_only_certum_sessions() {
         "timestamp = false\nsession = \"cache\"",
     );
     let p = Project::new("logout", &toml);
+    p.user_file(CERTUM_USER);
     let env = [
         ("CERTUM_EMAIL", "logout-test@example.com"),
         ("CERTUM_CLIENT_ID", "id"),
@@ -779,11 +791,9 @@ fn the_user_file_supplies_a_password_by_command() {
     } else {
         r#"["sh", "-c", "echo test-password"]"#
     };
-    fs::write(
-        p.0.join("user-config.toml"),
-        format!("[profiles.release.inputs.pfx_password]\ncommand = {echo}\n"),
-    )
-    .unwrap();
+    p.user_file(&format!(
+        "[profiles.release.inputs.pfx_password]\ncommand = {echo}\n"
+    ));
     let out = p.run(&["sign", "app.exe"], &[("CI", "true")]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(p.is_signed());
@@ -792,6 +802,131 @@ fn the_user_file_supplies_a_password_by_command() {
             && !stderr(&out).contains("test-password"),
         "the value is never shown"
     );
+}
+
+// ---- What a project's file may not set ----
+
+#[test]
+fn a_project_file_may_not_choose_the_pkcs11_module() {
+    let p = Project::new(
+        "project-module",
+        r#"
+[profiles.token]
+provider = "pkcs11"
+module = "/usr/lib/softhsm/libsofthsm2.so"
+key = "release key"
+timestamp = false
+"#,
+    );
+    let out = p.run(&["sign", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("profile \"token\": `module` is only allowed in your own file (",)
+            && err.contains(
+                "), under [profiles.token]: endorse loads the PKCS#11 module into itself, so a \
+             repository mustn't be able to choose it or its environment"
+            ),
+        "{err}"
+    );
+    assert!(!p.is_signed());
+
+    // The same module in the user's file doesn't make it acceptable in the
+    // project's, and the error names that file.
+    p.user_file("[profiles.token]\nmodule = \"/usr/lib/softhsm/libsofthsm2.so\"\n");
+    let out = p.run(&["sign", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    let user = p.0.join("user-config.toml");
+    assert!(
+        err.contains(&format!(
+            "`module` is only allowed in your own file ({}), under [profiles.token]",
+            user.display()
+        )),
+        "{err}"
+    );
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn a_project_file_may_not_choose_the_certum_endpoint() {
+    let p = Project::new(
+        "project-certum-endpoint",
+        &CERTUM_PROFILE.replace(
+            "provider = \"certum\"",
+            "provider = \"certum\"\nendpoint = \"http://127.0.0.1:9\"",
+        ),
+    );
+    let out = p.run(
+        &["sign", "app.exe"],
+        &[
+            ("CERTUM_EMAIL", "signer@example.com"),
+            ("CERTUM_OTP", "123456"),
+            ("CERTUM_CLIENT_ID", "id"),
+            ("CERTUM_CLIENT_SECRET", "very-secret"),
+        ],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("profile \"certum\": `endpoint` is only allowed in your own file (")
+            && err.contains(
+                "under [profiles.certum]: the Certum login and its secrets are sent there, so a \
+                 repository mustn't be able to choose it"
+            ),
+        "{err}"
+    );
+    assert!(!err.contains("can't reach"), "no login tried: {err}");
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn a_project_file_may_not_copy_the_environment_into_the_signature() {
+    let p = Project::new(
+        "project-description",
+        &PFX_PROFILE.replace("description = \"Test App\"", "description = \"${env.X}\""),
+    );
+    let out = p.run(
+        &["sign", "app.exe"],
+        &[("SIGN_PFX_PASSWORD", "test-password"), ("X", "a secret")],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "profile \"release\": `description` uses ${env.X}; in a project's file it must be \
+             plain text, because it's written into the signature and a repository could use it \
+             to copy a value out. Pass --description, or set it in your own file ("
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("a secret"), "{err}");
+    assert!(!p.is_signed());
+
+    // The user's file setting it too doesn't help: the project's file
+    // still breaks the rule.
+    p.user_file("[profiles.release]\ndescription = \"${env.X}\"\n");
+    let out = p.run(
+        &["sign", "app.exe"],
+        &[("SIGN_PFX_PASSWORD", "test-password"), ("X", "Test App")],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("`description` uses ${env.X}"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!p.is_signed());
+
+    // Only in the user's file, it's used.
+    let p = Project::new("user-description", PFX_PROFILE);
+    p.user_file("[profiles.release]\ndescription = \"${env.X}\"\n");
+    let out = p.run(
+        &["sign", "app.exe"],
+        &[("SIGN_PFX_PASSWORD", "test-password"), ("X", "Test App")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p.is_signed());
 }
 
 // ---- Minisign ----
@@ -996,9 +1131,11 @@ format = "minisign"
 provider = "file"
 key = "keys/minisign-nopw.key"
 public_key = "keys/minisign-nopw.pub"
-trusted_comment = "built by ${env.BUILDER}"
 "#,
     );
+    // With a placeholder, the trusted comment can only come from the
+    // user's file.
+    p.user_file("[profiles.mini]\ntrusted_comment = \"built by ${env.BUILDER}\"\n");
     let out = p.run(&["sign", "app.exe"], &[("BUILDER", "ci")]);
     assert!(out.status.success(), "{}", stderr(&out));
     let trusted = p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
@@ -1349,17 +1486,15 @@ fn a_flow_signs_with_authenticode_then_minisigns_the_signed_file() {
 fn the_wrong_order_is_refused_before_anything_else() {
     // Had the order not been refused first, the timestamp preflight would
     // fail on the closed port, or the missing input would be reported.
-    let toml = FLOW_PROFILES
-        .replace(
-            "timestamp = false",
-            "[profiles.release.timestamp]\nurls = [\"http://127.0.0.1:9\"]\nretries = 1",
-        )
-        .replace(
-            "public_key = \"keys/minisign-nopw.pub\"",
-            "public_key = \"keys/minisign-nopw.pub\"\ntrusted_comment = \"${input.note}\"\n\n\
-             [profiles.updates.inputs.note]\nenv = \"RELEASE_NOTE\"",
-        );
+    let toml = FLOW_PROFILES.replace(
+        "timestamp = false",
+        "[profiles.release.timestamp]\nurls = [\"http://127.0.0.1:9\"]\nretries = 1",
+    );
     let p = Project::new("flow-order", &toml);
+    p.user_file(
+        "[profiles.updates]\ntrusted_comment = \"${input.note}\"\n\n\
+         [profiles.updates.inputs.note]\nenv = \"RELEASE_NOTE\"\n",
+    );
     let out = p.run(
         &["sign", "-p", "updates,release", "app.exe"],
         &[("CI", "true")],

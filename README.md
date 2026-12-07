@@ -146,7 +146,9 @@ module.windows = "D:/Tools/Yubico/libykcs11.dll"
 command = ["op", "read", "op://Private/Certum/seed"]   # no shell; its output is the value
 ```
 
-Only this file may give an input a `command`, so a repository, or a pull request to one, can't make endorse run a program. The command runs only when the input's variable isn't set; it may ask for approval at the terminal, and what it prints is never shown.
+A command runs only when the input's variable isn't set; it may ask for approval at the terminal, and what it prints is never shown.
+
+Some settings are allowed only in your own file. A project's file can't give an input a `command`, set `module` or `env` (PKCS#11), set a Certum `endpoint` or an Azure `endpoint` other than `https://REGION.codesigning.azure.net`, or use placeholders in `description`, `url`, `trusted_comment` and `timestamp.urls`. That way a repository, or a pull request to one, can't make endorse run a program or load code, send a credential to a server it chooses, or write an environment variable into a signature or a timestamp request, even in a CI job that holds the signing secrets. A project's file that sets one of these is an error, even when your own file sets it too. Your own file can set anything.
 
 ### Several profiles in one run
 
@@ -171,16 +173,15 @@ When a run changes a file with Authenticode (`sign` without a Minisign step, or 
 
 ### Tokens (PKCS#11)
 
+In the project's `endorse.toml`:
+
 ```toml
 [profiles.yubikey]
 provider = "pkcs11"
-module.windows = "C:/Program Files/Yubico/Yubico PIV Tool/bin/libykcs11.dll"
-module.linux   = "/usr/lib/x86_64-linux-gnu/libykcs11.so"
 token = "YubiKey PIV #12345678"   # or serial = "…", or slot = 0; optional with one token
 key   = { label = "X.509 Certificate for Digital Signature" }  # or id = "02"; optional with one key
 cert  = "chain.pem"               # intermediates, or the certificate if the token has none
 pin   = "${input.pin}"
-env   = { SOFTHSM2_CONF = "/path/softhsm2.conf" }  # set before the module loads
 
 [profiles.yubikey.inputs.pin]
 env = "YUBIKEY_PIN"
@@ -188,7 +189,16 @@ prompt = "YubiKey PIN"
 secret = true
 ```
 
-The token's module is loaded at runtime, so nothing extra is needed to build endorse. The file is hashed here and only the hash goes to the token: RSA keys sign it with `CKM_RSA_PKCS`, P-256 and P-384 keys with `CKM_ECDSA`. A `key` label can name the key or its certificate (YubiKey labels them differently). The certificate comes from the token by ID, or from `cert` by matching public key (the RSA modulus, or the EC point from the token's public key object). Keys that need the PIN before every signature, such as YubiKey's signature slot, get it each time from the one PIN given, including keys whose module doesn't say so (a YubiKey 4 slot imported with PIN policy "always"). On Windows, the module's own folder is searched for the DLLs it needs.
+In your own file, the module and its environment:
+
+```toml
+[profiles.yubikey]
+module.windows = "C:/Program Files/Yubico/Yubico PIV Tool/bin/libykcs11.dll"
+module.linux   = "/usr/lib/x86_64-linux-gnu/libykcs11.so"
+env = { SOFTHSM2_CONF = "/path/softhsm2.conf" }  # set before the module loads
+```
+
+`module` must be the library's full path; a relative one is an error. The token's module is loaded at runtime, so nothing extra is needed to build endorse. The file is hashed here and only the hash goes to the token: RSA keys sign it with `CKM_RSA_PKCS`, P-256 and P-384 keys with `CKM_ECDSA`. A `key` label can name the key or its certificate (YubiKey labels them differently). The certificate comes from the token by ID, or from `cert` by matching public key (the RSA modulus, or the EC point from the token's public key object). Keys that need the PIN before every signature, such as YubiKey's signature slot, get it each time from the one PIN given, including keys whose module doesn't say so (a YubiKey 4 slot imported with PIN policy "always"). On Windows, the module's own folder is searched for the DLLs it needs.
 
 Tried on a YubiKey 4 through Yubico's `libykcs11`: an RSA key signs the same bytes as the same key from PEM, and a P-256 key with PIN policy "always" signs several files from one PIN. OpenSC's module shows a YubiKey's retired slots (82 to 95) only when the card has a Key History object, which `ykman` doesn't write, so use Yubico's module for those.
 
@@ -223,6 +233,7 @@ Things to know:
 - The one-time code (or seed) is asked for only when endorse actually logs in.
 - Certum's keys are RSA; that's all endorse accepts from it for now.
 - Certum sends only your certificate. endorse fetches Certum's intermediate from its AIA link; for offline builds, give it with `cert`.
+- Another address for Certum's service (`endpoint`, for testing) can be set only in your own file.
 
 #### Keeping the session between runs
 
@@ -281,7 +292,7 @@ endorse asks GitHub for the job's ID token (from `ACTIONS_ID_TOKEN_REQUEST_URL`,
 
 Things to know:
 
-- The endpoint must be in the account's region, or signing fails.
+- The endpoint must be in the account's region, or signing fails. In a project's file it must be Microsoft's service, `https://REGION.codesigning.azure.net`, once any placeholders are filled; another address goes in your own file.
 - Microsoft renews the certificate every few days, so the chain is fetched on every run. If it's renewed during a run, the signature is refused and you sign again.
 - Because the certificates are so short-lived, signatures from this provider must be timestamped; `timestamp = false` is an error.
 - Tried against the real service with the Azure CLI login: 64-bit and 32-bit PE files and an MSI, several in one run and through the agent, all accepted by Windows. The client-secret and GitHub Actions logins are tested only against the fake service so far.

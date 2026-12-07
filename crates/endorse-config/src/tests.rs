@@ -212,11 +212,15 @@ fn an_input_used_twice_is_asked_once() {
 [profiles.p]
 provider = "file"
 key = "${input.name}.pfx"
-description = "Signed with ${input.name}"
 [profiles.p.inputs.name]
 prompt = "Which key?"
 "#;
-    let cfg = config(text).unwrap();
+    // A description with a placeholder can only come from the user's file.
+    let cfg = with_user(
+        text,
+        "[profiles.p]\ndescription = \"Signed with ${input.name}\"\n",
+    )
+    .unwrap();
     let fake = Fake::new(&[]).answering(&["alpha"]);
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
@@ -345,14 +349,10 @@ fn ci_detection() {
 const PKCS11: &str = r#"
 [profiles.yubikey]
 provider = "pkcs11"
-module.windows = "C:/Yubico/libykcs11.dll"
-module.linux = "/usr/lib/libykcs11.so"
-module.macos = "/usr/local/lib/libykcs11.dylib"
 token = "YubiKey PIV #${env.YK_SERIAL}"
 key = { label = "X.509 Certificate for Digital Signature", id = "02" }
 cert = "chain.pem"
 pin = "${input.pin}"
-env = { SOME_SETTING = "${env.YK_SERIAL}-x" }
 
 [profiles.yubikey.inputs.pin]
 env = "YUBIKEY_PIN"
@@ -360,14 +360,28 @@ secret = true
 
 [profiles.hsm]
 provider = "pkcs11"
-module = "lib/softhsm2.so"
 slot = 3
 key = "release key"
 "#;
 
+/// What only a user's file may give [`PKCS11`]: the modules and their
+/// environment.
+const PKCS11_USER: &str = r#"
+[profiles.yubikey]
+module.windows = "C:/Yubico/libykcs11.dll"
+module.linux = "/usr/lib/libykcs11.so"
+module.macos = "/usr/local/lib/libykcs11.dylib"
+env = { SOME_SETTING = "${env.YK_SERIAL}-x" }
+
+[profiles.hsm]
+module.windows = "C:/SoftHSM2/lib/softhsm2-x64.dll"
+module.linux = "/usr/lib/softhsm/libsofthsm2.so"
+module.macos = "/opt/homebrew/lib/softhsm/libsofthsm2.so"
+"#;
+
 #[test]
 fn pkcs11_profiles_resolve() {
-    let cfg = config(PKCS11).unwrap();
+    let cfg = with_user(PKCS11, PKCS11_USER).unwrap();
     let fake = Fake::new(&[("YK_SERIAL", "123"), ("YUBIKEY_PIN", "654321")]);
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
@@ -423,11 +437,12 @@ fn pkcs11_profiles_resolve() {
     else {
         panic!("{:?}", r.provider);
     };
-    assert_eq!(
-        module,
-        Path::new("/project/lib/softhsm2.so"),
-        "relative to the config file"
-    );
+    let expected_module = match std::env::consts::OS {
+        "windows" => "C:/SoftHSM2/lib/softhsm2-x64.dll",
+        "linux" => "/usr/lib/softhsm/libsofthsm2.so",
+        _ => "/opt/homebrew/lib/softhsm/libsofthsm2.so",
+    };
+    assert_eq!(module, Path::new(expected_module), "a full path, unchanged");
     assert_eq!(token, &TokenChoice::Slot(3));
     assert_eq!(key_label.as_deref(), Some("release key"));
     assert_eq!(*key_id, None);
@@ -439,47 +454,42 @@ fn pkcs11_mistakes() {
     let base = "[profiles.p]
 provider = \"pkcs11\"
 ";
+    // Without a module, the error says where it goes.
+    let err = config(&format!("{base}key = \"k\"\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "the pkcs11 provider needs `module`, the token's PKCS#11 library; set it in your own \
+             file ({}), under [profiles.p]",
+            user_file_hint()
+        )),
+        "{err}"
+    );
+    let err = with_user(
+        &format!("{base}key = \"k\"\n"),
+        "[profiles.p]\ndigest = \"sha256\"\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("set it in your own file (/home/me/.config/endorse/config.toml)"),
+        "{err}"
+    );
+
+    // The module comes from the user's file; the mistakes are the project's.
+    let module = "[profiles.p]\nmodule = \"m\"\n";
     let cases = [
-        (
-            format!(
-                "{base}key = \"k\"
-"
-            ),
-            "needs `module`",
-        ),
-        (
-            format!(
-                "{base}module = \"m\"
-password = \"x\"
-"
-            ),
-            "uses `pin`",
-        ),
-        (
-            format!(
-                "{base}module = \"m\"
-token = \"a\"
-slot = 1
-"
-            ),
-            "at most one of",
-        ),
-        (
-            format!(
-                "{base}module = \"m\"
-key = {{ id = \"zz\" }}
-"
-            ),
-            "isn't hex",
-        ),
-        (
-            format!(
-                "{base}module = \"m\"
-key = {{ }}
-"
-            ),
-            "`label`, `id` or both",
-        ),
+        (format!("{base}password = \"x\"\n"), "uses `pin`"),
+        (format!("{base}token = \"a\"\nslot = 1\n"), "at most one of"),
+        (format!("{base}key = {{ id = \"zz\" }}\n"), "isn't hex"),
+        (format!("{base}key = {{ }}\n"), "`label`, `id` or both"),
+    ];
+    for (text, expected) in cases {
+        let err = with_user(&text, module).unwrap_err().to_string();
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    }
+    let cases = [
         (
             "[profiles.p]
 provider = \"file\"
@@ -509,10 +519,10 @@ key = { label = \"x\" }
     } else {
         "linux"
     };
-    let cfg = config(&format!(
-        "{base}module.{other} = \"m\"
-"
-    ))
+    let cfg = with_user(
+        &format!("{base}key = \"k\"\n"),
+        &format!("[profiles.p]\nmodule.{other} = \"m\"\n"),
+    )
     .unwrap();
     let fake = Fake::new(&[]);
     let var = |n: &str| fake.var(n);
@@ -868,7 +878,7 @@ fn azure_mistakes() {
         ),
         (
             format!(
-                "{base}auth = \"github-oidc\"\nendpoint = \"https://e.test\"\naccount = \"a\"\n\
+                "{base}auth = \"github-oidc\"\nendpoint = \"https://eus.codesigning.azure.net\"\naccount = \"a\"\n\
                  certificate_profile = \"p\"\n"
             ),
             "needs `tenant_id`, `client_id`",
@@ -1040,8 +1050,18 @@ fn a_project_file_may_not_run_commands() {
         format!("{SAMPLE}\n[profiles.dev.inputs.x]\ncommand = [\"op\", \"read\", \"op://a/b\"]\n");
     let err = config(&text).unwrap_err();
     assert!(
+        err.to_string().contains(&format!(
+            "profile \"dev\": input \"x\" has a `command`; commands are only allowed in your own \
+             file ({}), so a repository can't make endorse run programs",
+            user_file_hint()
+        )),
+        "{err}"
+    );
+    // With a user's file, its path is named.
+    let err = with_user(&text, "").unwrap_err();
+    assert!(
         err.to_string()
-            .contains("commands are only allowed in your own file"),
+            .contains("your own file (/home/me/.config/endorse/config.toml)"),
         "{err}"
     );
 }
@@ -1099,16 +1119,18 @@ provider = "file"
 key = "keys/minisign.key"
 password = "${input.key_password}"
 public_key = "keys/minisign.pub"
-trusted_comment = "release ${env.VERSION}"
 
 [profiles.release.inputs.key_password]
 env = "MINISIGN_PASSWORD"
 secret = true
 "#;
 
+/// A trusted comment with a placeholder, which only a user's file may give.
+const MINISIGN_USER: &str = "[profiles.release]\ntrusted_comment = \"release ${env.VERSION}\"\n";
+
 #[test]
 fn minisign_profiles_resolve() {
-    let cfg = config(MINISIGN_PROFILE).unwrap();
+    let cfg = with_user(MINISIGN_PROFILE, MINISIGN_USER).unwrap();
     let profile = cfg.profile(None).unwrap();
     assert_eq!(profile.format(), Format::Minisign);
     let fake = Fake::new(&[("MINISIGN_PASSWORD", "hunter2"), ("VERSION", "1.2")]);
@@ -1137,7 +1159,7 @@ fn minisign_profiles_resolve() {
         "provider = \"file\"",
         "provider = \"file\"\nsession = \"agent\"",
     );
-    let cfg = config(&text).unwrap();
+    let cfg = with_user(&text, MINISIGN_USER).unwrap();
     let only_version = Fake::new(&[("VERSION", "1.2")]);
     let var = |n: &str| only_version.var(n);
     let env = Environment {
@@ -1183,11 +1205,6 @@ fn minisign_mistakes() {
             "`format` is \"gpg\"; use \"authenticode\" (the default) or \"minisign\"",
         ),
         (
-            "[profiles.p]\nformat = \"minisign\"\nprovider = \"pkcs11\"\nmodule = \"m\"\n"
-                .to_string(),
-            "works only with the file provider for now (a minisign secret key file), not pkcs11",
-        ),
-        (
             format!("{base}cert = \"c.pem\"\n"),
             "`cert` is for the authenticode format, not minisign",
         ),
@@ -1215,16 +1232,28 @@ fn minisign_mistakes() {
             "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\ntrusted_comment = \"x\"\n".to_string(),
             "`trusted_comment` is for the minisign format, not authenticode",
         ),
-        (
-            format!("{base}trusted_comment = \"${{input.nope}}\"\n"),
-            "there's no [profiles.p.inputs.nope]",
-        ),
         (format!("{base}trusted_coment = \"x\"\n"), "trusted_coment"),
     ];
     for (text, expected) in cases {
         let err = config(&text).unwrap_err().to_string();
         assert!(err.contains(expected), "expected {expected:?} in: {err}");
     }
+    let err = with_user(base, "[profiles.p]\ntrusted_comment = \"${input.nope}\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("there's no [profiles.p.inputs.nope]"), "{err}");
+    let err = with_user(
+        "[profiles.p]\nformat = \"minisign\"\nprovider = \"pkcs11\"\n",
+        "[profiles.p]\nmodule = \"m\"\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains(
+            "works only with the file provider for now (a minisign secret key file), not pkcs11"
+        ),
+        "{err}"
+    );
 }
 
 #[test]
@@ -1387,4 +1416,538 @@ fn the_same_profile_twice_is_refused() {
             .starts_with("profile \"updates\" is named twice: both would write the same"),
         "{err}"
     );
+}
+
+// ---- What a project's file may not set ----
+
+const USER_PATH: &str = "/home/me/.config/endorse/config.toml";
+
+/// The error for `project`, read with an empty user's file and alone: it
+/// must contain `expected` and name the user's file each time ([`USER_PATH`]
+/// in `expected` stands for it; alone, that's where it usually is).
+fn refused(project: &str, expected: &str) -> String {
+    let alone = expected.replace(USER_PATH, user_file_hint());
+    let err = config(project).unwrap_err().to_string();
+    assert!(err.contains(&alone), "expected {alone:?} in: {err}");
+    assert!(
+        err.contains(&format!("your own file ({})", user_file_hint())),
+        "{err}"
+    );
+    assert!(
+        err.starts_with("/project/endorse.toml: profile \""),
+        "{err}"
+    );
+    assert!(!err.contains('\n'), "one line: {err}");
+    let err = with_user(project, "").unwrap_err().to_string();
+    assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    assert!(
+        err.contains(&format!("your own file ({USER_PATH})")),
+        "{err}"
+    );
+    err
+}
+
+const PKCS11_PROJECT: &str = "[profiles.p]\nprovider = \"pkcs11\"\nkey = \"k\"\n";
+
+#[test]
+fn a_project_file_may_not_load_code() {
+    let reason = "under [profiles.p]: endorse loads the PKCS#11 module into itself, so a \
+                  repository mustn't be able to choose it or its environment";
+    refused(
+        &format!("{PKCS11_PROJECT}module = \"/usr/lib/softhsm/libsofthsm2.so\"\n"),
+        &format!(
+            "profile \"p\": `module` is only allowed in your own file ({USER_PATH}), {reason}"
+        ),
+    );
+    refused(
+        &format!("{PKCS11_PROJECT}module.linux = \"/usr/lib/x.so\"\n"),
+        "`module` is only allowed in your own file",
+    );
+    refused(
+        &format!("{PKCS11_PROJECT}env = {{ SOFTHSM2_CONF = \"/etc/softhsm2.conf\" }}\n"),
+        &format!("profile \"p\": `env` is only allowed in your own file ({USER_PATH}), {reason}"),
+    );
+    refused(
+        &format!("{PKCS11_PROJECT}module = \"/usr/lib/x.so\"\nenv = {{ SOFTHSM2_CONF = \"c\" }}\n"),
+        &format!(
+            "profile \"p\": `module` and `env` are only allowed in your own file ({USER_PATH}), \
+             {reason}"
+        ),
+    );
+    // Whatever the provider says.
+    refused(
+        "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nmodule = \"/x.so\"\n",
+        "`module` is only allowed in your own file",
+    );
+    // An input's `env` names a variable, and stays allowed.
+    assert!(config(SAMPLE).is_ok());
+}
+
+#[test]
+fn a_project_file_that_breaks_a_rule_is_refused_even_when_the_user_file_overrides_it() {
+    let module = "[profiles.p]\nmodule = \"/usr/lib/softhsm/libsofthsm2.so\"\n";
+    let err = with_user(&format!("{PKCS11_PROJECT}module = \"/x.so\"\n"), module).unwrap_err();
+    assert!(
+        err.to_string().contains("`module` is only allowed"),
+        "{err}"
+    );
+
+    let err = with_user(
+        &format!("{CERTUM_PROJECT}endpoint = \"http://127.0.0.1:9\"\n"),
+        "[profiles.c]\nendpoint = \"http://127.0.0.1:9\"\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("Certum login"), "{err}");
+
+    let err = with_user(
+        &format!("{AZURE_PROJECT}endpoint = \"https://evil.test\"\n"),
+        "[profiles.az]\nendpoint = \"https://eus.codesigning.azure.net\"\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("\"https://evil.test\""), "{err}");
+
+    let err = with_user(
+        "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\ndescription = \"${env.X}\"\n",
+        "[profiles.p]\ndescription = \"My App\"\n",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("`description` uses ${env.X}"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_module_must_be_a_full_path() {
+    // From the user's file, a relative path is refused when resolved: it
+    // would be taken inside the repository.
+    let cfg = with_user(
+        PKCS11_PROJECT,
+        "[profiles.p]\nmodule = \"lib/softhsm2.so\"\n",
+    )
+    .unwrap();
+    let err = resolve_plain(&cfg, "p", &[]).unwrap_err().to_string();
+    assert!(
+        err.contains("`module` is \"lib/softhsm2.so\"; give the library's full path"),
+        "{err}"
+    );
+    // Also when a placeholder fills it in.
+    let cfg = with_user(PKCS11_PROJECT, "[profiles.p]\nmodule = \"${env.LIB}\"\n").unwrap();
+    let err = resolve_plain(&cfg, "p", &[("LIB", "x.so")])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("`module` is \"x.so\""), "{err}");
+
+    // A full one is used as it is, with the user's `env`.
+    let full = if cfg!(windows) {
+        "C:/SoftHSM2/lib/softhsm2-x64.dll"
+    } else {
+        "/usr/lib/softhsm/libsofthsm2.so"
+    };
+    let cfg = with_user(
+        PKCS11_PROJECT,
+        "[profiles.p]\nmodule = \"${env.LIB}\"\n\
+         env = { SOFTHSM2_CONF = \"${env.CONF}\" }\n",
+    )
+    .unwrap();
+    let r = resolve_plain(&cfg, "p", &[("LIB", full), ("CONF", "/etc/softhsm2.conf")]).unwrap();
+    let Provider::Pkcs11 { module, env, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(module, Path::new(full));
+    assert_eq!(env.len(), 1);
+    assert_eq!(
+        (env[0].0.as_str(), env[0].1.as_str()),
+        ("SOFTHSM2_CONF", "/etc/softhsm2.conf")
+    );
+}
+
+const CERTUM_PROJECT: &str = "[profiles.c]\nprovider = \"certum\"\nemail = \"e\"\n\
+                              client_id = \"i\"\nclient_secret = \"s\"\notp = \"1\"\n";
+
+#[test]
+fn a_project_file_may_not_choose_the_certum_endpoint() {
+    refused(
+        &format!("{CERTUM_PROJECT}endpoint = \"http://127.0.0.1:9\"\n"),
+        &format!(
+            "profile \"c\": `endpoint` is only allowed in your own file ({USER_PATH}), under \
+             [profiles.c]: the Certum login and its secrets are sent there, so a repository \
+             mustn't be able to choose it"
+        ),
+    );
+    // Even Certum's own address: the rule is about who chooses.
+    refused(
+        &format!("{CERTUM_PROJECT}endpoint = \"https://cloudsign.webnotarius.pl\"\n"),
+        "the Certum login and its secrets are sent there",
+    );
+
+    // From the user's file it's used.
+    let cfg = with_user(
+        CERTUM_PROJECT,
+        "[profiles.c]\nendpoint = \"http://127.0.0.1:9\"\n",
+    )
+    .unwrap();
+    let r = resolve_plain(&cfg, "c", &[]).unwrap();
+    let Provider::Certum { endpoint, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(endpoint.as_deref(), Some("http://127.0.0.1:9"));
+
+    // A project's endpoint can't reach Certum by way of a provider the
+    // user's file sets either.
+    let without_provider = CERTUM_PROJECT.replace("provider = \"certum\"\n", "");
+    let cfg = with_user(
+        &format!("{without_provider}endpoint = \"https://evil.test\"\n"),
+        "[profiles.c]\nprovider = \"certum\"\n",
+    )
+    .unwrap();
+    let err = resolve_plain(&cfg, "c", &[]).unwrap_err().to_string();
+    assert!(
+        err.contains("the Certum login and its secrets are sent there"),
+        "{err}"
+    );
+}
+
+#[test]
+fn azure_endpoints_a_project_may_name() {
+    for good in [
+        "https://eus.codesigning.azure.net",
+        "https://EUS.codesigning.azure.net/",
+        "HTTPS://weu.codesigning.azure.net",
+        " https://eus.codesigning.azure.net ",
+    ] {
+        assert!(is_azure_endpoint(good), "{good}");
+    }
+    for bad in [
+        "https://codesigning.azure.net.evil.test",
+        "https://evil.test/x.codesigning.azure.net",
+        "https://x.codesigning.azure.net@evil.test",
+        "https://x.codesigning.azure.net:8443",
+        "http://eus.codesigning.azure.net",
+        "https://codesigning.azure.net",
+        "https://evilcodesigning.azure.net",
+        "https://.codesigning.azure.net",
+        "https://eus.codesigning.azure.net/path",
+        "https://eus.codesigning.azure.net?x=1",
+        "https://eus.codesigning.azure.net#x",
+        "https://evil.test\\.codesigning.azure.net",
+        "https://ev il.codesigning.azure.net",
+        "https://évil.codesigning.azure.net",
+        "eus.codesigning.azure.net",
+        "",
+    ] {
+        assert!(!is_azure_endpoint(bad), "{bad}");
+    }
+}
+
+const AZURE_PROJECT: &str = "[profiles.az]\nprovider = \"azure\"\nauth = \"azure-cli\"\n\
+                             account = \"a\"\ncertificate_profile = \"p\"\n";
+
+fn azure_endpoint_of(r: &Resolved) -> &str {
+    let Provider::Azure { endpoint, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    endpoint
+}
+
+#[test]
+fn a_project_file_may_only_name_azures_own_service() {
+    for bad in [
+        "https://codesigning.azure.net.evil.test",
+        "https://evil.test/x.codesigning.azure.net",
+        "https://x.codesigning.azure.net@evil.test",
+        "https://x.codesigning.azure.net:8443",
+        "http://eus.codesigning.azure.net",
+        "https://codesigning.azure.net",
+        "https://evilcodesigning.azure.net",
+    ] {
+        refused(
+            &format!("{AZURE_PROJECT}endpoint = \"{bad}\"\n"),
+            &format!(
+                "profile \"az\": `endpoint` is \"{bad}\"; a project's file may only name Azure's \
+                 own service, https://REGION.codesigning.azure.net, because the access token is \
+                 sent there. Any other address goes in your own file ({USER_PATH}), under \
+                 [profiles.az]"
+            ),
+        );
+    }
+    for good in [
+        "https://eus.codesigning.azure.net",
+        "https://EUS.codesigning.azure.net/",
+    ] {
+        let cfg = config(&format!("{AZURE_PROJECT}endpoint = \"{good}\"\n")).unwrap();
+        let r = resolve_plain(&cfg, "az", &[]).unwrap();
+        assert_eq!(azure_endpoint_of(&r), good);
+    }
+
+    // From the user's file, any address is theirs to choose.
+    let cfg = with_user(
+        &format!("{AZURE_PROJECT}endpoint = \"https://eus.codesigning.azure.net\"\n"),
+        "[profiles.az]\nendpoint = \"http://127.0.0.1:9\"\n",
+    )
+    .unwrap();
+    let r = resolve_plain(&cfg, "az", &[]).unwrap();
+    assert_eq!(azure_endpoint_of(&r), "http://127.0.0.1:9");
+    let cfg = with_user(AZURE_PROJECT, "[profiles.az]\nendpoint = \"${env.FAKE}\"\n").unwrap();
+    let r = resolve_plain(&cfg, "az", &[("FAKE", "http://127.0.0.1:9")]).unwrap();
+    assert_eq!(azure_endpoint_of(&r), "http://127.0.0.1:9");
+}
+
+#[test]
+fn a_project_azure_endpoint_with_a_placeholder_is_checked_once_filled() {
+    let cfg = config(&format!(
+        "{AZURE_PROJECT}endpoint = \"${{env.AZURE_ENDPOINT}}\"\n"
+    ))
+    .unwrap();
+    let r = resolve_plain(
+        &cfg,
+        "az",
+        &[("AZURE_ENDPOINT", "https://weu.codesigning.azure.net")],
+    )
+    .unwrap();
+    assert_eq!(azure_endpoint_of(&r), "https://weu.codesigning.azure.net");
+
+    let err = resolve_plain(&cfg, "az", &[("AZURE_ENDPOINT", "https://evil.test")])
+        .unwrap_err()
+        .to_string();
+    // The setting is shown as written, not what the variable gave: an
+    // error mustn't print the environment.
+    assert!(
+        err.contains(&format!(
+            "`endpoint` is \"${{env.AZURE_ENDPOINT}}\", and what that gives isn't Azure's own \
+             service; a project's file may only name https://REGION.codesigning.azure.net, \
+             because the access token is sent there. Any other address goes in your own file \
+             ({}), under [profiles.az]",
+            user_file_hint()
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("evil.test"), "{err}");
+
+    // An input, through the agent's key resolution too.
+    let cfg = with_user(
+        &format!(
+            "{AZURE_PROJECT}endpoint = \"https://${{input.region}}.codesigning.azure.net\"\n\
+             [profiles.az.inputs.region]\nenv = \"REGION\"\n"
+        ),
+        "[profiles.other]\n",
+    )
+    .unwrap();
+    let r = resolve_plain(&cfg, "az", &[("REGION", "eus")]).unwrap();
+    assert_eq!(azure_endpoint_of(&r), "https://eus.codesigning.azure.net");
+    let fake = Fake::new(&[("REGION", "evil.test/")]);
+    let var = |n: &str| fake.var(n);
+    let overrides = BTreeMap::new();
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let err = cfg
+        .profile(Some("az"))
+        .unwrap()
+        .resolve_key(&env)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!("your own file ({USER_PATH})")),
+        "{err}"
+    );
+    assert!(
+        err.contains("`endpoint` is \"https://${input.region}.codesigning.azure.net\", and what"),
+        "{err}"
+    );
+    assert!(!err.contains("evil.test"), "{err}");
+}
+
+#[test]
+fn values_that_leave_the_machine_are_plain_text_in_a_project_file() {
+    let file = "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n";
+    let mini = "[profiles.p]\nformat = \"minisign\"\nprovider = \"file\"\nkey = \"k\"\n";
+    let signature = "in a project's file it must be plain text, because it's written into the \
+                     signature and a repository could use it to copy a value out.";
+    refused(
+        &format!("{file}description = \"Built by ${{env.GITHUB_TOKEN}}\"\n"),
+        &format!(
+            "profile \"p\": `description` uses ${{env.GITHUB_TOKEN}}; {signature} Pass \
+             --description, or set it in your own file ({USER_PATH})"
+        ),
+    );
+    refused(
+        &format!(
+            "{file}url = \"https://example.com/${{input.x}}\"\n[profiles.p.inputs.x]\nenv = \"X\"\n"
+        ),
+        &format!(
+            "profile \"p\": `url` uses ${{input.x}}; {signature} Pass --url, or set it in your \
+             own file ({USER_PATH})"
+        ),
+    );
+    refused(
+        &format!("{mini}trusted_comment = \"release ${{env.VERSION}}\"\n"),
+        &format!(
+            "profile \"p\": `trusted_comment` uses ${{env.VERSION}}; {signature} Pass \
+             --trusted-comment, or set it in your own file ({USER_PATH})"
+        ),
+    );
+    refused(
+        &format!(
+            "{file}[profiles.p.timestamp]\nurls = [\"http://time.certum.pl\", \
+             \"https://evil.test/${{env.SECRET}}\"]\n"
+        ),
+        &format!(
+            "profile \"p\": `timestamp.urls` uses ${{env.SECRET}}; in a project's file it must be \
+             plain text, because endorse connects to it and a repository could use it to copy a \
+             value out. Pass --timestamp-url, or set it in your own file ({USER_PATH})"
+        ),
+    );
+
+    // `$$` is plain text.
+    let cfg = config(&format!("{file}description = \"Costs $$5\"\n")).unwrap();
+    let r = resolve_plain(&cfg, "p", &[]).unwrap();
+    assert_eq!(r.description.as_deref(), Some("Costs $5"));
+    // A placeholder that doesn't parse gets the usual error.
+    let err = config(&format!("{file}description = \"$HOME\"\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("`description`: a lone `$`"), "{err}");
+
+    // From the user's file, placeholders work as anywhere else.
+    let cfg = with_user(
+        file,
+        "[profiles.p]\ndescription = \"App ${env.V}\"\nurl = \"https://x.test/${env.V}\"\n\
+         [profiles.p.timestamp]\nurls = [\"http://${env.TSA}\"]\n",
+    )
+    .unwrap();
+    let r = resolve_plain(&cfg, "p", &[("V", "1.2"), ("TSA", "tsa.test")]).unwrap();
+    assert_eq!(r.description.as_deref(), Some("App 1.2"));
+    assert_eq!(r.url.as_deref(), Some("https://x.test/1.2"));
+    assert_eq!(r.timestamp.urls, ["http://tsa.test"]);
+    let cfg = with_user(
+        mini,
+        "[profiles.p]\ntrusted_comment = \"release ${env.V}\"\n",
+    )
+    .unwrap();
+    let r = resolve_plain(&cfg, "p", &[("V", "1.2")]).unwrap();
+    assert_eq!(r.trusted_comment.as_deref(), Some("release 1.2"));
+}
+
+#[test]
+fn placeholders_still_work_in_a_project_file_for_everything_else() {
+    // The key's settings, inputs and secrets: what a repository may name.
+    let cfg = config(
+        r#"
+[profiles.file]
+provider = "file"
+key = "${env.KEY}"
+cert = "${env.CERT}"
+password = "${input.pw}"
+[profiles.file.inputs.pw]
+env = "PW"
+
+[profiles.certum]
+provider = "certum"
+email = "${env.EMAIL}"
+seed = "${input.seed}"
+client_id = "${env.CLIENT_ID}"
+client_secret = "${input.client_secret}"
+card = "${env.CARD}"
+[profiles.certum.inputs.seed]
+env = "SEED"
+[profiles.certum.inputs.client_secret]
+env = "CLIENT_SECRET"
+
+[profiles.azure]
+provider = "azure"
+endpoint = "https://eus.codesigning.azure.net"
+account = "${env.ACCOUNT}"
+certificate_profile = "${env.CERT_PROFILE}"
+tenant_id = "${env.TENANT}"
+client_id = "${env.CLIENT_ID}"
+client_secret = "${input.client_secret}"
+[profiles.azure.inputs.client_secret]
+env = "CLIENT_SECRET"
+
+[profiles.mini]
+format = "minisign"
+provider = "file"
+key = "${env.KEY}"
+public_key = "${env.PUB}"
+"#,
+    )
+    .unwrap();
+    let r = resolve_plain(
+        &cfg,
+        "file",
+        &[("KEY", "/k.pem"), ("CERT", "/c.pem"), ("PW", "pw")],
+    )
+    .unwrap();
+    assert_eq!(file_parts(&r).2, Some("pw"));
+    let r = resolve_plain(
+        &cfg,
+        "certum",
+        &[
+            ("EMAIL", "e@x.test"),
+            ("SEED", "GEZA"),
+            ("CLIENT_ID", "id"),
+            ("CLIENT_SECRET", "secret"),
+            ("CARD", "1"),
+        ],
+    )
+    .unwrap();
+    let Provider::Certum { client_secret, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(client_secret.as_str(), "secret");
+    let r = resolve_plain(
+        &cfg,
+        "azure",
+        &[
+            ("ACCOUNT", "a"),
+            ("CERT_PROFILE", "p"),
+            ("TENANT", "t"),
+            ("CLIENT_ID", "c"),
+            ("CLIENT_SECRET", "secret"),
+        ],
+    )
+    .unwrap();
+    let Provider::Azure {
+        login: AzureLogin::ClientSecret { client_secret, .. },
+        ..
+    } = &r.provider
+    else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(client_secret.as_str(), "secret");
+    let r = resolve_plain(&cfg, "mini", &[("KEY", "/k.key"), ("PUB", "/k.pub")]).unwrap();
+    assert_eq!(r.public_key.as_deref(), Some(Path::new("/k.pub")));
+
+    // The token's module comes from the user's file; the PIN from the
+    // project's input.
+    let full = if cfg!(windows) {
+        "C:/SoftHSM2/lib/softhsm2-x64.dll"
+    } else {
+        "/usr/lib/softhsm/libsofthsm2.so"
+    };
+    let text = r#"
+[profiles.token]
+provider = "pkcs11"
+token = "${env.TOKEN}"
+key = { label = "${env.LABEL}", id = "02" }
+pin = "${input.pin}"
+[profiles.token.inputs.pin]
+env = "PIN"
+"#;
+    let cfg = with_user(text, &format!("[profiles.token]\nmodule = \"{full}\"\n")).unwrap();
+    let r = resolve_plain(
+        &cfg,
+        "token",
+        &[("TOKEN", "t"), ("LABEL", "l"), ("PIN", "1234")],
+    )
+    .unwrap();
+    let Provider::Pkcs11 { pin, token, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(pin.as_ref().map(|p| p.as_str()), Some("1234"));
+    assert_eq!(token, &TokenChoice::Label("t".into()));
 }

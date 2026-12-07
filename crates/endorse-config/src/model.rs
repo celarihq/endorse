@@ -51,6 +51,7 @@ pub(crate) struct ProfileModel {
     pub password: Option<String>,
 
     // provider = "pkcs11"
+    /// Only in a user's own file, as is `env`.
     pub module: Option<ModuleModel>,
     pub token: Option<String>,
     pub serial: Option<String>,
@@ -71,7 +72,8 @@ pub(crate) struct ProfileModel {
     pub client_secret: Option<String>,
     pub card: Option<String>,
     /// Certum's service, only changed for testing; or (azure) the
-    /// account's regional endpoint.
+    /// account's regional endpoint. A project's file may set only Azure's
+    /// own service.
     pub endpoint: Option<String>,
 
     // provider = "azure"
