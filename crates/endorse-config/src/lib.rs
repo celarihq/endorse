@@ -531,6 +531,63 @@ impl Format {
             Self::Minisign => MINISIGN,
         }
     }
+
+    /// Whether signing in this format changes the file's bytes. An
+    /// Authenticode signature is written into the file; a Minisign one goes
+    /// in a file of its own.
+    pub fn changes_file(self) -> bool {
+        match self {
+            Self::Authenticode => true,
+            Self::Minisign => false,
+        }
+    }
+
+    /// Whether a signature in this format covers every byte of the file, so
+    /// that any later change breaks it. Authenticode's hash leaves out the
+    /// signature's own place in the file; Minisign's takes in everything.
+    pub fn covers_whole_file(self) -> bool {
+        match self {
+            Self::Authenticode => false,
+            Self::Minisign => true,
+        }
+    }
+}
+
+/// Checks the steps of a run that signs with several profiles, in the order
+/// given, as (profile name, format). Nothing is reordered: a step that
+/// changes the file may not come after one whose signature covers the whole
+/// file, since it would break that signature. Two steps of the same format
+/// are refused too: two Authenticode signatures would replace one another,
+/// and two Minisign signatures would be written to the same file.
+pub fn check_flow(steps: &[(&str, Format)]) -> Result<(), Error> {
+    for (j, &(later, later_format)) in steps.iter().enumerate() {
+        for &(earlier, earlier_format) in &steps[..j] {
+            let which = if earlier == later {
+                format!("profile \"{later}\" is named twice")
+            } else {
+                format!("profiles \"{earlier}\" and \"{later}\" both sign with {later_format}")
+            };
+            if earlier_format == later_format {
+                return Err(Error(match later_format {
+                    Format::Authenticode => format!(
+                        "{which}: the second signature would replace the first, and adding a \
+                         signature beside an existing one isn't supported yet"
+                    ),
+                    Format::Minisign => format!(
+                        "{which}: both would write the same FILE.minisig; sign with one of them"
+                    ),
+                }));
+            }
+            if later_format.changes_file() && earlier_format.covers_whole_file() {
+                return Err(Error(format!(
+                    "profile \"{later}\" ({later_format}) changes the file after profile \
+                     \"{earlier}\" ({earlier_format}) has signed it; put \"{later}\" before \
+                     \"{earlier}\""
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl fmt::Display for Format {

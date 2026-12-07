@@ -40,6 +40,7 @@ use std::path::Path;
 
 use der::asn1::ObjectIdentifier;
 pub use error::Error;
+pub use output::Staged;
 use x509_cert::Certificate;
 
 /// The kinds of file endorse signs.
@@ -95,6 +96,26 @@ pub fn sign_file<B: backend::CryptoBackend>(
         FileFormat::Pe => pe::sign_file::<B>(input, output, algorithm, key, options, timestamper),
         #[cfg(feature = "msi")]
         FileFormat::Msi => msi::sign_file::<B>(input, output, algorithm, key, options, timestamper),
+    }
+}
+
+/// As [`sign_file`], but leaves the signed file beside `output` until
+/// [`Staged::commit`] puts it there. See [`pe::stage_file`] and
+/// [`msi::stage_file`].
+pub fn stage_file<B: backend::CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    algorithm: DigestAlgorithm,
+    key: &dyn KeySource,
+    options: &authenticode::SignOptions,
+    timestamper: Option<&dyn timestamp::Timestamper>,
+) -> Result<(Staged, pe::Report), Error> {
+    match FileFormat::detect(input)? {
+        FileFormat::Pe => pe::stage_file::<B>(input, output, algorithm, key, options, timestamper),
+        #[cfg(feature = "msi")]
+        FileFormat::Msi => {
+            msi::stage_file::<B>(input, output, algorithm, key, options, timestamper)
+        }
     }
 }
 

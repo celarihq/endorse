@@ -104,6 +104,53 @@ fn sign_and_resign() {
 }
 
 #[test]
+fn staging_signs_like_sign_file_but_waits_for_commit() {
+    let dir = Scratch::new("msi-stage");
+    let signed = signed_copy(&dir);
+    let expected = fs::read(&signed).unwrap();
+    let out = dir.path("staged.msi");
+    let stage = || {
+        msi::stage_file::<RustCrypto>(
+            &fixture("test.msi"),
+            &out,
+            DigestAlgorithm::Sha256,
+            &test_key(),
+            &SignOptions::default(),
+            None,
+        )
+        .unwrap()
+        .0
+    };
+
+    let staged = stage();
+    assert!(!out.exists(), "nothing at the destination yet");
+    let temp = staged.path().to_path_buf();
+    assert!(temp.exists());
+    drop(staged);
+    assert!(!temp.exists());
+    assert_eq!(dir.entries(), ["signed.msi"], "no temporary files left");
+
+    let staged = stage();
+    assert_eq!(staged.destination(), out);
+    staged.commit().unwrap();
+    assert_eq!(fs::read(&out).unwrap(), expected);
+    assert_eq!(dir.entries(), ["signed.msi", "staged.msi"]);
+
+    // endorse_core's own, which tells the format from the content.
+    let (staged, _) = endorse_core::stage_file::<RustCrypto>(
+        &fixture("test.msi"),
+        &dir.path("detected.msi"),
+        DigestAlgorithm::Sha256,
+        &test_key(),
+        &SignOptions::default(),
+        None,
+    )
+    .unwrap();
+    staged.commit().unwrap();
+    assert_eq!(fs::read(dir.path("detected.msi")).unwrap(), expected);
+}
+
+#[test]
 fn not_an_msi() {
     let dir = Scratch::new("msi-not");
     let out = dir.path("out.msi");

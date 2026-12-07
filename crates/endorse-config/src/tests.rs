@@ -1244,3 +1244,69 @@ fn a_user_file_can_switch_a_profile_to_minisign_settings() {
         "{err}"
     );
 }
+
+#[test]
+fn formats_say_what_their_signatures_do_to_the_file() {
+    assert!(Format::Authenticode.changes_file());
+    assert!(!Format::Authenticode.covers_whole_file());
+    assert!(!Format::Minisign.changes_file());
+    assert!(Format::Minisign.covers_whole_file());
+}
+
+#[test]
+fn flows_that_work() {
+    use Format::{Authenticode, Minisign};
+    check_flow(&[("release", Authenticode)]).unwrap();
+    check_flow(&[("updates", Minisign)]).unwrap();
+    check_flow(&[("release", Authenticode), ("updates", Minisign)]).unwrap();
+}
+
+#[test]
+fn a_file_changed_after_a_whole_file_signature_is_refused() {
+    use Format::{Authenticode, Minisign};
+    let err = check_flow(&[("updates", Minisign), ("release", Authenticode)]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "profile \"release\" (authenticode) changes the file after profile \"updates\" \
+         (minisign) has signed it; put \"release\" before \"updates\""
+    );
+}
+
+#[test]
+fn two_steps_of_one_format_are_refused() {
+    use Format::{Authenticode, Minisign};
+    let err = check_flow(&[("a", Authenticode), ("b", Authenticode)]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "profiles \"a\" and \"b\" both sign with authenticode: the second signature would \
+         replace the first, and adding a signature beside an existing one isn't supported yet"
+    );
+    let err = check_flow(&[("a", Minisign), ("b", Minisign)]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "profiles \"a\" and \"b\" both sign with minisign: both would write the same \
+         FILE.minisig; sign with one of them"
+    );
+    // A third step is checked against each before it.
+    let err = check_flow(&[("a", Authenticode), ("m", Minisign), ("b", Authenticode)])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("\"a\" and \"b\""), "{err}");
+}
+
+#[test]
+fn the_same_profile_twice_is_refused() {
+    use Format::{Authenticode, Minisign};
+    let err = check_flow(&[("release", Authenticode), ("release", Authenticode)]).unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("profile \"release\" is named twice: the second signature would replace"),
+        "{err}"
+    );
+    let err = check_flow(&[("updates", Minisign), ("updates", Minisign)]).unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("profile \"updates\" is named twice: both would write the same"),
+        "{err}"
+    );
+}

@@ -345,6 +345,92 @@ fn bad_comments_are_refused() {
 }
 
 #[test]
+fn keys_are_checked_up_front_without_signing() {
+    let inner = unencrypted_key();
+    let key = Counting::new(&inner, false);
+    minisign::check_key(&key, &inner.public()).unwrap();
+    let other = PublicKey::from_text(&read("minisign.pub")).unwrap();
+    let err = minisign::check_key(&key, &other).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("isn't the one in the public key file"),
+        "{err}"
+    );
+    let rsa = test_key();
+    let err = minisign::check_key(&rsa, &inner.public()).unwrap_err();
+    assert!(err.to_string().contains("this is an RSA key"), "{err}");
+    assert_eq!(key.calls.get(), 0, "never asked to sign");
+}
+
+#[test]
+fn staging_names_the_artifact_not_the_file_it_reads() {
+    let dir = Scratch::new("minisign-stage");
+    // The bytes wait under a temporary name; the signature is for app.exe.
+    let waiting = dir.path(".app.exe.endorse-1-2.tmp");
+    fs::copy(fixture("minisign-message.txt"), &waiting).unwrap();
+    let artifact = dir.path("app.exe");
+    let output = dir.path("app.exe.minisig");
+    let key = unencrypted_key();
+    let staged = minisign::stage_file(
+        &waiting,
+        &artifact,
+        &output,
+        &key,
+        &key.public(),
+        &SignOptions::default(),
+    )
+    .unwrap();
+    assert!(!output.exists(), "nothing written until committed");
+    assert_eq!(staged.destination(), output);
+    let text = fs::read_to_string(staged.path()).unwrap();
+    staged.commit().unwrap();
+    assert_eq!(fs::read_to_string(&output).unwrap(), text);
+    let trusted = minisign_verify::Signature::decode(&text)
+        .unwrap()
+        .trusted_comment()
+        .to_string();
+    assert!(
+        trusted.starts_with("timestamp:") && trusted.ends_with("\tfile:app.exe\thashed"),
+        "{trusted}"
+    );
+    assert!(verify_with_minisign_verify(
+        &read("minisign-nopw.pub"),
+        &fs::read(&waiting).unwrap(),
+        &text
+    ));
+
+    // Dropped instead: the temporary signature file goes too.
+    fs::remove_file(&output).unwrap();
+    let staged = minisign::stage_file(
+        &waiting,
+        &artifact,
+        &output,
+        &key,
+        &key.public(),
+        &fixed_comments(),
+    )
+    .unwrap();
+    let temp = staged.path().to_path_buf();
+    assert!(temp.exists());
+    drop(staged);
+    assert!(!temp.exists());
+    assert_eq!(dir.entries(), [".app.exe.endorse-1-2.tmp"]);
+
+    // The artifact itself can't be where the signature goes.
+    fs::copy(fixture("minisign-message.txt"), &artifact).unwrap();
+    let err = minisign::stage_file(
+        &waiting,
+        &artifact,
+        &artifact,
+        &key,
+        &key.public(),
+        &fixed_comments(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("can't be the file"), "{err}");
+}
+
+#[test]
 fn the_input_is_never_the_output() {
     let dir = Scratch::new("minisign-same");
     let input = dir.path("m.txt");

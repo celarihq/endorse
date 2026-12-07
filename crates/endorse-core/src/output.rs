@@ -2,6 +2,10 @@
 //! beside the output, changed there, and renamed over the output only when
 //! everything has worked. A failure at any point leaves the output path as
 //! it was.
+//!
+//! The rename can also wait: a [`Staged`] file is finished but not yet in
+//! place, so a caller making several signatures can make them all before
+//! putting any of them where it belongs.
 
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -52,6 +56,45 @@ pub struct Report {
     pub timestamp_server: Option<String>,
 }
 
+/// A finished file waiting in a temporary file beside its destination.
+/// [`commit`](Self::commit) renames it over the destination; dropping it
+/// instead removes the temporary file and leaves the destination as it
+/// was. No handle to the file is held open, so it can be read through
+/// [`path`](Self::path) meanwhile, and renamed on Windows.
+pub struct Staged {
+    temp: TempFile,
+    destination: PathBuf,
+}
+
+impl std::fmt::Debug for Staged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Staged")
+            .field("path", &self.temp.path)
+            .field("destination", &self.destination)
+            .finish()
+    }
+}
+
+impl Staged {
+    /// The temporary file, holding the finished bytes.
+    pub fn path(&self) -> &Path {
+        &self.temp.path
+    }
+
+    /// Where [`commit`](Self::commit) puts it.
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    /// Renames the finished file over its destination.
+    pub fn commit(mut self) -> Result<(), Error> {
+        fs::rename(&self.temp.path, &self.destination)
+            .map_err(|e| Error::io(format!("replacing {}", self.destination.display()), e))?;
+        self.temp.committed = true;
+        Ok(())
+    }
+}
+
 /// Copies `input` to a temporary file beside `output` and opens it.
 pub(crate) fn working_copy(input: &Path, output: &Path) -> Result<(TempFile, File), Error> {
     let temp = TempFile::beside(output);
@@ -67,10 +110,10 @@ pub(crate) fn working_copy(input: &Path, output: &Path) -> Result<(TempFile, Fil
     Ok((temp, file))
 }
 
-/// Writes `contents` to a temporary file beside `output`, then renames it
-/// over `output`: a failure leaves no file and `output` as it was.
+/// Writes `contents` to a temporary file beside `output`, to be renamed
+/// over it when committed.
 #[cfg(feature = "minisign")]
-pub(crate) fn write_file(output: &Path, contents: &[u8]) -> Result<(), Error> {
+pub(crate) fn stage_file(output: &Path, contents: &[u8]) -> Result<Staged, Error> {
     use std::io::Write;
 
     let temp = TempFile::beside(output);
@@ -83,17 +126,17 @@ pub(crate) fn write_file(output: &Path, contents: &[u8]) -> Result<(), Error> {
     file.write_all(contents)
         .and_then(|()| file.sync_all())
         .map_err(|e| Error::io("writing the temporary file", e))?;
-    temp.commit(file, output)
+    Ok(temp.stage(file, output))
 }
 
 impl TempFile {
-    /// Renames the finished copy over `output`. `file` is closed first,
-    /// since Windows can't rename an open file.
-    pub(crate) fn commit(mut self, file: File, output: &Path) -> Result<(), Error> {
+    /// The finished copy, ready to be renamed over `output`. `file` is
+    /// closed first, since Windows can't rename an open file.
+    pub(crate) fn stage(self, file: File, output: &Path) -> Staged {
         drop(file);
-        fs::rename(&self.path, output)
-            .map_err(|e| Error::io(format!("replacing {}", output.display()), e))?;
-        self.committed = true;
-        Ok(())
+        Staged {
+            temp: self,
+            destination: output.to_path_buf(),
+        }
     }
 }

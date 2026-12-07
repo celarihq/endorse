@@ -24,7 +24,7 @@ use cfb::{CompoundFile, Entry};
 
 use crate::authenticode::{self, SignOptions, Subject};
 use crate::backend::{CryptoBackend, Digest, Hasher};
-use crate::output::{Report, TempFile, working_copy};
+use crate::output::{Report, Staged, TempFile, working_copy};
 use crate::timestamp::Timestamper;
 use crate::{DigestAlgorithm, Error, KeySource};
 
@@ -287,11 +287,13 @@ fn write_signature(
     write(cf).map_err(|e| Error::io("writing the signature", e))
 }
 
-fn finish(temp: TempFile, cf: CompoundFile<File>, output: &Path) -> Result<(), Error> {
+/// Puts the changed copy on disk and closes it, ready to be renamed over
+/// `output`.
+fn finish(temp: TempFile, cf: CompoundFile<File>, output: &Path) -> Result<Staged, Error> {
     let file = cf.into_inner();
     file.sync_all()
         .map_err(|e| Error::io("writing the signed file", e))?;
-    temp.commit(file, output)
+    Ok(temp.stage(file, output))
 }
 
 /// Signs the MSI at `input` and writes the result to `output` (which may be
@@ -305,6 +307,22 @@ pub fn sign_file<B: CryptoBackend>(
     options: &SignOptions,
     timestamper: Option<&dyn Timestamper>,
 ) -> Result<Report, Error> {
+    let (staged, report) = stage_file::<B>(input, output, algorithm, key, options, timestamper)?;
+    staged.commit()?;
+    Ok(report)
+}
+
+/// Does all of [`sign_file`] but the last step: the signed file is left
+/// beside `output`, to be put in place with [`Staged::commit`]. Until
+/// then `output` is as it was.
+pub fn stage_file<B: CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    algorithm: DigestAlgorithm,
+    key: &dyn KeySource,
+    options: &SignOptions,
+    timestamper: Option<&dyn Timestamper>,
+) -> Result<(Staged, Report), Error> {
     let (temp, file) = working_copy(input, output)?;
     let mut cf = open(file)?;
     let ex = metadata_digest::<B, _>(&cf, algorithm)?;
@@ -318,10 +336,13 @@ pub fn sign_file<B: CryptoBackend>(
         timestamper,
     )?;
     write_signature(&mut cf, &signature.pkcs7, Some(ex.as_bytes()))?;
-    finish(temp, cf, output)?;
-    Ok(Report {
-        timestamp_server: signature.timestamp_server,
-    })
+    let staged = finish(temp, cf, output)?;
+    Ok((
+        staged,
+        Report {
+            timestamp_server: signature.timestamp_server,
+        },
+    ))
 }
 
 /// What a signed file holds and what it should hold.
@@ -366,7 +387,7 @@ pub fn timestamp_file<B: CryptoBackend>(
     let found = check::<B, _>(&mut cf)?;
     let (new_pkcs7, stamp) = authenticode::restamp(&found.pkcs7, timestamper, timestamp_digest)?;
     write_signature(&mut cf, &new_pkcs7, found.ex.as_deref())?;
-    finish(temp, cf, output)?;
+    finish(temp, cf, output)?.commit()?;
     Ok(Report {
         timestamp_server: Some(stamp.server),
     })

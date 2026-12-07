@@ -1254,3 +1254,409 @@ session = "agent"
         stderr(&out)
     );
 }
+
+// ---- Several profiles in one run ----
+
+/// An Authenticode profile and a Minisign one, neither needing a password.
+const FLOW_PROFILES: &str = r#"
+[profiles.release]
+provider = "file"
+key = "keys/leaf.key"
+cert = "keys/chain.pem"
+timestamp = false
+
+[profiles.updates]
+format = "minisign"
+provider = "file"
+key = "keys/minisign-nopw.key"
+public_key = "keys/minisign-nopw.pub"
+"#;
+
+impl Project {
+    /// The names in `build/out`, sorted: the files and any left-over
+    /// temporary ones.
+    fn out_entries(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.0.join("build").join("out"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+/// Whether `signature` verifies over `bytes` with minisign-nopw.pub.
+fn minisig_verifies(p: &Project, bytes: &[u8], signature: &Path) -> bool {
+    let public = minisign_verify::PublicKey::decode(
+        &fs::read_to_string(p.0.join("keys").join("minisign-nopw.pub")).unwrap(),
+    )
+    .unwrap();
+    let sig = minisign_verify::Signature::decode(&fs::read_to_string(signature).unwrap()).unwrap();
+    public.verify(bytes, &sig, false).is_ok()
+}
+
+#[test]
+fn a_flow_signs_with_authenticode_then_minisigns_the_signed_file() {
+    let p = Project::new("flow", FLOW_PROFILES);
+    fs::copy(p.app(), p.out("two.exe")).unwrap();
+    let out = p.run(
+        &["-v", "sign", "-p", "release,updates", "app.exe", "two.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("signed app.exe (no timestamp)")
+            && err.contains("signed app.exe (Minisign, key ID")
+            && err.contains("signed two.exe (Minisign, key ID"),
+        "{err}"
+    );
+    assert!(!err.contains("no longer matches"), "no warning: {err}");
+    assert!(p.is_signed());
+
+    // The signature is over the signed file, not the original.
+    let signature = p.out("app.exe.minisig");
+    let trusted = p.minisign_verify("app.exe", &signature, "minisign-nopw.pub");
+    assert!(trusted.ends_with("\tfile:app.exe\thashed"), "{trusted}");
+    let original = fs::read(Path::new(FIXTURES).join("tiny-x86_64.exe")).unwrap();
+    assert!(!minisig_verifies(&p, &original, &signature));
+    p.minisign_verify("two.exe", &p.out("two.exe.minisig"), "minisign-nopw.pub");
+    assert_eq!(
+        p.out_entries(),
+        ["app.exe", "app.exe.minisig", "two.exe", "two.exe.minisig"],
+        "no temporary files"
+    );
+
+    // The same profiles from ENDORSE_PROFILE, and repeated -p.
+    fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), p.app()).unwrap();
+    fs::remove_file(&signature).unwrap();
+    let out = p.run(
+        &["sign", "app.exe"],
+        &[("ENDORSE_PROFILE", "release,updates")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p.is_signed());
+    p.minisign_verify("app.exe", &signature, "minisign-nopw.pub");
+    fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), p.app()).unwrap();
+    fs::remove_file(&signature).unwrap();
+    let out = p.run(&["sign", "-p", "release", "-p", "updates", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p.is_signed());
+    p.minisign_verify("app.exe", &signature, "minisign-nopw.pub");
+}
+
+#[test]
+fn the_wrong_order_is_refused_before_anything_else() {
+    // Had the order not been refused first, the timestamp preflight would
+    // fail on the closed port, or the missing input would be reported.
+    let toml = FLOW_PROFILES
+        .replace(
+            "timestamp = false",
+            "[profiles.release.timestamp]\nurls = [\"http://127.0.0.1:9\"]\nretries = 1",
+        )
+        .replace(
+            "public_key = \"keys/minisign-nopw.pub\"",
+            "public_key = \"keys/minisign-nopw.pub\"\ntrusted_comment = \"${input.note}\"\n\n\
+             [profiles.updates.inputs.note]\nenv = \"RELEASE_NOTE\"",
+        );
+    let p = Project::new("flow-order", &toml);
+    let out = p.run(
+        &["sign", "-p", "updates,release", "app.exe"],
+        &[("CI", "true")],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "profile \"release\" (authenticode) changes the file after profile \"updates\" \
+             (minisign) has signed it; put \"release\" before \"updates\""
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("127.0.0.1"), "no preflight: {err}");
+    assert!(
+        !err.contains("missing values") && !err.contains("RELEASE_NOTE"),
+        "{err}"
+    );
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"]);
+}
+
+#[test]
+fn two_steps_of_one_format_are_refused() {
+    let toml = format!(
+        "{FLOW_PROFILES}\n[profiles.release2]\nprovider = \"file\"\nkey = \"keys/leaf.key\"\n\
+         cert = \"keys/chain.pem\"\ntimestamp = false\n\n[profiles.updates2]\n\
+         format = \"minisign\"\nprovider = \"file\"\nkey = \"keys/minisign-nopw.key\"\n"
+    );
+    let p = Project::new("flow-twice", &toml);
+    let cases = [
+        (
+            "release,release2",
+            "profiles \"release\" and \"release2\" both sign with authenticode: the second \
+             signature would replace the first",
+        ),
+        (
+            "updates,updates2",
+            "profiles \"updates\" and \"updates2\" both sign with minisign: both would write the \
+             same FILE.minisig",
+        ),
+        ("release,release", "profile \"release\" is named twice"),
+        ("updates,updates", "profile \"updates\" is named twice"),
+        (
+            "release,updates,release2",
+            "profiles \"release\" and \"release2\" both sign with authenticode",
+        ),
+        ("release,", "has an empty profile name"),
+    ];
+    for (profiles, expected) in cases {
+        let out = p.run(&["sign", "-p", profiles, "app.exe"], &[]);
+        assert!(!out.status.success(), "{profiles}");
+        assert!(
+            stderr(&out).contains(expected),
+            "{expected:?} in: {}",
+            stderr(&out)
+        );
+    }
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"]);
+}
+
+#[test]
+fn a_flow_is_all_or_nothing() {
+    // The Minisign key isn't the one its profile's .pub names: refused when
+    // the keys are checked, before anything is signed.
+    let p = Project::new(
+        "flow-atomic",
+        &FLOW_PROFILES.replace(
+            "public_key = \"keys/minisign-nopw.pub\"",
+            "public_key = \"keys/minisign.pub\"",
+        ),
+    );
+    let out = p.run(&["sign", "-p", "release,updates", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("isn't the one in the public key file"),
+        "{err}"
+    );
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"]);
+
+    // A trusted comment too long for minisign: refused once the signed file
+    // is staged, which is then thrown away.
+    let p = Project::new("flow-atomic2", FLOW_PROFILES);
+    let long = "x".repeat(9000);
+    let out = p.run(
+        &[
+            "sign",
+            "-p",
+            "release,updates",
+            "--trusted-comment",
+            &long,
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("minisign reads at most 8172"), "{err}");
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"], "no temporary files left");
+
+    // The one gap: the last rename fails (here a folder is in the way)
+    // after the signed file is in place. The error says so.
+    fs::create_dir(p.out("app.exe.minisig")).unwrap();
+    let out = p.run(&["sign", "-p", "release,updates", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("app.exe is signed, but its Minisign signature wasn't written")
+            && err.contains("run the same command again"),
+        "{err}"
+    );
+    assert!(p.is_signed());
+    assert_eq!(
+        p.out_entries(),
+        ["app.exe", "app.exe.minisig"],
+        "no temporary files left"
+    );
+}
+
+#[test]
+fn missing_inputs_of_every_profile_are_reported_together() {
+    let p = Project::new(
+        "flow-missing",
+        r#"
+[profiles.release]
+provider = "file"
+key = "keys/leaf-aes.pfx"
+password = "${input.pfx_password}"
+timestamp = false
+
+[profiles.release.inputs.pfx_password]
+env = "SIGN_PFX_PASSWORD"
+prompt = "Password for leaf-aes.pfx"
+secret = true
+
+[profiles.updates]
+format = "minisign"
+provider = "file"
+key = "keys/minisign.key"
+password = "${input.key_password}"
+
+[profiles.updates.inputs.key_password]
+env = "MINISIGN_PASSWORD"
+prompt = "Password for minisign.key"
+secret = true
+"#,
+    );
+    let out = p.run(
+        &["sign", "-p", "release,updates", "app.exe"],
+        &[("CI", "true")],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("profile \"release\"")
+            && err.contains("set SIGN_PFX_PASSWORD")
+            && err.contains("profile \"updates\"")
+            && err.contains("set MINISIGN_PASSWORD"),
+        "{err}"
+    );
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"]);
+}
+
+#[test]
+fn a_flow_with_an_output_file() {
+    let p = Project::new("flow-o", FLOW_PROFILES);
+    let out = p.run(
+        &["sign", "-p", "release,updates", "-o", "out.exe", "app.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p.app_unchanged(), "the input is only read");
+    let original = fs::read(Path::new(FIXTURES).join("tiny-x86_64.exe")).unwrap();
+    assert!(fs::read(p.out("out.exe")).unwrap().len() > original.len());
+    let trusted = p.minisign_verify("out.exe", &p.out("out.exe.minisig"), "minisign-nopw.pub");
+    assert!(trusted.ends_with("\tfile:out.exe\thashed"), "{trusted}");
+    assert_eq!(p.out_entries(), ["app.exe", "out.exe", "out.exe.minisig"]);
+}
+
+#[test]
+fn flags_and_commands_with_several_profiles() {
+    let p = Project::new("flow-flags", FLOW_PROFILES);
+    let out = p.run(
+        &[
+            "sign",
+            "-p",
+            "release,updates",
+            "--format",
+            "minisign",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--format can't be used with several profiles"),
+        "{}",
+        stderr(&out)
+    );
+    for command in [
+        &["timestamp", "app.exe"][..],
+        &["logout"],
+        &["agent", "status"],
+    ] {
+        let mut args = vec!["-p", "release,updates"];
+        args.extend_from_slice(command);
+        let out = p.run(&args, &[]);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            stderr(&out).contains("works with one profile, and 2 were given (release, updates)"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+
+    // Each step takes its own format's flags.
+    let out = p.run(
+        &[
+            "-v",
+            "sign",
+            "-p",
+            "release,updates",
+            "--description",
+            "Test App",
+            "--trusted-comment",
+            "release 1.0",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let trusted = p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
+    assert_eq!(trusted, "release 1.0");
+    assert!(p.is_signed());
+}
+
+#[test]
+fn a_minisig_left_behind_by_authenticode_gets_a_warning() {
+    let p = Project::new("flow-stale", FLOW_PROFILES);
+    let out = p.run(&["sign", "-p", "updates", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+
+    let out = p.run(&["sign", "-p", "release", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("warning: app.exe.minisig no longer matches app.exe")
+            && err.contains("make that Minisign signature again"),
+        "{err}"
+    );
+    assert!(!minisig_verifies(
+        &p,
+        &fs::read(p.app()).unwrap(),
+        &p.out("app.exe.minisig")
+    ));
+
+    // A flow writes it again, so says nothing.
+    let out = p.run(&["sign", "-p", "release,updates", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+    p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
+
+    // Signing again with the same key and no timestamp gives the same
+    // bytes, so the signature beside the file still matches: no warning.
+    let out = p.run(&["sign", "-p", "release", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+    p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
+}
+
+#[test]
+fn a_flow_step_can_sign_through_its_agent() {
+    // The default is the agent's profile, so that `Agents` stops it at the
+    // end with a plain `endorse agent stop`.
+    let toml = format!(
+        "default = \"updates\"\n{}",
+        FLOW_PROFILES.replace(
+            "public_key = \"keys/minisign-nopw.pub\"",
+            "public_key = \"keys/minisign-nopw.pub\"\nsession = \"agent\"",
+        )
+    );
+    let p = Project::new("flow-agent", &toml);
+    let agents = Agents::new(&p, "flow");
+    let out = agents.run(&["-v", "sign", "-p", "release,updates", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("logging in through the agent for profile \"updates\""),
+        "{}",
+        stderr(&out)
+    );
+    assert!(p.is_signed());
+    p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
+    assert_eq!(agents.sockets(), 1);
+}

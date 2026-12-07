@@ -368,12 +368,13 @@ pub struct SignOptions {
     pub untrusted_comment: Option<String>,
 }
 
-/// The trusted comment minisign writes when given none.
-fn default_trusted_comment(input: &Path) -> String {
+/// The trusted comment minisign writes when given none, for the file at
+/// `artifact`.
+fn default_trusted_comment(artifact: &Path) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let name = input
+    let name = artifact
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -420,6 +421,13 @@ pub fn sign_file(
     public: &PublicKey,
     options: &SignOptions,
 ) -> Result<(), Error> {
+    stage_file(input, input, output, key, public, options)?.commit()
+}
+
+/// Checks that `key` can make Minisign signatures that `public` verifies:
+/// it must be Ed25519, and `public`'s key. [`sign_file`] checks this
+/// first; a caller with other work before it can check sooner.
+pub fn check_key(key: &dyn KeySource, public: &PublicKey) -> Result<(), Error> {
     let algorithm = key.key_algorithm();
     if algorithm != KeyAlgorithm::Ed25519 {
         return Err(Error::Key(format!(
@@ -432,6 +440,25 @@ pub fn sign_file(
             public.key_id_hex()
         )));
     }
+    Ok(())
+}
+
+/// Does all of [`sign_file`] but the last step: the signature file is left
+/// beside `output`, to be put in place with [`Staged::commit`](crate::Staged::commit).
+///
+/// The bytes signed are `input`'s, but the default trusted comment names
+/// `artifact`, the path those bytes will have: they may be waiting in a
+/// temporary file, such as a signed file another step has staged, whose
+/// name mustn't end up in the signature.
+pub fn stage_file(
+    input: &Path,
+    artifact: &Path,
+    output: &Path,
+    key: &dyn KeySource,
+    public: &PublicKey,
+    options: &SignOptions,
+) -> Result<crate::Staged, Error> {
+    check_key(key, public)?;
     let untrusted = options
         .untrusted_comment
         .as_deref()
@@ -439,10 +466,10 @@ pub fn sign_file(
     check_comment("untrusted", untrusted, UNTRUSTED_MAX)?;
     let trusted = match &options.trusted_comment {
         Some(c) => c.clone(),
-        None => default_trusted_comment(input),
+        None => default_trusted_comment(artifact),
     };
     check_comment("trusted", &trusted, TRUSTED_MAX)?;
-    if is_same_file(input, output) {
+    if is_same_file(input, output) || is_same_file(artifact, output) {
         return Err(Error::Unsupported(
             "the signature file can't be the file being signed".into(),
         ));
@@ -466,7 +493,7 @@ pub fn sign_file(
         Base64::encode_string(&signature_line),
         Base64::encode_string(&global)
     );
-    crate::output::write_file(output, text.as_bytes())
+    crate::output::stage_file(output, text.as_bytes())
 }
 
 /// Has `key` sign `message`, and checks the signature against `verifying`.

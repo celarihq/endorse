@@ -8,7 +8,8 @@
 //! Output is atomic: the input is copied to a temporary file beside the
 //! output, everything is hashed, signed and checked before that copy is
 //! changed, and only then is it renamed over the output. A failure at any
-//! point leaves the output path as it was.
+//! point leaves the output path as it was. [`stage_file`] stops short of
+//! the rename, for a caller with more to do first.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -16,7 +17,7 @@ use std::path::Path;
 
 use crate::authenticode::{self, SignOptions, Subject};
 use crate::backend::{CryptoBackend, Digest, Hasher};
-pub use crate::output::Report;
+pub use crate::output::{Report, Staged};
 use crate::output::{TempFile, working_copy};
 use crate::timestamp::Timestamper;
 use crate::{DigestAlgorithm, Error, KeySource};
@@ -263,16 +264,16 @@ fn win_certificate(pkcs7: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 /// Writes `pkcs7` as the file's only signature: replaces any certificate
-/// table, pads the image, fixes the directory entry and checksum, then
-/// renames the working copy over `output`.
-fn embed_and_commit(
+/// table, pads the image, fixes the directory entry and checksum, and
+/// closes the working copy, ready to be renamed over `output`.
+fn embed(
     temp: TempFile,
     mut file: File,
     layout: &Layout,
     scan: &Scan,
     pkcs7: &[u8],
     output: &Path,
-) -> Result<(), Error> {
+) -> Result<Staged, Error> {
     let cert = win_certificate(pkcs7)?;
     let table_offset = layout.image_end() + scan.padding;
     let table_offset_u32 = u32::try_from(table_offset)
@@ -301,7 +302,7 @@ fn embed_and_commit(
         file.sync_all()
     };
     write(&mut file).map_err(|e| Error::io("writing the signed file", e))?;
-    temp.commit(file, output)
+    Ok(temp.stage(file, output))
 }
 
 /// Signs the PE file at `input` and writes the result to `output` (which
@@ -316,6 +317,22 @@ pub fn sign_file<B: CryptoBackend>(
     options: &SignOptions,
     timestamper: Option<&dyn Timestamper>,
 ) -> Result<Report, Error> {
+    let (staged, report) = stage_file::<B>(input, output, algorithm, key, options, timestamper)?;
+    staged.commit()?;
+    Ok(report)
+}
+
+/// Does all of [`sign_file`] but the last step: the signed file is left
+/// beside `output`, to be put in place with [`Staged::commit`]. Until
+/// then `output` is as it was.
+pub fn stage_file<B: CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    algorithm: DigestAlgorithm,
+    key: &dyn KeySource,
+    options: &SignOptions,
+    timestamper: Option<&dyn Timestamper>,
+) -> Result<(Staged, Report), Error> {
     let (temp, mut file) = working_copy(input, output)?;
     // Everything that can fail happens before the copy is changed.
     let layout = read_layout(&mut file)?;
@@ -328,10 +345,13 @@ pub fn sign_file<B: CryptoBackend>(
         options,
         timestamper,
     )?;
-    embed_and_commit(temp, file, &layout, &scan, &signature.pkcs7, output)?;
-    Ok(Report {
-        timestamp_server: signature.timestamp_server,
-    })
+    let staged = embed(temp, file, &layout, &scan, &signature.pkcs7, output)?;
+    Ok((
+        staged,
+        Report {
+            timestamp_server: signature.timestamp_server,
+        },
+    ))
 }
 
 /// Reads the PKCS#7 signature from a signed file's certificate table.
@@ -383,7 +403,7 @@ pub fn timestamp_file<B: CryptoBackend>(
         ));
     }
     let (new_pkcs7, stamp) = authenticode::restamp(&pkcs7, timestamper, timestamp_digest)?;
-    embed_and_commit(temp, file, &layout, &scan, &new_pkcs7, output)?;
+    embed(temp, file, &layout, &scan, &new_pkcs7, output)?.commit()?;
     Ok(Report {
         timestamp_server: Some(stamp.server),
     })

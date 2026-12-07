@@ -10,8 +10,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use endorse_config::{
-    AzureLogin, CodeSource, Config, Environment, Format, Provider, SessionMode, TimestampSettings,
-    TokenChoice, UserConfig, process_var,
+    AzureLogin, CodeSource, Config, Environment, Format, Profile, Provider, Resolved, SessionMode,
+    TimestampSettings, TokenChoice, UserConfig, process_var,
 };
 use endorse_core::DigestAlgorithm;
 use endorse_core::KeySource;
@@ -42,9 +42,11 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// Profile from the configuration file. Default: ENDORSE_PROFILE, the
-    /// file's `default`, or its only profile.
-    #[arg(short, long, global = true, value_name = "NAME")]
-    profile: Option<String>,
+    /// file's `default`, or its only profile. `sign` takes several, comma-
+    /// separated or repeated, and applies them in order: `-p release,updates`
+    /// signs with Authenticode, then with Minisign over the signed file.
+    #[arg(short, long, global = true, value_name = "NAME", value_delimiter = ',')]
+    profile: Vec<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -165,9 +167,10 @@ struct SignArgs {
     #[arg(long)]
     no_aia: bool,
 
-    /// Write the signed file here instead of replacing the input (Minisign:
-    /// the signature file, instead of FILE.minisig). Only with one input
-    /// file.
+    /// Write the signed file here instead of replacing the input (Minisign
+    /// alone: the signature file, instead of FILE.minisig; after an
+    /// Authenticode profile, Minisign signs this file, in FILE.minisig).
+    /// Only with one input file.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
@@ -265,10 +268,43 @@ fn load_config(cli: &Cli) -> Result<Option<Config>, String> {
     .map_err(|e| e.to_string())
 }
 
-fn profile_name(cli: &Cli) -> Option<String> {
-    cli.profile
-        .clone()
-        .or_else(|| process_var("ENDORSE_PROFILE"))
+/// The profiles asked for, in order: from --profile (comma-separated, maybe
+/// repeated), else ENDORSE_PROFILE (comma-separated too). Empty when
+/// neither names any.
+fn profile_names(cli: &Cli) -> Result<Vec<String>, String> {
+    let (names, from) = if !cli.profile.is_empty() {
+        (cli.profile.clone(), "--profile")
+    } else if let Some(value) = process_var("ENDORSE_PROFILE") {
+        (
+            value.split(',').map(String::from).collect(),
+            "ENDORSE_PROFILE",
+        )
+    } else {
+        return Ok(Vec::new());
+    };
+    let names: Vec<String> = names.iter().map(|n| n.trim().to_string()).collect();
+    if names.iter().any(String::is_empty) {
+        return Err(format!(
+            "{from} has an empty profile name; separate names with single commas, as in \
+             release,updates"
+        ));
+    }
+    Ok(names)
+}
+
+/// The profile for a command that works with one: `command` names it in
+/// the error when several are given.
+fn profile_name(cli: &Cli, command: &str) -> Result<Option<String>, String> {
+    let mut names = profile_names(cli)?;
+    if names.len() > 1 {
+        return Err(format!(
+            "`endorse {command}` works with one profile, and {} were given ({}); only `endorse \
+             sign` takes several",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    Ok(names.pop())
 }
 
 fn is_pfx(path: &Path, data: &[u8]) -> bool {
@@ -607,10 +643,13 @@ fn check_output(output: Option<&PathBuf>, files: &[PathBuf]) -> Result<(), Strin
     Ok(())
 }
 
-/// Everything `sign` needs, from flags and, without --key, a profile.
-enum Plan {
-    Authenticode(AuthenticodePlan),
-    Minisign(MinisignPlan),
+/// Everything `sign` needs, from flags and, without --key, its profiles:
+/// a step for each format the run signs in. A run with several profiles
+/// has passed [`endorse_config::check_flow`], so it has at most one step of
+/// each, and the Authenticode step, which changes the file, comes first.
+struct Plan {
+    authenticode: Option<AuthenticodePlan>,
+    minisign: Option<MinisignPlan>,
 }
 
 struct AuthenticodePlan {
@@ -627,8 +666,9 @@ struct MinisignPlan {
     options: minisign::SignOptions,
 }
 
-/// Refuses flags that don't apply to `format`, before anything is opened.
-fn refuse_flags(args: &SignArgs, format: Format) -> Result<(), String> {
+/// Refuses flags for a format the run has no step in, before anything is
+/// opened. A flag for a format the run does sign in goes to that step.
+fn refuse_flags(args: &SignArgs, formats: &[Format]) -> Result<(), String> {
     use Format::{Authenticode, Minisign};
     let t = &args.timestamp;
     let flags: &[(&str, bool, Format)] = &[
@@ -657,26 +697,32 @@ fn refuse_flags(args: &SignArgs, format: Format) -> Result<(), String> {
             Minisign,
         ),
     ];
-    let stray: Vec<&str> = flags
-        .iter()
-        .filter(|(_, set, only)| *set && *only != format)
-        .map(|(name, ..)| *name)
-        .collect();
-    if stray.is_empty() {
-        return Ok(());
+    for absent in [Authenticode, Minisign] {
+        if formats.contains(&absent) {
+            continue;
+        }
+        let stray: Vec<&str> = flags
+            .iter()
+            .filter(|(_, set, only)| *set && *only == absent)
+            .map(|(name, ..)| *name)
+            .collect();
+        if stray.is_empty() {
+            continue;
+        }
+        let are = if stray.len() == 1 { "is" } else { "are" };
+        let stray = stray.join(", ");
+        return Err(match absent {
+            Authenticode => format!(
+                "{stray} {are} for Authenticode; a Minisign signature has no certificate, digest \
+                 choice or timestamp"
+            ),
+            Minisign => format!(
+                "{stray} {are} for Minisign signatures; add --format minisign (or set \
+                 `format = \"minisign\"` in the profile)"
+            ),
+        });
     }
-    let are = if stray.len() == 1 { "is" } else { "are" };
-    let stray = stray.join(", ");
-    Err(match format {
-        Minisign => format!(
-            "{stray} {are} for Authenticode; a Minisign signature has no certificate, digest \
-             choice or timestamp"
-        ),
-        Authenticode => format!(
-            "{stray} {are} for Minisign signatures; add --format minisign (or set \
-             `format = \"minisign\"` in the profile)"
-        ),
-    })
+    Ok(())
 }
 
 fn not_a_minisign_key(path: &Path) -> String {
@@ -696,11 +742,11 @@ fn read_public_key(path: &Path) -> Result<minisign::PublicKey, String> {
 
 fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
     if let Some(key_path) = &args.key {
-        if cli.profile.is_some() {
+        if !cli.profile.is_empty() {
             return Err("--key and --profile can't be used together".into());
         }
         let format = args.format.unwrap_or_default();
-        refuse_flags(args, format)?;
+        refuse_flags(args, &[format])?;
         let password = args
             .password_env
             .as_deref()
@@ -718,14 +764,18 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
                     Some(path) => read_public_key(path)?,
                     None => key.public(),
                 };
-                Ok(Plan::Minisign(MinisignPlan {
-                    key: Box::new(key),
-                    public,
-                    options: minisign::SignOptions {
-                        trusted_comment: args.trusted_comment.clone(),
-                        untrusted_comment: None,
-                    },
-                }))
+                check_minisign_key(&key, &public, Some(key_path))?;
+                Ok(Plan {
+                    authenticode: None,
+                    minisign: Some(MinisignPlan {
+                        key: Box::new(key),
+                        public,
+                        options: minisign::SignOptions {
+                            trusted_comment: args.trusted_comment.clone(),
+                            untrusted_comment: None,
+                        },
+                    }),
+                })
             }
             (Format::Minisign, LoadedKey::File(_)) => Err(not_a_minisign_key(key_path)),
             (Format::Authenticode, LoadedKey::Minisign(_)) => Err(format!(
@@ -735,18 +785,55 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
             (Format::Authenticode, LoadedKey::File(key)) => {
                 let key: Box<dyn KeySource> = Box::new(key);
                 check_signing_certificate(key.as_ref(), Some(key_path))?;
-                Ok(Plan::Authenticode(authenticode_plan(cli, args, key, None)))
+                Ok(Plan {
+                    authenticode: Some(authenticode_plan(cli, args, key, None)),
+                    minisign: None,
+                })
             }
         };
+    }
+    plan_profiles(cli, args)
+}
+
+/// The plan for the run's profiles, one or several, applied in order. Each
+/// stage is done for every profile before the next begins, so nothing is
+/// opened for one profile that another could have refused first: the
+/// order is checked, then every input is resolved, then the keys are
+/// opened, then checked, all before any file is read.
+fn plan_profiles(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
+    let names = profile_names(cli)?;
+    if names.len() > 1 && args.format.is_some() {
+        return Err(
+            "--format can't be used with several profiles; each signs in the format its profile \
+             sets"
+                .into(),
+        );
     }
     let config = load_config(cli)?.ok_or(
         "nothing to sign with: pass --key, or add an endorse.toml with a profile (see the README)",
     )?;
-    let profile = config
-        .profile(profile_name(cli).as_deref())
-        .map_err(|e| e.to_string())?;
-    let format = args.format.unwrap_or(profile.format());
-    refuse_flags(args, format)?;
+    let profiles: Vec<Profile<'_>> = if names.is_empty() {
+        vec![config.profile(None).map_err(|e| e.to_string())?]
+    } else {
+        names
+            .iter()
+            .map(|n| config.profile(Some(n)).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?
+    };
+    // --format replaces a single profile's own.
+    let formats: Vec<Format> = match (profiles.as_slice(), args.format) {
+        ([_], Some(format)) => vec![format],
+        _ => profiles.iter().map(Profile::format).collect(),
+    };
+    let steps: Vec<(&str, Format)> = profiles
+        .iter()
+        .map(Profile::name)
+        .zip(formats.iter().copied())
+        .collect();
+    endorse_config::check_flow(&steps).map_err(|e| e.to_string())?;
+    refuse_flags(args, &formats)?;
+
+    // An --input goes to every profile that has an input of that name.
     let overrides: BTreeMap<String, String> = args.input.iter().cloned().collect();
     let prompter = prompt::Terminal;
     let env = Environment {
@@ -755,83 +842,155 @@ fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
         prompter: Some(&prompter),
         overrides: &overrides,
     };
-    let resolved = profile.resolve(&env).map_err(|e| e.to_string())?;
-    if format == Format::Minisign {
-        let public_file = args
-            .public_key
-            .as_deref()
-            .or(resolved.public_key.as_deref())
-            .map(read_public_key)
-            .transpose()?;
-        let options = minisign::SignOptions {
-            trusted_comment: args
-                .trusted_comment
-                .clone()
-                .or_else(|| resolved.trusted_comment.clone()),
-            untrusted_comment: None,
+    let mut resolved = Vec::with_capacity(profiles.len());
+    let mut problems = Vec::new();
+    for profile in &profiles {
+        match profile.resolve(&env) {
+            Ok(r) => resolved.push(r),
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+
+    // Minisign's public key, read before any key is opened or agent started.
+    let mut publics = Vec::with_capacity(resolved.len());
+    for (r, format) in resolved.iter().zip(&formats) {
+        let public = match format {
+            Format::Authenticode => None,
+            Format::Minisign => args
+                .public_key
+                .as_deref()
+                .or(r.public_key.as_deref())
+                .map(read_public_key)
+                .transpose()?,
         };
-        let (key, public): (Box<dyn KeySource>, _) = match &resolved.provider {
-            Provider::Agent => {
-                // Checked before the agent is started or logged in to.
-                let public = public_file.ok_or_else(|| {
-                    format!(
-                        "profile \"{}\" signs through the agent, so this run never opens the \
-                         minisign key and can't learn its key ID; set `public_key` in the profile \
-                         to the key's .pub file, or pass --public-key",
-                        resolved.name
-                    )
-                })?;
-                (
-                    Box::new(agent_key(&config, &profile, &env, cli.verbose)?),
-                    public,
-                )
+        if *format == Format::Minisign && public.is_none() && matches!(r.provider, Provider::Agent)
+        {
+            return Err(format!(
+                "profile \"{}\" signs through the agent, so this run never opens the minisign key \
+                 and can't learn its key ID; set `public_key` in the profile to the key's .pub \
+                 file, or pass --public-key",
+                r.name
+            ));
+        }
+        publics.push(public);
+    }
+
+    // The keys, in the profiles' order.
+    let mut authenticode = None;
+    let mut minisign = None;
+    for (((profile, r), format), public) in
+        profiles.iter().zip(&resolved).zip(&formats).zip(publics)
+    {
+        match format {
+            Format::Authenticode => {
+                let key = open_authenticode_key(&config, profile, r, &env, cli.verbose)?;
+                authenticode = Some((key, r));
             }
-            Provider::File {
-                key,
-                cert,
-                password,
-            } => {
-                match load_key_file(key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))? {
-                    LoadedKey::Minisign(secret) => {
-                        let public = public_file.unwrap_or_else(|| secret.public());
-                        (Box::new(secret), public)
-                    }
-                    LoadedKey::File(_) => return Err(not_a_minisign_key(key)),
-                }
+            Format::Minisign => {
+                let (key, public) =
+                    open_minisign_key(&config, profile, r, public, &env, cli.verbose)?;
+                minisign = Some((key, public, r));
             }
-            _ => {
-                return Err(format!(
-                    "Minisign signs with a minisign key file for now; profile \"{}\" doesn't use \
-                     the file provider",
-                    resolved.name
-                ));
-            }
-        };
-        return Ok(Plan::Minisign(MinisignPlan {
+        }
+    }
+
+    // Each key is checked before any is asked to sign.
+    if let Some((key, r)) = &authenticode {
+        check_signing_certificate(key.as_ref(), key_origin(&r.provider))?;
+    }
+    if let Some((key, public, r)) = &minisign {
+        check_minisign_key(key.as_ref(), public, key_origin(&r.provider))?;
+    }
+    Ok(Plan {
+        authenticode: authenticode.map(|(key, r)| authenticode_plan(cli, args, key, Some(r))),
+        minisign: minisign.map(|(key, public, r)| MinisignPlan {
             key,
             public,
-            options,
-        }));
-    }
-    let key = if matches!(resolved.provider, Provider::Agent) {
-        Box::new(agent_key(&config, &profile, &env, cli.verbose)?) as Box<dyn KeySource>
-    } else {
-        let login_code = || profile.login_code(&env).map_err(|e| e.to_string());
-        open_provider(&resolved.provider, &login_code, cli.verbose)?.0
-    };
-    // Errors name what they named when the key source made this check.
-    let origin = match &resolved.provider {
+            options: minisign::SignOptions {
+                trusted_comment: args
+                    .trusted_comment
+                    .clone()
+                    .or_else(|| r.trusted_comment.clone()),
+                untrusted_comment: None,
+            },
+        }),
+    })
+}
+
+/// What a key's errors are prefixed with: its file or PKCS#11 module, as
+/// when the key source itself reports a problem.
+fn key_origin(provider: &Provider) -> Option<&Path> {
+    match provider {
         Provider::File { key, .. } => Some(key.as_path()),
         Provider::Pkcs11 { module, .. } => Some(module.as_path()),
         _ => None,
-    };
-    check_signing_certificate(key.as_ref(), origin)?;
-    Ok(Plan::Authenticode(authenticode_plan(
-        cli,
-        args,
-        key,
-        Some(&resolved),
-    )))
+    }
+}
+
+/// Opens an Authenticode profile's key, through its agent if it has one.
+fn open_authenticode_key(
+    config: &Config,
+    profile: &Profile<'_>,
+    resolved: &Resolved,
+    env: &Environment<'_>,
+    verbose: bool,
+) -> Result<Box<dyn KeySource>, String> {
+    if matches!(resolved.provider, Provider::Agent) {
+        return Ok(Box::new(agent_key(config, profile, env, verbose)?));
+    }
+    let login_code = || profile.login_code(env).map_err(|e| e.to_string());
+    Ok(open_provider(&resolved.provider, &login_code, verbose)?.0)
+}
+
+/// Opens a Minisign profile's key, through its agent if it has one, with
+/// the public key the signatures name: `public_file` if given (it must be,
+/// for an agent), else the secret key's own.
+fn open_minisign_key(
+    config: &Config,
+    profile: &Profile<'_>,
+    resolved: &Resolved,
+    public_file: Option<minisign::PublicKey>,
+    env: &Environment<'_>,
+    verbose: bool,
+) -> Result<(Box<dyn KeySource>, minisign::PublicKey), String> {
+    match &resolved.provider {
+        Provider::Agent => {
+            let public = public_file.ok_or("checked: an agent's profile names its public key")?;
+            Ok((Box::new(agent_key(config, profile, env, verbose)?), public))
+        }
+        Provider::File {
+            key,
+            cert,
+            password,
+        } => match load_key_file(key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))? {
+            LoadedKey::Minisign(secret) => {
+                let public = public_file.unwrap_or_else(|| secret.public());
+                Ok((Box::new(secret), public))
+            }
+            LoadedKey::File(_) => Err(not_a_minisign_key(key)),
+        },
+        _ => Err(format!(
+            "Minisign signs with a minisign key file for now; profile \"{}\" doesn't use the file \
+             provider",
+            resolved.name
+        )),
+    }
+}
+
+/// Refuses a key that can't make Minisign signatures `public` verifies,
+/// before it's asked to sign. `origin` (the key file) prefixes the error.
+fn check_minisign_key(
+    key: &dyn KeySource,
+    public: &minisign::PublicKey,
+    origin: Option<&Path>,
+) -> Result<(), String> {
+    minisign::check_key(key, public).map_err(|e| match origin {
+        Some(path) => format!("{}: {e}", path.display()),
+        None => e.to_string(),
+    })
 }
 
 /// The Authenticode settings, from flags over the profile's.
@@ -914,51 +1073,15 @@ fn complete_chain(key: Box<dyn KeySource>, verbose: bool) -> Box<dyn KeySource> 
 
 fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
     check_output(args.output.as_ref(), &args.files)?;
-    match plan_signing(cli, args)? {
-        Plan::Authenticode(plan) => sign_authenticode(cli, args, &plan),
-        Plan::Minisign(plan) => sign_minisign(cli, args, &plan),
-    }
-}
-
-/// Where a file's Minisign signature goes: beside it, named after it.
-fn minisig_path(file: &Path) -> PathBuf {
-    let mut name = file.as_os_str().to_owned();
-    name.push(".");
-    name.push(minisign::EXTENSION);
-    PathBuf::from(name)
-}
-
-/// Writes a `.minisig` beside each file (or to -o); the files themselves
-/// are only read. No timestamp server is involved.
-fn sign_minisign(cli: &Cli, args: &SignArgs, plan: &MinisignPlan) -> Result<(), String> {
-    for file in &args.files {
-        let output = match &args.output {
-            Some(o) => o.clone(),
-            None => minisig_path(file),
-        };
-        minisign::sign_file(
-            file,
-            &output,
-            plan.key.as_ref(),
-            &plan.public,
-            &plan.options,
-        )
-        .map_err(|e| format!("{}: {e}", file.display()))?;
-        if cli.verbose {
-            eprintln!(
-                "signed {} (Minisign, key ID {}): {}",
-                file.display(),
-                plan.public.key_id_hex(),
-                output.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-fn sign_authenticode(cli: &Cli, args: &SignArgs, plan: &AuthenticodePlan) -> Result<(), String> {
-    let tsa = timestamp_client(&plan.timestamp);
-    if plan.timestamp.enabled && plan.timestamp.preflight {
+    let plan = plan_signing(cli, args)?;
+    let tsa = plan
+        .authenticode
+        .as_ref()
+        .filter(|a| a.timestamp.enabled)
+        .map(|a| (a, timestamp_client(&a.timestamp)));
+    if let Some((a, tsa)) = &tsa
+        && a.timestamp.preflight
+    {
         // Before the key is used: no signature is spent if no server answers.
         let server = tsa.preflight().map_err(|e| match e {
             endorse_core::Error::Timestamp(msg) => {
@@ -970,38 +1093,172 @@ fn sign_authenticode(cli: &Cli, args: &SignArgs, plan: &AuthenticodePlan) -> Res
             eprintln!("timestamp server answering: {server}");
         }
     }
-    let timestamper: Option<&dyn Timestamper> = if plan.timestamp.enabled {
-        Some(&tsa)
-    } else {
-        None
-    };
+    let timestamper = tsa.as_ref().map(|(_, t)| t as &dyn Timestamper);
     for file in &args.files {
-        let output = args.output.as_deref().unwrap_or(file);
-        let report = endorse_core::sign_file::<RustCrypto>(
-            file,
-            output,
-            plan.digest,
-            plan.key.as_ref(),
-            &plan.options,
-            timestamper,
-        )
-        .map_err(|e| format!("{}: {e}", file.display()))?;
+        sign_one(cli, args, &plan, timestamper, file)?;
+    }
+    Ok(())
+}
+
+/// Signs one file with every step of the plan. Each step's result waits
+/// beside its destination until all of them have been made and checked;
+/// only then is the signed file put in place, then its `.minisig`. A
+/// failure before that leaves everything as it was.
+fn sign_one(
+    cli: &Cli,
+    args: &SignArgs,
+    plan: &Plan,
+    timestamper: Option<&dyn Timestamper>,
+    file: &Path,
+) -> Result<(), String> {
+    let failed = |e: endorse_core::Error| format!("{}: {e}", file.display());
+    // The signed file: replacing the input, or at -o. A Minisign signature
+    // signs its final bytes and goes beside it.
+    let artifact = match (&plan.authenticode, &args.output) {
+        (Some(_), Some(output)) => output.as_path(),
+        _ => file,
+    };
+    let signed = match &plan.authenticode {
+        Some(a) => Some(
+            endorse_core::stage_file::<RustCrypto>(
+                file,
+                artifact,
+                a.digest,
+                a.key.as_ref(),
+                &a.options,
+                timestamper,
+            )
+            .map_err(failed)?,
+        ),
+        None => None,
+    };
+    let signature = match &plan.minisign {
+        Some(m) => {
+            let output = match (&plan.authenticode, &args.output) {
+                (None, Some(output)) => output.clone(),
+                _ => minisig_path(artifact),
+            };
+            // The bytes Authenticode has staged, if it ran; they're signed
+            // under the name they'll have.
+            let bytes = signed.as_ref().map_or(file, |(staged, _)| staged.path());
+            let staged = minisign::stage_file(
+                bytes,
+                artifact,
+                &output,
+                m.key.as_ref(),
+                &m.public,
+                &m.options,
+            )
+            .map_err(failed)?;
+            Some((staged, m.public.key_id_hex()))
+        }
+        None => None,
+    };
+
+    if let Some((staged, report)) = signed {
+        // Found out before the rename, while both versions exist: signing
+        // again with the same key and no timestamp gives the same bytes,
+        // and a `.minisig` beside them then still matches.
+        let stale = signature.is_none()
+            && minisig_path(artifact).exists()
+            && !same_bytes(staged.path(), artifact);
+        staged.commit().map_err(failed)?;
         if cli.verbose {
             match report.timestamp_server {
-                Some(server) => eprintln!("signed {} (timestamp: {server})", output.display()),
-                None => eprintln!("signed {} (no timestamp)", output.display()),
+                Some(server) => eprintln!("signed {} (timestamp: {server})", artifact.display()),
+                None => eprintln!("signed {} (no timestamp)", artifact.display()),
             }
+        }
+        if stale {
+            warn_minisig_stale(artifact);
+        }
+    }
+    if let Some((staged, key_id)) = signature {
+        let output = staged.destination().to_path_buf();
+        staged.commit().map_err(|e| {
+            if plan.authenticode.is_some() {
+                format!(
+                    "{} is signed, but its Minisign signature wasn't written ({e}); run the same \
+                     command again to sign it again and write both",
+                    artifact.display()
+                )
+            } else {
+                failed(e)
+            }
+        })?;
+        if cli.verbose {
+            eprintln!(
+                "signed {} (Minisign, key ID {key_id}): {}",
+                artifact.display(),
+                output.display()
+            );
         }
     }
     Ok(())
 }
 
+/// Warns that the `.minisig` beside `file` no longer matches it: this run
+/// changed the file and didn't make a new one.
+fn warn_minisig_stale(file: &Path) {
+    eprintln!(
+        "warning: {} no longer matches {}, which this run changed; make that Minisign signature \
+         again",
+        minisig_path(file).display(),
+        file.display()
+    );
+}
+
+/// As [`warn_minisig_stale`], if there is a `.minisig` beside `file`: for
+/// a change that always alters the file, such as a new timestamp.
+fn warn_if_minisig_stale(file: &Path) {
+    if minisig_path(file).exists() {
+        warn_minisig_stale(file);
+    }
+}
+
+/// Whether two files hold the same bytes. Files that can't both be read
+/// count as different.
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+
+    let (Ok(mut a), Ok(mut b)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    match (a.metadata(), b.metadata()) {
+        (Ok(ma), Ok(mb)) if ma.len() == mb.len() => {}
+        _ => return false,
+    }
+    let mut buf_a = vec![0u8; 64 * 1024];
+    let mut buf_b = vec![0u8; 64 * 1024];
+    loop {
+        let Ok(n) = a.read(&mut buf_a) else {
+            return false;
+        };
+        if n == 0 {
+            // The lengths are equal, so `b` has ended too.
+            return true;
+        }
+        if b.read_exact(&mut buf_b[..n]).is_err() || buf_a[..n] != buf_b[..n] {
+            return false;
+        }
+    }
+}
+
+/// Where a file's Minisign signature goes: beside it, named after it.
+fn minisig_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".");
+    name.push(minisign::EXTENSION);
+    PathBuf::from(name)
+}
+
 /// The configuration and the chosen profile's name, which identify an
-/// agent.
-fn agent_profile(cli: &Cli) -> Result<(Config, String), String> {
+/// agent. `command` names the agent command in errors.
+fn agent_profile(cli: &Cli, command: &str) -> Result<(Config, String), String> {
+    let named = profile_name(cli, command)?;
     let config = load_config(cli)?.ok_or("no endorse.toml, so no profile for an agent")?;
     let name = config
-        .profile(profile_name(cli).as_deref())
+        .profile(named.as_deref())
         .map_err(|e| e.to_string())?
         .name()
         .to_string();
@@ -1133,7 +1390,7 @@ fn agent_key(
 }
 
 fn agent_start(cli: &Cli, args: &AgentStartArgs) -> Result<(), String> {
-    let (config, name) = agent_profile(cli)?;
+    let (config, name) = agent_profile(cli, "agent start")?;
     let profile = config.profile(Some(&name)).map_err(|e| e.to_string())?;
     if !profile.uses_agent() {
         eprintln!(
@@ -1219,7 +1476,7 @@ fn agent_serve(cli: &Cli, args: &AgentServeArgs) -> Result<(), String> {
         let _ = out.flush();
     };
     let bound = (|| -> Result<_, String> {
-        let (config, name) = agent_profile(cli)?;
+        let (config, name) = agent_profile(cli, "agent serve")?;
         let path = agent::socket_path(config.path(), &name)?;
         let listener = agent::bind(&path)?;
         Ok((config, name, path, listener))
@@ -1252,7 +1509,7 @@ fn agent_serve(cli: &Cli, args: &AgentServeArgs) -> Result<(), String> {
 }
 
 fn agent_stop(cli: &Cli) -> Result<(), String> {
-    let (config, name) = agent_profile(cli)?;
+    let (config, name) = agent_profile(cli, "agent stop")?;
     let path = agent::socket_path(config.path(), &name)?;
     if agent::stop(&path, &name)? {
         eprintln!("stopped the agent for profile \"{name}\"");
@@ -1263,7 +1520,7 @@ fn agent_stop(cli: &Cli) -> Result<(), String> {
 }
 
 fn agent_status(cli: &Cli) -> Result<(), String> {
-    let (config, name) = agent_profile(cli)?;
+    let (config, name) = agent_profile(cli, "agent status")?;
     let path = agent::socket_path(config.path(), &name)?;
     let Some(info) = agent::info(&path, &name)? else {
         eprintln!(
@@ -1287,9 +1544,10 @@ fn agent_status(cli: &Cli) -> Result<(), String> {
 
 /// Deletes the profile's saved Certum session.
 fn logout(cli: &Cli) -> Result<(), String> {
+    let named = profile_name(cli, "logout")?;
     let config = load_config(cli)?.ok_or("no endorse.toml, so no profile to log out of")?;
     let profile = config
-        .profile(profile_name(cli).as_deref())
+        .profile(named.as_deref())
         .map_err(|e| e.to_string())?;
     let overrides = BTreeMap::new();
     let prompter = prompt::Terminal;
@@ -1329,7 +1587,7 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
     check_output(args.output.as_ref(), &args.files)?;
     // A profile's timestamp settings apply, but its key inputs aren't
     // needed. Without --profile, a file with no usable profile is fine.
-    let named = profile_name(cli);
+    let named = profile_name(cli, "timestamp")?;
     let mut settings = TimestampSettings::default();
     if let Some(config) = load_config(cli)? {
         let profile = match config.profile(named.as_deref()) {
@@ -1365,6 +1623,7 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
         {
             eprintln!("timestamped {} ({server})", output.display());
         }
+        warn_if_minisig_stale(output);
     }
     Ok(())
 }

@@ -107,7 +107,7 @@ endorse sign -p dev app.exe       # another profile
 ```
 
 - The file is `--config`, then `ENDORSE_CONFIG`, then the nearest `endorse.toml` in the current folder or one above it.
-- The profile is `--profile`, then `ENDORSE_PROFILE`, then `default`, then the file's only profile.
+- The profile is `--profile`, then `ENDORSE_PROFILE`, then `default`, then the file's only profile. `sign` can take several ([below](#several-profiles-in-one-run)).
 - `${input.name}` uses a declared input and `${env.NAME}` reads a variable; `$$` is a literal `$`. An input comes from `--input name=value`, then its environment variable, then a command from your own file (below), then a prompt.
 - Prompts happen only when standard input is a terminal and `CI` isn't set, so a CI job fails at once, naming the variable to set, instead of waiting. Every input is resolved before the key is used, and all missing ones are reported together.
 - Unknown settings are errors with their line number, so a typo can't be silently ignored.
@@ -125,6 +125,26 @@ command = ["op", "read", "op://Private/Certum/seed"]   # no shell; its output is
 ```
 
 Only this file may give an input a `command`, so a repository, or a pull request to one, can't make endorse run a program. The command runs only when the input's variable isn't set; it may ask for approval at the terminal, and what it prints is never shown.
+
+### Several profiles in one run
+
+`sign` can apply several profiles in one run, in the order given, as a comma-separated list or a repeated `-p` (`ENDORSE_PROFILE` may be a list too). For now that means an Authenticode profile, then a Minisign one:
+
+```sh
+endorse sign -p release,updates app.exe    # app.exe signed, then app.exe.minisig over the signed file
+```
+
+Order matters because Authenticode writes its signature into the file, and a Minisign signature covers every byte of it. The Minisign step therefore signs the file as it is once the Authenticode signature is in it. The other way round, the Authenticode step would break the Minisign signature it came after, so `-p updates,release` is refused rather than reordered. Two Authenticode profiles are refused (the second signature would replace the first), and so are two Minisign ones (both would write the same `.minisig`). All this is checked before any input is asked for or any key is opened.
+
+- `--format` can't be given with several profiles; each signs in its own profile's format.
+- The flags for one format apply to that profile's step: `--digest`, `--description`, `--url`, the timestamp flags and `--no-aia` to the Authenticode step, `--public-key` and `--trusted-comment` to the Minisign step. `--input name=value` goes to every profile with an input of that name.
+- Every profile's inputs are resolved before any key is opened, and the missing ones from all of them are reported together.
+- `-o out.exe` names the signed file, as with Authenticode alone; the Minisign step then writes `out.exe.minisig`, over `out.exe`'s bytes.
+- `endorse timestamp`, `logout` and the `agent` commands take one profile.
+
+It's all or nothing. Both keys are opened and checked, then for each file the signed copy is built beside it and the Minisign signature made over that copy, and both signatures are checked. Only then is the signed file renamed over the original, then the `.minisig` into place. A failure before the renames leaves the folder as it was. The one gap is between the two renames: if the second fails, the file is signed but its `.minisig` wasn't written, and endorse says so; running the same command again makes both.
+
+When a run changes a file with Authenticode (`sign` without a Minisign step, or `endorse timestamp`) and a `.minisig` is beside it, endorse warns that it no longer matches the file and should be made again.
 
 ### Tokens (PKCS#11)
 

@@ -353,3 +353,70 @@ fn a_non_pe_file_is_refused_and_left_alone() {
     assert!(matches!(err, Error::Pe(_)), "{err}");
     assert_eq!(dir.entries(), ["notes.txt"]);
 }
+
+#[test]
+fn a_staged_file_changes_nothing_until_committed() {
+    let dir = Scratch::new("stage");
+    let p = dir.path("app.exe");
+    fs::copy(fixture("tiny-x86_64.exe"), &p).unwrap();
+    let before = fs::read(&p).unwrap();
+    let key = test_key();
+    let stage = || {
+        pe::stage_file::<RustCrypto>(
+            &p,
+            &p,
+            DigestAlgorithm::Sha256,
+            &key,
+            &SignOptions::default(),
+            None,
+        )
+        .unwrap()
+        .0
+    };
+
+    // Dropped: the temporary file goes, and the file is as it was.
+    let staged = stage();
+    assert_eq!(staged.destination(), p);
+    assert!(staged.path().exists());
+    assert_ne!(staged.path(), p);
+    assert_eq!(fs::read(&p).unwrap(), before, "not yet replaced");
+    assert_eq!(dir.entries().len(), 2, "the file and the staged one");
+    let temp = staged.path().to_path_buf();
+    drop(staged);
+    assert!(!temp.exists());
+    assert_eq!(fs::read(&p).unwrap(), before);
+    assert_eq!(dir.entries(), ["app.exe"], "no temporary files left");
+
+    // Committed: exactly what sign_file writes, and through the endorse_core
+    // function too.
+    let staged = stage();
+    let finished = fs::read(staged.path()).unwrap();
+    staged.commit().unwrap();
+    assert_eq!(fs::read(&p).unwrap(), finished);
+    assert_eq!(dir.entries(), ["app.exe"]);
+    let signed = dir.path("signed.exe");
+    pe::sign_file::<RustCrypto>(
+        &fixture("tiny-x86_64.exe"),
+        &signed,
+        DigestAlgorithm::Sha256,
+        &key,
+        &SignOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&signed).unwrap(), finished);
+    let (staged, report) = endorse_core::stage_file::<RustCrypto>(
+        &fixture("tiny-x86_64.exe"),
+        &dir.path("again.exe"),
+        DigestAlgorithm::Sha256,
+        &key,
+        &SignOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.timestamp_server, None);
+    assert!(!dir.path("again.exe").exists());
+    staged.commit().unwrap();
+    assert_eq!(fs::read(dir.path("again.exe")).unwrap(), finished);
+    assert_eq!(dir.entries(), ["again.exe", "app.exe", "signed.exe"]);
+}
