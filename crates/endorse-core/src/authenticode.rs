@@ -9,7 +9,7 @@ use x509_cert::Certificate;
 
 use crate::asn1::{
     BIT_STRING, OCTET_STRING, algorithm, constructed, content_of, context, context_primitive, oid,
-    sequence, set_of, small_integer, tlv, utf16_be,
+    sequence, set_of, small_integer, tlv, unsigned_integer, utf16_be,
 };
 use crate::asn1::{INTEGER, OID, Reader, SEQUENCE, SET, Tlv, parse_oid, read_single};
 use crate::backend::CryptoBackend;
@@ -27,6 +27,11 @@ pub struct SignOptions {
     /// Digest for the timestamp request (signtool's `/td`); the file's
     /// digest algorithm when not set.
     pub timestamp_digest: Option<DigestAlgorithm>,
+    /// The signature's index among the file's signatures, written as a
+    /// signed attribute (PKCS#9 sequenceNumber). Set by append; signtool
+    /// writes it on every signature but the first, so `None` for a first
+    /// signature.
+    pub sequence_number: Option<u32>,
 }
 
 /// The kind of file being signed, which decides the indirect data's type.
@@ -55,6 +60,8 @@ pub struct Signature {
 /// back the wrong key's signature fails here, not in Windows. With a
 /// `timestamper`, the signature value is timestamped and the token added as
 /// an unsigned attribute; a failed timestamp fails the whole signature.
+/// With `options.sequence_number`, the signed attributes carry it, as
+/// signtool writes them for a signature added beside others.
 pub fn sign<B: CryptoBackend>(
     subject: Subject,
     file_digest: &[u8],
@@ -319,6 +326,77 @@ fn is_timestamp_attribute(attr: Tlv<'_>) -> bool {
         .is_ok_and(|id| id == oids::RFC3161_COUNTER_SIGNATURE || id == legacy)
 }
 
+/// Whether an unsigned attribute holds signatures nested in this one, as
+/// `signtool sign /as` adds them.
+fn is_nested_signature_attribute(attr: Tlv<'_>) -> bool {
+    Reader::new(attr.content)
+        .expect(OID, "")
+        .and_then(|o| parse_oid(o.content))
+        .is_ok_and(|id| id == oids::NESTED_SIGNATURE)
+}
+
+/// The first signer of a SignedData, split where its unsigned attributes
+/// begin.
+struct FirstSigner<'a> {
+    /// Everything before the unsigned attributes, as it was.
+    kept: Vec<&'a [u8]>,
+    signature_value: &'a [u8],
+    /// The unsigned attributes, if it has any.
+    unsigned: Vec<Tlv<'a>>,
+}
+
+fn first_signer<'a>(parts: &SignedDataParts<'a>) -> Result<FirstSigner<'a>, Error> {
+    let mut r = Reader::new(parts.signer.content);
+    let mut kept: Vec<&[u8]> = Vec::new();
+    let mut signature_value = None;
+    let mut unsigned = Vec::new();
+    while !r.is_empty() {
+        let item = r.any()?;
+        if item.tag == context(1) {
+            let mut a = Reader::new(item.content);
+            while !a.is_empty() {
+                unsigned.push(a.any()?);
+            }
+            break;
+        }
+        if item.tag == OCTET_STRING {
+            signature_value = Some(item.content);
+        }
+        kept.push(item.encoded);
+    }
+    Ok(FirstSigner {
+        kept,
+        signature_value: signature_value.ok_or_else(|| malformed("no signature value"))?,
+        unsigned,
+    })
+}
+
+/// The SignedData again, with `unsigned` as its first signer's unsigned
+/// attributes in place of the ones it had. Everything else is kept byte
+/// for byte.
+fn with_unsigned_attributes(
+    parts: &SignedDataParts<'_>,
+    signer: &FirstSigner<'_>,
+    unsigned: Vec<Vec<u8>>,
+) -> Result<Vec<u8>, Error> {
+    let mut unsigned_new = set_of(unsigned);
+    unsigned_new[0] = context(1);
+    let mut signer_parts = signer.kept.clone();
+    signer_parts.push(&unsigned_new);
+    let signer = sequence(&signer_parts);
+
+    let mut signers: Vec<&[u8]> = vec![&signer];
+    signers.extend(parts.other_signers.iter().map(|t| t.encoded));
+    let signer_set = constructed(SET, &signers);
+    let mut sd_parts: Vec<&[u8]> = parts.before_signers.iter().map(|t| t.encoded).collect();
+    sd_parts.push(&signer_set);
+    let signed_data = sequence(&sd_parts);
+    Ok(sequence(&[
+        &oid(oids::SIGNED_DATA)?,
+        &constructed(context(0), &[&signed_data]),
+    ]))
+}
+
 /// Timestamps an existing signature's value and puts the token in place of
 /// any timestamp it had. Everything else, including nested signatures,
 /// stays byte for byte as it was.
@@ -329,55 +407,89 @@ pub fn restamp(
 ) -> Result<(Vec<u8>, Stamp), Error> {
     let existing = read(pkcs7)?;
     let parts = split_signed_data(pkcs7)?;
-    let mut r = Reader::new(parts.signer.content);
-    let mut kept: Vec<&[u8]> = Vec::new();
-    let mut signature_value = None;
-    let mut unsigned = None;
-    while !r.is_empty() {
-        let item = r.any()?;
-        if item.tag == context(1) {
-            unsigned = Some(item);
-            break;
-        }
-        if item.tag == OCTET_STRING {
-            signature_value = Some(item.content);
-        }
-        kept.push(item.encoded);
-    }
-    let signature_value = signature_value.ok_or_else(|| malformed("no signature value"))?;
+    let signer = first_signer(&parts)?;
 
     let algorithm = timestamp_digest
         .or(existing.signer_digest_algorithm)
         .unwrap_or(DigestAlgorithm::Sha256);
-    let stamp = timestamper.timestamp(algorithm, signature_value)?;
+    let stamp = timestamper.timestamp(algorithm, signer.signature_value)?;
 
-    let mut attrs: Vec<Vec<u8>> = Vec::new();
-    if let Some(u) = unsigned {
-        let mut a = Reader::new(u.content);
-        while !a.is_empty() {
-            let attr = a.any()?;
-            if !is_timestamp_attribute(attr) {
-                attrs.push(attr.encoded.to_vec());
+    let mut attrs: Vec<Vec<u8>> = signer
+        .unsigned
+        .iter()
+        .filter(|attr| !is_timestamp_attribute(**attr))
+        .map(|attr| attr.encoded.to_vec())
+        .collect();
+    attrs.push(counter_signature_attribute(&stamp.token)?);
+    let pkcs7 = with_unsigned_attributes(&parts, &signer, attrs)?;
+    Ok((pkcs7, stamp))
+}
+
+/// Puts `added_pkcs7`, a whole signature of its own, beside the signature
+/// in `primary_pkcs7`, as `signtool sign /as` does: it goes in the primary
+/// signer's nested-signature attribute, which is added if there is none.
+/// The primary's signed attributes, signature value and other unsigned
+/// attributes (its timestamp, say) stay byte for byte as they were.
+pub fn nest(primary_pkcs7: &[u8], added_pkcs7: &[u8]) -> Result<Vec<u8>, Error> {
+    let added = read_single(added_pkcs7)?;
+    let parts = split_signed_data(primary_pkcs7)?;
+    let signer = first_signer(&parts)?;
+
+    let mut attrs: Vec<Vec<u8>> = Vec::with_capacity(signer.unsigned.len() + 1);
+    let mut pending = Some(added.encoded);
+    for attr in &signer.unsigned {
+        match pending {
+            // Into the first nested-signature attribute; any others are
+            // kept as they are.
+            Some(new) if is_nested_signature_attribute(*attr) => {
+                let mut a = Reader::new(attr.content);
+                let id = a.expect(OID, "an attribute type")?;
+                let values = a.expect(SET, "attribute values")?;
+                if !a.is_empty() {
+                    return Err(malformed("trailing bytes in a nested signature"));
+                }
+                let mut v = Reader::new(values.content);
+                let mut all = Vec::new();
+                while !v.is_empty() {
+                    all.push(v.any()?.encoded.to_vec());
+                }
+                all.push(new.to_vec());
+                attrs.push(sequence(&[id.encoded, &set_of(all)]));
+                pending = None;
             }
+            _ => attrs.push(attr.encoded.to_vec()),
         }
     }
-    attrs.push(counter_signature_attribute(&stamp.token)?);
-    let mut unsigned_new = set_of(attrs);
-    unsigned_new[0] = context(1);
-    kept.push(&unsigned_new);
-    let signer = sequence(&kept);
+    if let Some(new) = pending {
+        attrs.push(sequence(&[
+            &oid(oids::NESTED_SIGNATURE)?,
+            &set_of(vec![new.to_vec()]),
+        ]));
+    }
+    with_unsigned_attributes(&parts, &signer, attrs)
+}
 
-    let mut signers: Vec<&[u8]> = vec![&signer];
-    signers.extend(parts.other_signers.iter().map(|t| t.encoded));
-    let signer_set = constructed(SET, &signers);
-    let mut sd_parts: Vec<&[u8]> = parts.before_signers.iter().map(|t| t.encoded).collect();
-    sd_parts.push(&signer_set);
-    let signed_data = sequence(&sd_parts);
-    let pkcs7 = sequence(&[
-        &oid(oids::SIGNED_DATA)?,
-        &constructed(context(0), &[&signed_data]),
-    ]);
-    Ok((pkcs7, stamp))
+/// How many signatures `pkcs7` holds: its own, and those nested in its
+/// first signer as `signtool sign /as` adds them. Signatures nested inside
+/// those aren't counted.
+pub fn signature_count(pkcs7: &[u8]) -> Result<usize, Error> {
+    let parts = split_signed_data(pkcs7)?;
+    let signer = first_signer(&parts)?;
+    let mut count = 1;
+    for attr in signer
+        .unsigned
+        .iter()
+        .filter(|a| is_nested_signature_attribute(**a))
+    {
+        let mut a = Reader::new(attr.content);
+        a.expect(OID, "an attribute type")?;
+        let mut v = Reader::new(a.expect(SET, "attribute values")?.content);
+        while !v.is_empty() {
+            v.any()?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// SpcIndirectDataContent ::= SEQUENCE {
@@ -442,7 +554,10 @@ fn attribute(id: der::asn1::ObjectIdentifier, value: &[u8]) -> Result<Vec<u8>, E
     ]))
 }
 
-/// The authenticated attributes Windows' signtool writes, in DER order.
+/// The authenticated attributes Windows' signtool writes (sorted into DER
+/// order by the caller's SET). A signature added beside others also gets
+/// its index as a PKCS#9 sequenceNumber, as `signtool sign /as` writes it;
+/// a first signature doesn't.
 fn signed_attributes(message_digest: &[u8], options: &SignOptions) -> Result<Vec<Vec<u8>>, Error> {
     // SpcSpOpusInfo ::= SEQUENCE {
     //     programName [0] EXPLICIT SpcString OPTIONAL,
@@ -461,7 +576,7 @@ fn signed_attributes(message_digest: &[u8], options: &SignOptions) -> Result<Vec
     }
     let opus_refs: Vec<&[u8]> = opus_parts.iter().map(Vec::as_slice).collect();
 
-    Ok(vec![
+    let mut attrs = vec![
         attribute(oids::CONTENT_TYPE, &oid(oids::SPC_INDIRECT_DATA)?)?,
         attribute(oids::SPC_SP_OPUS_INFO, &sequence(&opus_refs))?,
         attribute(
@@ -469,7 +584,11 @@ fn signed_attributes(message_digest: &[u8], options: &SignOptions) -> Result<Vec
             &sequence(&[&oid(oids::SPC_INDIVIDUAL_SP_KEY_PURPOSE)?]),
         )?,
         attribute(oids::MESSAGE_DIGEST, &tlv(OCTET_STRING, message_digest))?,
-    ])
+    ];
+    if let Some(n) = options.sequence_number {
+        attrs.push(attribute(oids::SEQUENCE_NUMBER, &unsigned_integer(n))?);
+    }
+    Ok(attrs)
 }
 
 #[cfg(test)]
@@ -535,6 +654,155 @@ mod tests {
         assert!(err.to_string().contains("Minisign"), "{err}");
         let err = signing_certificate(&Ed25519Key(Vec::new())).unwrap_err();
         assert!(err.to_string().contains("Minisign"), "{err}");
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    fn signature_over(digest_algorithm: DigestAlgorithm) -> Vec<u8> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let key = crate::file_key::FileKey::from_pem(
+            &std::fs::read_to_string(format!("{dir}/leaf.key")).unwrap(),
+            &std::fs::read_to_string(format!("{dir}/chain.pem")).unwrap(),
+        )
+        .unwrap();
+        let digest = vec![0x5a; digest_algorithm.output_len()];
+        sign::<crate::backend::RustCrypto>(
+            Subject::PeImage,
+            &digest,
+            digest_algorithm,
+            &key,
+            &SignOptions::default(),
+            None,
+        )
+        .unwrap()
+        .pkcs7
+    }
+
+    /// The first signer's fields before its unsigned attributes, and those
+    /// attributes.
+    #[cfg(feature = "rustcrypto")]
+    fn first_signer_of(pkcs7: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let parts = split_signed_data(pkcs7).unwrap();
+        let signer = first_signer(&parts).unwrap();
+        (
+            signer.kept.iter().map(|k| k.to_vec()).collect(),
+            signer.unsigned.iter().map(|a| a.encoded.to_vec()).collect(),
+        )
+    }
+
+    /// The values of each nested-signature attribute, in order.
+    #[cfg(feature = "rustcrypto")]
+    fn nested_values(pkcs7: &[u8]) -> Vec<Vec<Vec<u8>>> {
+        let (_, unsigned) = first_signer_of(pkcs7);
+        unsigned
+            .iter()
+            .filter(|a| is_nested_signature_attribute(read_single(a).unwrap()))
+            .map(|a| {
+                let mut r = Reader::new(read_single(a).unwrap().content);
+                r.expect(OID, "").unwrap();
+                let mut v = Reader::new(r.expect(SET, "").unwrap().content);
+                let mut values = Vec::new();
+                while !v.is_empty() {
+                    values.push(v.any().unwrap().encoded.to_vec());
+                }
+                values
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    #[test]
+    fn nest_adds_one_attribute_with_its_values_in_der_order() {
+        let primary = signature_over(DigestAlgorithm::Sha256);
+        let longer = signature_over(DigestAlgorithm::Sha512);
+        let shorter = signature_over(DigestAlgorithm::Sha384);
+        assert!(longer.len() > shorter.len());
+        assert_eq!(signature_count(&primary).unwrap(), 1);
+        assert!(nested_values(&primary).is_empty());
+
+        let two = nest(&primary, &longer).unwrap();
+        assert_eq!(signature_count(&two).unwrap(), 2);
+        assert_eq!(nested_values(&two), [vec![longer.clone()]]);
+        // The added attribute is the nested-signature type.
+        let (_, unsigned) = first_signer_of(&two);
+        assert_eq!(unsigned.len(), 1);
+        assert_eq!(
+            unsigned[0],
+            sequence(&[
+                &oid(oids::NESTED_SIGNATURE).unwrap(),
+                &set_of(vec![longer.clone()])
+            ])
+        );
+
+        // Added later but shorter, so first: a SET OF is sorted, as signtool
+        // stores it, whatever order the signatures were added in.
+        let three = nest(&two, &shorter).unwrap();
+        assert_eq!(signature_count(&three).unwrap(), 3);
+        assert_eq!(nested_values(&three), [vec![shorter, longer]]);
+
+        // Only the unsigned attributes changed.
+        assert_eq!(first_signer_of(&three).0, first_signer_of(&primary).0);
+        let p = split_signed_data(&primary).unwrap();
+        let t = split_signed_data(&three).unwrap();
+        let encoded = |v: &[Tlv<'_>]| v.iter().map(|x| x.encoded.to_vec()).collect::<Vec<_>>();
+        assert_eq!(encoded(&t.before_signers), encoded(&p.before_signers));
+        assert_eq!(read(&three).unwrap().file_digest, vec![0x5a; 32]);
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    #[test]
+    fn nest_keeps_the_other_unsigned_attributes() {
+        let primary = signature_over(DigestAlgorithm::Sha256);
+        let added = signature_over(DigestAlgorithm::Sha384);
+        let parts = split_signed_data(&primary).unwrap();
+        let signer = first_signer(&parts).unwrap();
+        // A stand-in timestamp, and a second nested-signature attribute, as
+        // a tool other than signtool might write.
+        let timestamp = sequence(&[
+            &oid(oids::RFC3161_COUNTER_SIGNATURE).unwrap(),
+            &set_of(vec![sequence(&[&small_integer(7)])]),
+        ]);
+        let nested_attribute = |alg| {
+            sequence(&[
+                &oid(oids::NESTED_SIGNATURE).unwrap(),
+                &set_of(vec![signature_over(alg)]),
+            ])
+        };
+        let stamped = with_unsigned_attributes(
+            &parts,
+            &signer,
+            vec![
+                timestamp.clone(),
+                nested_attribute(DigestAlgorithm::Sha512),
+                nested_attribute(DigestAlgorithm::Sha256),
+            ],
+        )
+        .unwrap();
+        let before = nested_values(&stamped);
+        assert_eq!(before.len(), 2);
+        assert_eq!(signature_count(&stamped).unwrap(), 3);
+
+        let nested = nest(&stamped, &added).unwrap();
+        let (kept, unsigned) = first_signer_of(&nested);
+        assert_eq!(kept, first_signer_of(&primary).0);
+        assert_eq!(unsigned.len(), 3);
+        assert!(unsigned.contains(&timestamp), "the timestamp is kept");
+        // Added to the first nested attribute; the second is as it was. (The
+        // attributes are sorted again, so the two may swap places.)
+        let mut after = nested_values(&nested);
+        after.sort();
+        let mut first = before[0].clone();
+        first.push(added);
+        first.sort();
+        let mut expected = vec![first, before[1].clone()];
+        expected.sort();
+        assert_eq!(after, expected);
+        assert_eq!(signature_count(&nested).unwrap(), 4);
+    }
+
+    #[test]
+    fn nest_refuses_what_isnt_a_signature() {
+        assert!(nest(&[0x30, 0x00], &[0x30, 0x00]).is_err());
+        assert!(signature_count(&[0x30, 0x00]).is_err());
     }
 
     #[test]

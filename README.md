@@ -83,6 +83,7 @@ Before anything is written, both signatures in the file (over the hash, and over
 - `replace` (the default): sign it anyway. An Authenticode signature in the file is replaced; an existing `.minisig` is overwritten.
 - `refuse`: fail.
 - `skip`: leave that file alone and carry on. The run still succeeds; `-v` names each file left alone.
+- `append`: add the new signature beside the ones a PE file already has, as `signtool sign /as` does. An unsigned file is signed as usual.
 
 ```sh
 endorse sign --if-signed skip dist/*.exe dist/*.dll
@@ -94,7 +95,22 @@ Every file is looked at before any input is asked for, agent started or key open
 
 `-o` can't be used with `skip` for Authenticode: the signed copy at `-o` is the point of the run, and a skipped file would leave nothing there. A Minisign-only run with `-o` and `skip` is fine; if the `-o` file exists, there's nothing to do.
 
-`append`, adding a signature beside an existing one, isn't supported yet.
+### Adding a signature beside another
+
+`append` puts a second signature in a file that keeps its first, for example one from each of two certificates. Two Authenticode profiles in one run are still refused ([below](#several-profiles-in-one-run)), so sign with one, then run again with the other:
+
+```sh
+endorse sign -p certum app.exe                        # the first signature
+endorse sign -p azure --if-signed append app.exe      # a second one beside it
+```
+
+- It works for PE files and Authenticode only. A signed MSI is refused before anything is signed, because Windows Installer files hold one signature. A Minisign profile can't use it.
+- An added signature is written as signtool writes it, with its own digest, certificates and timestamp.
+- Before adding, endorse checks that the file still matches its first signature. It refuses a file that has changed since it was signed, and one whose signature uses a digest other than SHA-2, which it can't check.
+- Running the same command twice adds the signature twice.
+- `replace` on a file with several signatures removes all of them and leaves the new one.
+- `endorse timestamp` stamps the first signature. An added one keeps the timestamp it was made with.
+- `signtool verify /pa /all /v` shows every signature. With two, PowerShell's `Get-AuthenticodeSignature` reports the added one, not the first, and does the same for a file signtool made.
 
 ## Profiles
 
@@ -108,7 +124,7 @@ provider = "file"
 key = "keys/signer.pfx"              # relative to this file
 password = "${input.pfx_password}"
 description = "My App"
-if_signed = "skip"                   # or "refuse"; default "replace" (see above)
+if_signed = "skip"                   # or "refuse" or "append"; default "replace" (see above)
 
 [profiles.release.inputs.pfx_password]
 env = "SIGN_PFX_PASSWORD"            # checked first
@@ -134,7 +150,7 @@ endorse sign -p dev app.exe       # another profile
 - Prompts happen only when standard input is a terminal and `CI` isn't set, so a CI job fails at once, naming the variable to set, instead of waiting. Every input is resolved before the key is used, and all missing ones are reported together.
 - Unknown settings are errors with their line number, so a typo can't be silently ignored.
 - Flags override the profile for one run. `--key` still works without any `endorse.toml`.
-- `if_signed` ([above](#files-that-are-already-signed)) works for both formats. An unknown value, or `append`, is an error when the file is read.
+- `if_signed` ([above](#files-that-are-already-signed)) works for both formats, except `append`, which is for Authenticode. An unknown value, or `append` in a Minisign profile, is an error when the file is read.
 - `endorse timestamp` uses a profile's timestamp settings without needing its key inputs.
 
 Settings that belong to one machine go in your own file, outside the project: `%APPDATA%\endorse\config.toml` on Windows, `~/Library/Application Support/endorse/config.toml` on macOS, `~/.config/endorse/config.toml` elsewhere, or the path in `ENDORSE_USER_CONFIG`. Its profiles change single settings of the profile with the same name in any project; tables such as `timestamp`, `env` and `module` merge key by key, and profiles a project doesn't have are ignored. Paths are still taken relative to the project's `endorse.toml`, so give absolute ones.
@@ -159,7 +175,7 @@ Some settings are allowed only in your own file. A project's file can't give an 
 endorse sign -p release,updates app.exe    # app.exe signed, then app.exe.minisig over the signed file
 ```
 
-Order matters because Authenticode writes its signature into the file, and a Minisign signature covers every byte of it. The Minisign step therefore signs the file as it is once the Authenticode signature is in it. The other way round, the Authenticode step would break the Minisign signature it came after, so `-p updates,release` is refused rather than reordered. Two Authenticode profiles are refused (the second signature would replace the first), and so are two Minisign ones (both would write the same `.minisig`). All this is checked before any input is asked for or any key is opened.
+Order matters because Authenticode writes its signature into the file, and a Minisign signature covers every byte of it. The Minisign step therefore signs the file as it is once the Authenticode signature is in it. The other way round, the Authenticode step would break the Minisign signature it came after, so `-p updates,release` is refused rather than reordered. Two Authenticode profiles are refused, because the second signature would replace the first; to put one beside the other, sign with one, then run `endorse sign` again with the other and `--if-signed append`. Two Minisign ones are refused too (both would write the same `.minisig`). All this is checked before any input is asked for or any key is opened.
 
 To keep the list in the project's file, give it a name under `[flows]`. A flow's name works wherever a profile's does: `--profile`, `ENDORSE_PROFILE` and `default`.
 

@@ -247,6 +247,41 @@ fn is_signed_sees_the_signature_stream() {
 }
 
 #[test]
+fn append_signs_an_unsigned_msi_and_refuses_a_signed_one() {
+    let dir = Scratch::new("msi-append");
+    let expected = fs::read(signed_copy(&dir)).unwrap();
+    let out = dir.path("appended.msi");
+    let append = |input: &Path| {
+        endorse_core::append_file::<RustCrypto>(
+            input,
+            &out,
+            DigestAlgorithm::Sha256,
+            &test_key(),
+            &SignOptions::default(),
+            None,
+        )
+    };
+    let report = append(&fixture("test.msi")).unwrap();
+    assert!(!report.added);
+    assert_eq!(fs::read(&out).unwrap(), expected, "signed as usual");
+
+    let before = fs::read(&out).unwrap();
+    let err = append(&out).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        Error::Unsupported(
+            "a signature can't be added to an MSI that is already signed: Windows Installer \
+             files hold one signature"
+                .into()
+        )
+        .to_string()
+    );
+    assert_eq!(fs::read(&out).unwrap(), before, "left alone");
+    assert_eq!(dir.entries(), ["appended.msi", "signed.msi"]);
+}
+
+#[test]
 fn signed_with_a_timestamp() {
     let dir = Scratch::new("msi-signts");
     let out = dir.path("signed.msi");

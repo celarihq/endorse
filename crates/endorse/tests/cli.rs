@@ -1529,7 +1529,8 @@ fn two_steps_of_one_format_are_refused() {
         (
             "release,release2",
             "profiles \"release\" and \"release2\" both sign with authenticode: the second \
-             signature would replace the first",
+             signature would replace the first. To put one beside the other, sign with one \
+             profile, then run endorse sign again with the other and --if-signed append",
         ),
         (
             "updates,updates2",
@@ -1976,6 +1977,13 @@ cert = "keys/chain.pem"
 timestamp = false
 if_signed = "refuse"
 
+[profiles.release-append]
+provider = "file"
+key = "keys/leaf.key"
+cert = "keys/chain.pem"
+timestamp = false
+if_signed = "append"
+
 [profiles.updates]
 format = "minisign"
 provider = "file"
@@ -2367,24 +2375,201 @@ fn the_if_signed_flag() {
         stderr(&out)
     );
 
-    // `append` and unknown words.
-    for (mode, expected) in [
-        (
-            "append",
-            "adding a signature beside an existing one (\"append\") isn't supported yet; use \
-             \"replace\" (the default), \"refuse\" or \"skip\"",
-        ),
-        (
+    // Unknown words.
+    let out = p.run(
+        &[
+            "sign",
+            "-p",
+            "release",
+            "--if-signed",
             "sometimes",
-            "unknown mode \"sometimes\"; use \"replace\" (the default), \"refuse\" or \"skip\"",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "unknown mode \"sometimes\"; use \"replace\" (the default), \"refuse\", \"skip\" or \
+             \"append\""
         ),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn append_adds_a_signature_beside_the_ones_a_file_has() {
+    use endorse_core::pe::signature_count;
+    let p = Project::new("ifs-append", IF_SIGNED_PROFILES);
+    p.sign_with_key("app.exe");
+    assert_eq!(signature_count(&p.app()).unwrap(), 1);
+
+    // From the flag.
+    let out = p.run(
+        &[
+            "-v",
+            "sign",
+            "-p",
+            "release",
+            "--if-signed",
+            "append",
+            "--digest",
+            "sha384",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("added a signature to app.exe (no timestamp)") && !err.contains("signed app"),
+        "{err}"
+    );
+    assert_eq!(signature_count(&p.app()).unwrap(), 2);
+
+    // An unsigned file is signed as usual.
+    p.unsigned("two.exe");
+    let out = p.run(
+        &[
+            "-v",
+            "sign",
+            "-p",
+            "release",
+            "--if-signed",
+            "append",
+            "two.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("signed two.exe (no timestamp)"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(signature_count(&p.out("two.exe")).unwrap(), 1);
+
+    // From the profile.
+    let out = p.run(&["-v", "sign", "-p", "release-append", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("added a signature to app.exe (no timestamp)"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(signature_count(&p.app()).unwrap(), 3);
+
+    // With --key.
+    let out = p.run(
+        &[
+            "sign",
+            "--if-signed",
+            "append",
+            "--no-timestamp",
+            "--key",
+            &p.key("leaf.key"),
+            "--cert",
+            &p.key("chain.pem"),
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(signature_count(&p.app()).unwrap(), 4);
+
+    // With -o, the input stays as it was.
+    let before = fs::read(p.app()).unwrap();
+    let out = p.run(
+        &[
+            "-v",
+            "sign",
+            "-p",
+            "release-append",
+            "-o",
+            "out.exe",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("added a signature to out.exe (no timestamp)"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(signature_count(&p.out("out.exe")).unwrap(), 5);
+    assert_eq!(fs::read(p.app()).unwrap(), before);
+    assert_eq!(p.out_entries(), ["app.exe", "out.exe", "two.exe"]);
+}
+
+#[test]
+fn append_refuses_a_signed_msi_before_anything_is_opened() {
+    let p = Project::new("ifs-append-msi", &unopenable("append"));
+    for name in ["setup.msi", "other.msi", "fresh.msi"] {
+        fs::copy(Path::new(FIXTURES).join("test.msi"), p.out(name)).unwrap();
+    }
+    p.sign_with_key("setup.msi");
+    p.sign_with_key("other.msi");
+    let setup = fs::read(p.out("setup.msi")).unwrap();
+    let other = fs::read(p.out("other.msi")).unwrap();
+
+    let out = p.run(
+        &["sign", "app.exe", "setup.msi", "fresh.msi", "other.msi"],
+        &[("CI", "true")],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "nothing was signed: a signature can't be added to an MSI that is already signed, \
+             because Windows Installer files hold one signature: setup.msi, other.msi"
+        ),
+        "{err}"
+    );
+    assert_nothing_opened(&err);
+    assert_eq!(fs::read(p.out("setup.msi")).unwrap(), setup);
+    assert_eq!(fs::read(p.out("other.msi")).unwrap(), other);
+    // The unsigned files in the run aren't signed either.
+    assert!(p.app_unchanged());
+    assert!(!endorse_core::is_signed(&p.out("fresh.msi")).unwrap());
+    assert_eq!(
+        p.out_entries(),
+        ["app.exe", "fresh.msi", "other.msi", "setup.msi"]
+    );
+}
+
+#[test]
+fn append_is_refused_for_minisign() {
+    let p = Project::new("ifs-append-mini", IF_SIGNED_PROFILES);
+    let expected = "--if-signed append is for Authenticode; a Minisign signature is a file of its \
+                    own, so there is nothing to add to";
+    for args in [
+        &["sign", "-p", "updates", "--if-signed", "append", "app.exe"][..],
+        &[
+            "sign",
+            "-p",
+            "release,updates",
+            "--if-signed",
+            "append",
+            "app.exe",
+        ],
+        &[
+            "sign",
+            "--format",
+            "minisign",
+            "--if-signed",
+            "append",
+            "--key",
+            &p.key("minisign-nopw.key"),
+            "app.exe",
+        ],
     ] {
-        let out = p.run(
-            &["sign", "-p", "release", "--if-signed", mode, "app.exe"],
-            &[],
-        );
-        assert!(!out.status.success(), "{mode}");
+        let out = p.run(args, &[]);
+        assert!(!out.status.success(), "{args:?}");
         assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+        assert!(p.app_unchanged());
+        assert_eq!(p.out_entries(), ["app.exe"]);
     }
 }
 

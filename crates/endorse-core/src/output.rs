@@ -54,6 +54,9 @@ impl Drop for TempFile {
 pub struct Report {
     /// The server that timestamped the signature, if one did.
     pub timestamp_server: Option<String>,
+    /// Whether the signature was added beside ones the file already had,
+    /// rather than signing it afresh.
+    pub added: bool,
 }
 
 /// A finished file waiting in a temporary file beside its destination.

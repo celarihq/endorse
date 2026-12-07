@@ -90,6 +90,19 @@ pub fn small_integer(n: u8) -> Vec<u8> {
     tlv(INTEGER, &[n])
 }
 
+/// A non-negative INTEGER in its shortest DER form: no leading zero bytes,
+/// except one where the top bit would otherwise make it negative.
+pub fn unsigned_integer(n: u32) -> Vec<u8> {
+    let bytes = n.to_be_bytes();
+    let skip = bytes.iter().take_while(|b| **b == 0).count().min(3);
+    let mut content = Vec::with_capacity(5);
+    if bytes[skip] & 0x80 != 0 {
+        content.push(0);
+    }
+    content.extend_from_slice(&bytes[skip..]);
+    tlv(INTEGER, &content)
+}
+
 /// The content of a TLV, without its tag and length. Panics on input that
 /// isn't a single well-formed TLV; only used on bytes built here.
 pub fn content_of(encoded: &[u8]) -> &[u8] {
@@ -252,6 +265,21 @@ mod tests {
             assert!(read_tlv(bad).is_err(), "{bad:?}");
         }
         assert!(read_single(&[0x05, 0x00, 0x00]).is_err());
+    }
+
+    #[test]
+    fn unsigned_integers_are_minimal() {
+        assert_eq!(unsigned_integer(0), [0x02, 1, 0x00]);
+        assert_eq!(unsigned_integer(1), [0x02, 1, 0x01]);
+        assert_eq!(unsigned_integer(1), small_integer(1));
+        assert_eq!(unsigned_integer(127), [0x02, 1, 0x7f]);
+        assert_eq!(unsigned_integer(128), [0x02, 2, 0x00, 0x80]);
+        assert_eq!(unsigned_integer(255), [0x02, 2, 0x00, 0xff]);
+        assert_eq!(unsigned_integer(256), [0x02, 2, 0x01, 0x00]);
+        assert_eq!(
+            unsigned_integer(u32::MAX),
+            [0x02, 5, 0x00, 0xff, 0xff, 0xff, 0xff]
+        );
     }
 
     #[test]

@@ -358,8 +358,134 @@ pub fn stage_file<B: CryptoBackend>(
         staged,
         Report {
             timestamp_server: signature.timestamp_server,
+            added: false,
         },
     ))
+}
+
+/// Signs the PE file at `input` as [`sign_file`] does, but keeps the
+/// signatures it has: the new one is added beside them, as `signtool sign
+/// /as` does. An unsigned file is signed as [`sign_file`] signs it.
+pub fn append_file<B: CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    algorithm: DigestAlgorithm,
+    key: &dyn KeySource,
+    options: &SignOptions,
+    timestamper: Option<&dyn Timestamper>,
+) -> Result<Report, Error> {
+    let (staged, report) = stage_append::<B>(input, output, algorithm, key, options, timestamper)?;
+    staged.commit()?;
+    Ok(report)
+}
+
+/// Does all of [`append_file`] but the last step: the signed file is left
+/// beside `output`, to be put in place with [`Staged::commit`]. Until
+/// then `output` is as it was.
+///
+/// The new signature goes inside the existing (first) one, with its own
+/// digest algorithm, certificates and timestamp, and its index among the
+/// file's signatures as a signed attribute: written as `signtool sign /as`
+/// writes it. `options.sequence_number` is set here. A file that has changed
+/// since it was signed is refused, as is one whose signature uses a digest
+/// other than SHA-2 (it can't be checked) or whose certificate table holds
+/// more than one entry.
+pub fn stage_append<B: CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    algorithm: DigestAlgorithm,
+    key: &dyn KeySource,
+    options: &SignOptions,
+    timestamper: Option<&dyn Timestamper>,
+) -> Result<(Staged, Report), Error> {
+    let (temp, mut file) = working_copy(input, output)?;
+    // Everything that can fail happens before the copy is changed.
+    let layout = read_layout(&mut file)?;
+    // An unsigned file is signed as stage_file signs it.
+    let (scan, primary) = if layout.cert_table.is_none() {
+        (scan::<B>(&mut file, &layout, algorithm)?, None)
+    } else {
+        let primary = read_signature(&mut file, &layout)?;
+        if holds_more_than_one_entry(&mut file, &layout)? {
+            return Err(pe_err(
+                "the certificate table holds more than one entry, which isn't supported",
+            ));
+        }
+        let existing = authenticode::read(&primary)?;
+        let primary_algorithm = existing.file_digest_algorithm.ok_or_else(|| {
+            pe_err(
+                "the existing signature uses a file digest this tool can't check (only SHA-2), \
+                 so a signature can't be added beside it",
+            )
+        })?;
+        let primary_scan = scan::<B>(&mut file, &layout, primary_algorithm)?;
+        if primary_scan.digest.as_bytes() != existing.file_digest {
+            return Err(pe_err(
+                "the file has changed since it was signed, so a signature can't be added beside \
+                 one that no longer matches",
+            ));
+        }
+        let scan = if algorithm == primary_algorithm {
+            primary_scan
+        } else {
+            scan::<B>(&mut file, &layout, algorithm)?
+        };
+        (scan, Some(primary))
+    };
+    // An added signature carries its index, as signtool writes it.
+    let mut options = options.clone();
+    if let Some(primary) = &primary {
+        let index = authenticode::signature_count(primary)?;
+        options.sequence_number =
+            Some(u32::try_from(index).map_err(|_| pe_err("the file has too many signatures"))?);
+    }
+    let signature = authenticode::sign::<B>(
+        Subject::PeImage,
+        scan.digest.as_bytes(),
+        algorithm,
+        key,
+        &options,
+        timestamper,
+    )?;
+    let pkcs7 = match &primary {
+        Some(primary) => authenticode::nest(primary, &signature.pkcs7)?,
+        None => signature.pkcs7,
+    };
+    let staged = embed(temp, file, &layout, &scan, &pkcs7, output)?;
+    Ok((
+        staged,
+        Report {
+            timestamp_server: signature.timestamp_server,
+            added: primary.is_some(),
+        },
+    ))
+}
+
+/// Whether the certificate table holds more than its first entry: the
+/// first entry's length, padded to 8 bytes, falls short of the table.
+fn holds_more_than_one_entry(file: &mut File, layout: &Layout) -> Result<bool, Error> {
+    let Some((offset, size)) = layout.cert_table else {
+        return Ok(false);
+    };
+    let mut length = [0u8; 4];
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut length))
+        .map_err(|e| Error::io("reading the signature", e))?;
+    let first = u64::from(u32::from_le_bytes(length)).div_ceil(8) * 8;
+    Ok(first < size)
+}
+
+/// How many signatures the PE file at `path` has: none when it's unsigned,
+/// else its signature and those added beside it (see
+/// [`authenticode::signature_count`]).
+pub fn signature_count(path: &Path) -> Result<usize, Error> {
+    let mut file =
+        File::open(path).map_err(|e| Error::io(format!("opening {}", path.display()), e))?;
+    let layout = read_layout(&mut file)?;
+    if layout.cert_table.is_none() {
+        return Ok(0);
+    }
+    authenticode::signature_count(&read_signature(&mut file, &layout)?)
 }
 
 /// Reads the PKCS#7 signature from a signed file's certificate table.
@@ -414,6 +540,7 @@ pub fn timestamp_file<B: CryptoBackend>(
     embed(temp, file, &layout, &scan, &new_pkcs7, output)?.commit()?;
     Ok(Report {
         timestamp_server: Some(stamp.server),
+        added: false,
     })
 }
 

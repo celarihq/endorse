@@ -1309,34 +1309,49 @@ fn if_signed_modes_parse_and_resolve() {
 }
 
 #[test]
+fn append_parses_for_an_authenticode_profile() {
+    assert_eq!(IfSigned::parse("append"), Ok(IfSigned::Append));
+    assert_eq!(IfSigned::Append.name(), "append");
+    assert_eq!(IfSigned::Append.to_string(), "append");
+    let cfg =
+        config("[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nif_signed = \"append\"\n").unwrap();
+    assert_eq!(cfg.profile(None).unwrap().if_signed(), IfSigned::Append);
+    let r = resolve_plain(&cfg, "p", &[]).unwrap();
+    assert_eq!(r.if_signed, IfSigned::Append);
+}
+
+#[test]
+fn a_minisign_profile_cant_append() {
+    let err = config(
+        "[profiles.p]\nformat = \"minisign\"\nprovider = \"file\"\nkey = \"k\"\n\
+         if_signed = \"append\"\n",
+    )
+    .unwrap_err()
+    .to_string();
+    let expected = "profile \"p\": `if_signed`: \"append\" adds an Authenticode signature beside \
+                    the ones in a PE file; a Minisign signature is a file of its own, so there is \
+                    nothing to add to. Use \"replace\", \"refuse\" or \"skip\"";
+    assert!(err.contains(expected), "expected {expected:?} in: {err}");
+}
+
+#[test]
 fn if_signed_mistakes() {
     let base = "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n";
-    let cases = [
-        (
-            "append",
-            "profile \"p\": `if_signed`: adding a signature beside an existing one (\"append\") \
-             isn't supported yet; use \"replace\" (the default), \"refuse\" or \"skip\"",
-        ),
-        (
-            "overwrite",
-            "profile \"p\": `if_signed`: unknown mode \"overwrite\"; use \"replace\" (the \
-             default), \"refuse\" or \"skip\"",
-        ),
-    ];
-    for (name, expected) in cases {
-        let err = config(&format!("{base}if_signed = \"{name}\"\n"))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains(expected), "expected {expected:?} in: {err}");
-        // The same for a Minisign profile.
-        let err = config(&format!(
-            "{base}format = \"minisign\"\nif_signed = \"{name}\"\n"
-        ))
+    let expected = "profile \"p\": `if_signed`: unknown mode \"overwrite\"; use \"replace\" (the \
+                    default), \"refuse\", \"skip\" or \"append\"";
+    let err = config(&format!("{base}if_signed = \"overwrite\"\n"))
         .unwrap_err()
         .to_string();
-        assert!(err.contains(expected), "expected {expected:?} in: {err}");
-    }
+    assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    // The same for a Minisign profile.
+    let err = config(&format!(
+        "{base}format = \"minisign\"\nif_signed = \"overwrite\"\n"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains(expected), "expected {expected:?} in: {err}");
     assert!(IfSigned::parse("Skip").is_err(), "names are lower case");
+    assert!(IfSigned::parse("Append").is_err(), "names are lower case");
 }
 
 #[test]
@@ -1344,10 +1359,12 @@ fn a_user_file_can_set_if_signed() {
     let project = "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nif_signed = \"refuse\"\n";
     let cfg = with_user(project, "[profiles.p]\nif_signed = \"skip\"\n").unwrap();
     assert_eq!(cfg.profile(None).unwrap().if_signed(), IfSigned::Skip);
-    let err = with_user(project, "[profiles.p]\nif_signed = \"append\"\n").unwrap_err();
+    let cfg = with_user(project, "[profiles.p]\nif_signed = \"append\"\n").unwrap();
+    assert_eq!(cfg.profile(None).unwrap().if_signed(), IfSigned::Append);
+    let err = with_user(project, "[profiles.p]\nif_signed = \"sideways\"\n").unwrap_err();
     assert!(
         err.to_string().contains("with settings from")
-            && err.to_string().contains("(\"append\") isn't supported yet"),
+            && err.to_string().contains("unknown mode \"sideways\""),
         "{err}"
     );
 }
@@ -1386,7 +1403,8 @@ fn two_steps_of_one_format_are_refused() {
     assert_eq!(
         err.to_string(),
         "profiles \"a\" and \"b\" both sign with authenticode: the second signature would \
-         replace the first, and adding a signature beside an existing one isn't supported yet"
+         replace the first. To put one beside the other, sign with one profile, then run \
+         endorse sign again with the other and --if-signed append"
     );
     let err = check_flow(&[("a", Minisign), ("b", Minisign)]).unwrap_err();
     assert_eq!(

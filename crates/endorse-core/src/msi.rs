@@ -341,6 +341,7 @@ pub fn stage_file<B: CryptoBackend>(
         staged,
         Report {
             timestamp_server: signature.timestamp_server,
+            added: false,
         },
     ))
 }
@@ -390,6 +391,7 @@ pub fn timestamp_file<B: CryptoBackend>(
     finish(temp, cf, output)?.commit()?;
     Ok(Report {
         timestamp_server: Some(stamp.server),
+        added: false,
     })
 }
 

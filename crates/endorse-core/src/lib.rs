@@ -132,6 +132,51 @@ pub fn stage_file<B: backend::CryptoBackend>(
     }
 }
 
+/// Signs `input` as [`sign_file`] does, but adds the new signature beside
+/// the ones it has instead of replacing them. See [`pe::append_file`]. A
+/// signed MSI is refused, since Windows Installer files hold one
+/// signature; an unsigned one is signed as usual.
+pub fn append_file<B: backend::CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    algorithm: DigestAlgorithm,
+    key: &dyn KeySource,
+    options: &authenticode::SignOptions,
+    timestamper: Option<&dyn timestamp::Timestamper>,
+) -> Result<pe::Report, Error> {
+    let (staged, report) = stage_append::<B>(input, output, algorithm, key, options, timestamper)?;
+    staged.commit()?;
+    Ok(report)
+}
+
+/// As [`append_file`], but leaves the signed file beside `output` until
+/// [`Staged::commit`] puts it there. See [`pe::stage_append`].
+pub fn stage_append<B: backend::CryptoBackend>(
+    input: &Path,
+    output: &Path,
+    algorithm: DigestAlgorithm,
+    key: &dyn KeySource,
+    options: &authenticode::SignOptions,
+    timestamper: Option<&dyn timestamp::Timestamper>,
+) -> Result<(Staged, pe::Report), Error> {
+    match FileFormat::detect(input)? {
+        FileFormat::Pe => {
+            pe::stage_append::<B>(input, output, algorithm, key, options, timestamper)
+        }
+        #[cfg(feature = "msi")]
+        FileFormat::Msi => {
+            if msi::is_signed(input)? {
+                return Err(Error::Unsupported(
+                    "a signature can't be added to an MSI that is already signed: Windows \
+                     Installer files hold one signature"
+                        .into(),
+                ));
+            }
+            msi::stage_file::<B>(input, output, algorithm, key, options, timestamper)
+        }
+    }
+}
+
 /// Timestamps the signature of a signed file in whichever format it is.
 /// See [`pe::timestamp_file`] and [`msi::timestamp_file`].
 pub fn timestamp_file<B: backend::CryptoBackend>(
@@ -361,6 +406,8 @@ pub(crate) mod oids {
     pub const SIGNED_DATA: Oid = Oid::new_unwrap("1.2.840.113549.1.7.2");
     pub const CONTENT_TYPE: Oid = Oid::new_unwrap("1.2.840.113549.1.9.3");
     pub const MESSAGE_DIGEST: Oid = Oid::new_unwrap("1.2.840.113549.1.9.4");
+    /// PKCS#9 sequenceNumber (RFC 2985).
+    pub const SEQUENCE_NUMBER: Oid = Oid::new_unwrap("1.2.840.113549.1.9.25.4");
 
     pub const SPC_INDIRECT_DATA: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.4");
     pub const SPC_STATEMENT_TYPE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.1.11");
@@ -371,6 +418,8 @@ pub(crate) mod oids {
 
     pub const TST_INFO: Oid = Oid::new_unwrap("1.2.840.113549.1.9.16.1.4");
     pub const RFC3161_COUNTER_SIGNATURE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.3.3.1");
+    /// Signatures nested in another, as `signtool sign /as` adds them.
+    pub const NESTED_SIGNATURE: Oid = Oid::new_unwrap("1.3.6.1.4.1.311.2.4.1");
 
     pub const EKU: Oid = Oid::new_unwrap("2.5.29.37");
     pub const EKU_CODE_SIGNING: Oid = Oid::new_unwrap("1.3.6.1.5.5.7.3.3");

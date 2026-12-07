@@ -114,8 +114,9 @@ struct SignArgs {
 
     /// What to do with a file that already has a signature of a step's
     /// kind: replace it (the default), refuse (fail before anything is
-    /// signed) or skip (leave that file alone for that step). Replaces
-    /// every profile's `if_signed`.
+    /// signed), skip (leave that file alone for that step) or append (add
+    /// the new signature beside the ones a PE file has). Replaces every
+    /// profile's `if_signed`.
     #[arg(long, value_name = "MODE", value_parser = parse_if_signed)]
     if_signed: Option<IfSigned>,
 
@@ -681,6 +682,9 @@ struct AuthenticodePlan {
     digest: DigestAlgorithm,
     options: SignOptions,
     timestamp: TimestampSettings,
+    /// Add the signature beside the ones a file has (`if_signed =
+    /// "append"`), rather than replace them.
+    append: bool,
 }
 
 struct MinisignPlan {
@@ -781,15 +785,39 @@ fn select_steps<'c>(
     config: Option<&'c Config>,
     names: &[String],
 ) -> Result<Vec<Step<'c>>, String> {
-    let Some(config) = config else {
-        let format = args.format.unwrap_or_default();
-        refuse_flags(args, &[format])?;
-        return Ok(vec![Step {
-            format,
-            profile: None,
-            if_signed: args.if_signed.unwrap_or_default(),
-        }]);
+    let steps = match config {
+        None => {
+            let format = args.format.unwrap_or_default();
+            refuse_flags(args, &[format])?;
+            vec![Step {
+                format,
+                profile: None,
+                if_signed: args.if_signed.unwrap_or_default(),
+            }]
+        }
+        Some(config) => profile_steps(args, config, names)?,
     };
+    // A profile can't say this (its file is refused when read), but
+    // --if-signed applies to every step.
+    if steps
+        .iter()
+        .any(|s| s.format == Format::Minisign && s.if_signed == IfSigned::Append)
+    {
+        return Err(
+            "--if-signed append is for Authenticode; a Minisign signature is a file of its own, \
+             so there is nothing to add to"
+                .into(),
+        );
+    }
+    Ok(steps)
+}
+
+/// The steps for the run's profiles, checked as [`select_steps`] says.
+fn profile_steps<'c>(
+    args: &SignArgs,
+    config: &'c Config,
+    names: &[String],
+) -> Result<Vec<Step<'c>>, String> {
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let profiles = config.steps(&names).map_err(|e| e.to_string())?;
     // A flow named once can still give several profiles.
@@ -882,18 +910,29 @@ fn existing_signature(
 
 /// Decides what every step does with every file, before any input is
 /// resolved, agent started or key opened. A step whose mode is `replace`
-/// signs without looking. Files a step refuses fail the run here, all named
-/// in one error, so nothing is signed; files it skips are reported with -v.
+/// signs without looking; one whose mode is `append` signs every file, but
+/// looks for signed MSIs, which can hold only one signature. Files a step
+/// refuses, and signed MSIs it would append to, fail the run here, all
+/// named in one error, so nothing is signed; files it skips are reported
+/// with -v.
 fn decide(cli: &Cli, args: &SignArgs, steps: &[Step<'_>]) -> Result<Vec<ToDo>, String> {
     let authenticode_in_run = steps.iter().any(|s| s.format == Format::Authenticode);
     let mut todo = Vec::with_capacity(args.files.len());
     let mut refused = Vec::new();
     let mut skipped = Vec::new();
+    let mut signed_msis = Vec::new();
     for file in &args.files {
         let mut work = ToDo::default();
         for step in steps {
             let sign = match step.if_signed {
                 IfSigned::Replace => true,
+                // select_steps has refused it for a Minisign step.
+                IfSigned::Append => {
+                    if is_signed_msi(file)? {
+                        signed_msis.push(file.display().to_string());
+                    }
+                    true
+                }
                 mode => match existing_signature(args, step.format, authenticode_in_run, file)? {
                     None => true,
                     Some(what) => {
@@ -923,12 +962,28 @@ fn decide(cli: &Cli, args: &SignArgs, steps: &[Step<'_>]) -> Result<Vec<ToDo>, S
             refused.join(", ")
         ));
     }
+    if !signed_msis.is_empty() {
+        return Err(format!(
+            "nothing was signed: a signature can't be added to an MSI that is already signed, \
+             because Windows Installer files hold one signature: {}",
+            signed_msis.join(", ")
+        ));
+    }
     if cli.verbose {
         for (file, what) in &skipped {
             eprintln!("left {file} alone: already signed ({what})");
         }
     }
     Ok(todo)
+}
+
+/// Whether `file` is an MSI with a signature already. Only presence counts.
+fn is_signed_msi(file: &Path) -> Result<bool, String> {
+    let failed = |e: endorse_core::Error| format!("{}: {e}", file.display());
+    if endorse_core::FileFormat::detect(file).map_err(failed)? != endorse_core::FileFormat::Msi {
+        return Ok(false);
+    }
+    endorse_core::is_signed(file).map_err(failed)
 }
 
 /// The keys and settings for the steps that have something to do.
@@ -940,16 +995,20 @@ fn plan_signing(
 ) -> Result<Plan, String> {
     match config {
         Some(config) => plan_profiles(cli, args, config, steps),
-        None => plan_key(
-            cli,
-            args,
-            steps.first().map(|s| s.format).unwrap_or_default(),
-        ),
+        None => plan_key(cli, args, steps.first().ok_or("checked: a run has a step")?),
     }
 }
 
-/// The plan for --key: one step, in `format`.
-fn plan_key(cli: &Cli, args: &SignArgs, format: Format) -> Result<Plan, String> {
+/// Whether the Authenticode step adds its signature beside existing ones.
+fn appends(steps: &[Step<'_>]) -> bool {
+    steps
+        .iter()
+        .any(|s| s.format == Format::Authenticode && s.if_signed == IfSigned::Append)
+}
+
+/// The plan for --key: one step.
+fn plan_key(cli: &Cli, args: &SignArgs, step: &Step<'_>) -> Result<Plan, String> {
+    let format = step.format;
     let key_path = args
         .key
         .as_ref()
@@ -993,7 +1052,13 @@ fn plan_key(cli: &Cli, args: &SignArgs, format: Format) -> Result<Plan, String> 
             let key: Box<dyn KeySource> = Box::new(key);
             check_signing_certificate(key.as_ref(), Some(key_path))?;
             Ok(Plan {
-                authenticode: Some(authenticode_plan(cli, args, key, None)),
+                authenticode: Some(authenticode_plan(
+                    cli,
+                    args,
+                    key,
+                    None,
+                    step.if_signed == IfSigned::Append,
+                )),
                 minisign: None,
             })
         }
@@ -1090,8 +1155,10 @@ fn plan_profiles(
     if let Some((key, public, r)) = &minisign {
         check_minisign_key(key.as_ref(), public, key_origin(&r.provider))?;
     }
+    let append = appends(steps);
     Ok(Plan {
-        authenticode: authenticode.map(|(key, r)| authenticode_plan(cli, args, key, Some(r))),
+        authenticode: authenticode
+            .map(|(key, r)| authenticode_plan(cli, args, key, Some(r), append)),
         minisign: minisign.map(|(key, public, r)| MinisignPlan {
             key,
             public,
@@ -1179,12 +1246,14 @@ fn check_minisign_key(
     })
 }
 
-/// The Authenticode settings, from flags over the profile's.
+/// The Authenticode settings, from flags over the profile's. `append` says
+/// whether the step adds its signature beside existing ones.
 fn authenticode_plan(
     cli: &Cli,
     args: &SignArgs,
     key: Box<dyn KeySource>,
     profile: Option<&endorse_config::Resolved>,
+    append: bool,
 ) -> AuthenticodePlan {
     let key = if args.no_aia {
         key
@@ -1217,8 +1286,11 @@ fn authenticode_plan(
                 .clone()
                 .or_else(|| profile.and_then(|p| p.url.clone())),
             timestamp_digest: timestamp.digest,
+            // Set by endorse_core when it adds a signature.
+            sequence_number: None,
         },
         timestamp,
+        append,
     }
 }
 
@@ -1363,17 +1435,24 @@ fn sign_one(
     let authenticode = plan.authenticode.as_ref().filter(|_| todo.authenticode);
     let minisign = plan.minisign.as_ref().filter(|_| todo.minisign);
     let signed = match authenticode {
-        Some(a) => Some(
-            endorse_core::stage_file::<RustCrypto>(
-                file,
-                artifact,
-                a.digest,
-                a.key.as_ref(),
-                &a.options,
-                timestamper,
+        Some(a) => {
+            let stage = if a.append {
+                endorse_core::stage_append::<RustCrypto>
+            } else {
+                endorse_core::stage_file::<RustCrypto>
+            };
+            Some(
+                stage(
+                    file,
+                    artifact,
+                    a.digest,
+                    a.key.as_ref(),
+                    &a.options,
+                    timestamper,
+                )
+                .map_err(failed)?,
             )
-            .map_err(failed)?,
-        ),
+        }
         None => None,
     };
     let signature = match minisign {
@@ -1407,9 +1486,14 @@ fn sign_one(
             && !same_bytes(staged.path(), artifact);
         staged.commit().map_err(failed)?;
         if cli.verbose {
+            let done = if report.added {
+                "added a signature to"
+            } else {
+                "signed"
+            };
             match report.timestamp_server {
-                Some(server) => eprintln!("signed {} (timestamp: {server})", artifact.display()),
-                None => eprintln!("signed {} (no timestamp)", artifact.display()),
+                Some(server) => eprintln!("{done} {} (timestamp: {server})", artifact.display()),
+                None => eprintln!("{done} {} (no timestamp)", artifact.display()),
             }
         }
         if stale {

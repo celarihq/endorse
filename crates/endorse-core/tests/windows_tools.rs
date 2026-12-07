@@ -93,6 +93,7 @@ fn sign(src: &Path, out: &Path, alg: DigestAlgorithm, key: &FileKey) {
         description: Some("endorse test".into()),
         url: Some("https://example.com/".into()),
         timestamp_digest: None,
+        sequence_number: None,
     };
     pe::sign_file::<RustCrypto>(src, out, alg, key, &options, None).unwrap();
 }
@@ -255,14 +256,14 @@ fn timestamping_a_file_signtool_signed() {
     let dir = scratch("signtool-restamp");
     let file = dir.join("by-signtool.exe");
     fs::copy(fixture("tiny-x86_64.exe"), &file).unwrap();
-    let status = Command::new(&signtool)
-        .args(["sign", "/q", "/fd", "sha256", "/f"])
-        .arg(fixture("leaf-aes.pfx"))
-        .args(["/p", "test-password"])
-        .arg(&file)
-        .status()
-        .unwrap();
-    assert!(status.success(), "signtool sign");
+    let signed = signs(
+        Command::new(&signtool)
+            .args(["sign", "/q", "/fd", "sha256", "/f"])
+            .arg(fixture("leaf-aes.pfx"))
+            .args(["/p", "test-password"])
+            .arg(&file),
+    );
+    assert!(signed, "signtool sign");
     let (hash_before, _) = verify(&signtool, &file);
 
     let tsa = Rfc3161::<RustCrypto, _>::new(
@@ -337,14 +338,14 @@ fn ec_signatures_match_signtool() {
         let theirs = dir.join(format!("signtool-ec{curve}.exe"));
         fs::copy(fixture("tiny-x86_64.exe"), &theirs).unwrap();
         let fd = if curve == "256" { "sha256" } else { "sha384" };
-        let status = Command::new(&signtool)
-            .args(["sign", "/q", "/fd", fd, "/f"])
-            .arg(fixture(&format!("ec{curve}.pfx")))
-            .args(["/p", "test-password"])
-            .arg(&theirs)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let signed = signs(
+            Command::new(&signtool)
+                .args(["sign", "/q", "/fd", fd, "/f"])
+                .arg(fixture(&format!("ec{curve}.pfx")))
+                .args(["/p", "test-password"])
+                .arg(&theirs),
+        );
+        assert!(signed, "signtool sign");
         assert_eq!(
             verify(&signtool, &theirs).0,
             hash,
@@ -493,14 +494,14 @@ fn timestamping_an_msi_signtool_signed() {
     let dir = scratch("msi-restamp");
     let file = dir.join("by-signtool.msi");
     fs::copy(fixture("test.msi"), &file).unwrap();
-    let status = Command::new(&signtool)
-        .args(["sign", "/q", "/fd", "sha256", "/f"])
-        .arg(fixture("leaf-aes.pfx"))
-        .args(["/p", "test-password"])
-        .arg(&file)
-        .status()
-        .unwrap();
-    assert!(status.success(), "signtool sign");
+    let signed = signs(
+        Command::new(&signtool)
+            .args(["sign", "/q", "/fd", "sha256", "/f"])
+            .arg(fixture("leaf-aes.pfx"))
+            .args(["/p", "test-password"])
+            .arg(&file),
+    );
+    assert!(signed, "signtool sign");
     let (hash_before, _) = verify(&signtool, &file);
 
     let tsa = Rfc3161::<RustCrypto, _>::new(
@@ -517,6 +518,298 @@ fn timestamping_an_msi_signtool_signed() {
         "$s = Get-AuthenticodeSignature -LiteralPath '{path}'; \"$($s.Status)|$($s.TimeStamperCertificate.Subject)\""
     ));
     assert_eq!(stamper, "UnknownError|CN=endorse Test TSA");
+    let _ = fs::remove_dir_all(dir);
+}
+
+// ---- Signatures added beside the first (signtool's /as) ----
+
+/// What `signtool verify /pa /all /v` says about every signature in a
+/// file, in order.
+struct VerifyAll {
+    /// Each signature's "Hash of file" value.
+    hashes: Vec<String>,
+    /// Every error code it gave.
+    codes: Vec<String>,
+    text: String,
+}
+
+fn verify_all(signtool: &Path, file: &Path) -> VerifyAll {
+    let out = Command::new(signtool)
+        .args(["verify", "/pa", "/all", "/v"])
+        .arg(file)
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    let hashes = text
+        .lines()
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("Hash of file ")
+                .and_then(|r| r.split(": ").nth(1))
+        })
+        .map(|h| h.trim().to_string())
+        .collect();
+    let codes = text
+        .split("error: ")
+        .skip(1)
+        .map(|r| r.split_whitespace().next().unwrap_or("").to_string())
+        .collect();
+    VerifyAll {
+        hashes,
+        codes,
+        text,
+    }
+}
+
+/// The file digest endorse computes under `alg`, as signtool prints it.
+fn our_hash(file: &Path, alg: DigestAlgorithm) -> String {
+    let mut f = fs::File::open(file).unwrap();
+    let layout = pe::read_layout(&mut f).unwrap();
+    pe::scan::<RustCrypto>(&mut f, &layout, alg)
+        .unwrap()
+        .digest
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
+}
+
+/// Signs `file` in place with signtool and leaf-aes.pfx, adding the
+/// signature beside the existing ones with `append`.
+fn signtool_sign(signtool: &Path, file: &Path, fd: &str, append: bool) {
+    let mut cmd = Command::new(signtool);
+    cmd.args(["sign", "/q"]);
+    if append {
+        cmd.arg("/as");
+    }
+    let signed = signs(
+        cmd.args(["/fd", fd, "/f"])
+            .arg(fixture("leaf-aes.pfx"))
+            .args(["/p", "test-password"])
+            .arg(file),
+    );
+    assert!(signed, "signtool sign {fd} (append: {append})");
+}
+
+/// Runs a `signtool sign` command and says whether it succeeded. One at a
+/// time: signtool's own signing has failed now and then in a full run of
+/// these tests, which looks like several of them running at once.
+fn signs(cmd: &mut Command) -> bool {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    cmd.status().unwrap().success()
+}
+
+fn append(file: &Path, alg: DigestAlgorithm, key: &FileKey) -> pe::Report {
+    pe::append_file::<RustCrypto>(file, file, alg, key, &SignOptions::default(), None).unwrap()
+}
+
+fn ec256_key() -> FileKey {
+    FileKey::from_pfx(&fs::read(fixture("ec256.pfx")).unwrap(), "test-password").unwrap()
+}
+
+fn assert_only_untrusted_root(v: &VerifyAll, signatures: usize) {
+    assert_eq!(
+        v.codes,
+        vec![UNTRUSTED_ROOT; signatures],
+        "only the untrusted test root may fail: {}",
+        v.text
+    );
+    assert!(!v.codes.iter().any(|c| c == BAD_DIGEST), "{}", v.text);
+}
+
+#[test]
+fn signtool_reads_a_signature_we_add_to_its_own() {
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("append-to-signtool");
+    let file = dir.join("app.exe");
+    fs::copy(fixture("tiny-x86_64.exe"), &file).unwrap();
+    signtool_sign(&signtool, &file, "sha256", false);
+    let report = append(&file, DigestAlgorithm::Sha384, &ec256_key());
+    assert!(report.added);
+
+    let v = verify_all(&signtool, &file);
+    assert!(v.text.contains("Signature Index: 1"), "{}", v.text);
+    assert!(!v.text.contains("Signature Index: 2"), "{}", v.text);
+    assert_eq!(
+        v.hashes,
+        [
+            our_hash(&file, DigestAlgorithm::Sha256),
+            our_hash(&file, DigestAlgorithm::Sha384),
+        ],
+        "{}",
+        v.text
+    );
+    assert_only_untrusted_root(&v, 2);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn signtool_adds_a_signature_to_ours() {
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("signtool-appends");
+    let file = dir.join("app.exe");
+    sign(
+        &fixture("tiny-x86_64.exe"),
+        &file,
+        DigestAlgorithm::Sha256,
+        &pem_key(),
+    );
+    append(&file, DigestAlgorithm::Sha512, &ec256_key());
+    signtool_sign(&signtool, &file, "sha384", true);
+    assert_eq!(pe::signature_count(&file).unwrap(), 3);
+
+    let v = verify_all(&signtool, &file);
+    assert!(v.text.contains("Signature Index: 2"), "{}", v.text);
+    // The primary first; the added ones as stored, in DER order.
+    assert_eq!(v.hashes.len(), 3, "{}", v.text);
+    assert_eq!(v.hashes[0], our_hash(&file, DigestAlgorithm::Sha256));
+    let mut added = v.hashes[1..].to_vec();
+    added.sort_by_key(String::len);
+    assert_eq!(
+        added,
+        [
+            our_hash(&file, DigestAlgorithm::Sha384),
+            our_hash(&file, DigestAlgorithm::Sha512),
+        ],
+        "{}",
+        v.text
+    );
+    assert_only_untrusted_root(&v, 3);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Where two files first differ, for a failure message.
+fn first_difference(ours: &[u8], theirs: &[u8]) -> String {
+    match ours.iter().zip(theirs).position(|(a, b)| a != b) {
+        Some(at) => format!(
+            "first difference at byte {at} (lengths {} and {})",
+            ours.len(),
+            theirs.len()
+        ),
+        None => format!("lengths {} and {}", ours.len(), theirs.len()),
+    }
+}
+
+/// RSA PKCS#1 v1.5 is deterministic, so with the same key, no timestamp and
+/// no /d or /du, endorse and signtool write the same file: the first
+/// signature, a second added beside it (sequence number 1), and a third
+/// (sequence number 2, and two nested values in DER order).
+#[test]
+fn added_signatures_are_signtools_byte_for_byte() {
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("append-bytes");
+    // leaf-aes.pfx's key, given as leaf.key with leaf.pem alone: signtool
+    // puts only the signing certificate in from that pfx, while endorse
+    // would put in the intermediate the pfx holds too.
+    let key = FileKey::from_pem(
+        &fs::read_to_string(fixture("leaf.key")).unwrap(),
+        &fs::read_to_string(fixture("leaf.pem")).unwrap(),
+    )
+    .unwrap();
+    let theirs = dir.join("theirs.exe");
+    let ours = dir.join("ours.exe");
+    fs::copy(fixture("tiny-x86_64.exe"), &theirs).unwrap();
+    signtool_sign(&signtool, &theirs, "sha256", false);
+    pe::sign_file::<RustCrypto>(
+        &fixture("tiny-x86_64.exe"),
+        &ours,
+        DigestAlgorithm::Sha256,
+        &key,
+        &SignOptions::default(),
+        None,
+    )
+    .unwrap();
+    for (step, fd, alg) in [
+        ("first", None, None),
+        ("second", Some("sha384"), Some(DigestAlgorithm::Sha384)),
+        ("third", Some("sha512"), Some(DigestAlgorithm::Sha512)),
+    ] {
+        if let (Some(fd), Some(alg)) = (fd, alg) {
+            signtool_sign(&signtool, &theirs, fd, true);
+            assert!(append(&ours, alg, &key).added);
+        }
+        let (o, t) = (fs::read(&ours).unwrap(), fs::read(&theirs).unwrap());
+        assert!(o == t, "{step} signature: {}", first_difference(&o, &t));
+    }
+    assert_eq!(pe::signature_count(&ours).unwrap(), 3);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn signtool_rejects_tampering_with_an_appended_file() {
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("append-tamper");
+    let file = dir.join("app.exe");
+    sign(
+        &fixture("tiny-x86_64.exe"),
+        &file,
+        DigestAlgorithm::Sha256,
+        &pem_key(),
+    );
+    append(&file, DigestAlgorithm::Sha384, &ec256_key());
+    assert_only_untrusted_root(&verify_all(&signtool, &file), 2);
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[1024] ^= 0xff; // inside the image, not the signature
+    fs::write(&file, bytes).unwrap();
+    let v = verify_all(&signtool, &file);
+    assert_eq!(v.codes, [BAD_DIGEST, BAD_DIGEST], "{}", v.text);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// What PowerShell says about an appended file: not HashMismatch or
+/// NotSigned. With two signatures, Get-AuthenticodeSignature names the
+/// added signer, not the primary one, for signtool's own files too (checked
+/// below when signtool is installed), so that is what is expected.
+#[test]
+fn powershell_reads_an_appended_file_as_it_reads_signtools() {
+    let dir = scratch("append-ps");
+    let file = dir.join("app.exe");
+    sign(
+        &fixture("tiny-x86_64.exe"),
+        &file,
+        DigestAlgorithm::Sha256,
+        &pem_key(),
+    );
+    append(&file, DigestAlgorithm::Sha384, &ec256_key());
+    let signer_of = |file: &Path| {
+        let path = file.display().to_string().replace('\'', "''");
+        powershell(&format!(
+            "$s = Get-AuthenticodeSignature -LiteralPath '{path}'; \"$($s.Status)|$($s.SignerCertificate.Subject)\""
+        ))
+    };
+    let ours = signer_of(&file);
+    assert_eq!(
+        ours,
+        "UnknownError|O=endorse tests, CN=endorse Test EC256 Signer"
+    );
+    if let Some(signtool) = signtool() {
+        let theirs = dir.join("theirs.exe");
+        fs::copy(fixture("tiny-x86_64.exe"), &theirs).unwrap();
+        signtool_sign(&signtool, &theirs, "sha256", false);
+        let signed = signs(
+            Command::new(&signtool)
+                .args(["sign", "/q", "/as", "/fd", "sha384", "/f"])
+                .arg(fixture("ec256.pfx"))
+                .args(["/p", "test-password"])
+                .arg(&theirs),
+        );
+        assert!(signed, "signtool sign /as");
+        assert_eq!(signer_of(&theirs), ours, "as for signtool's own file");
+    }
     let _ = fs::remove_dir_all(dir);
 }
 

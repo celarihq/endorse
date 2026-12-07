@@ -890,8 +890,9 @@ pub fn check_flow(steps: &[(&str, Format)]) -> Result<(), Error> {
             if earlier_format == later_format {
                 return Err(Error(match later_format {
                     Format::Authenticode => format!(
-                        "{which}: the second signature would replace the first, and adding a \
-                         signature beside an existing one isn't supported yet"
+                        "{which}: the second signature would replace the first. To put one \
+                         beside the other, sign with one profile, then run endorse sign again \
+                         with the other and --if-signed append"
                     ),
                     Format::Minisign => format!(
                         "{which}: both would write the same FILE.minisig; sign with one of them"
@@ -928,28 +929,30 @@ pub enum IfSigned {
     Refuse,
     /// Leave it alone for this step and carry on.
     Skip,
+    /// Add the new signature beside the ones the file has, as `signtool
+    /// sign /as` does. Authenticode on PE files only: a signed MSI is
+    /// refused, and a Minisign profile can't use it.
+    Append,
 }
 
 const REPLACE: &str = "replace";
 const REFUSE: &str = "refuse";
 const SKIP: &str = "skip";
-/// Known, but not supported yet.
 const APPEND: &str = "append";
 
 impl IfSigned {
-    /// Parses `replace`, `refuse` or `skip`. The error says what to use
-    /// instead, and that `append` isn't supported yet.
+    /// Parses `replace`, `refuse`, `skip` or `append`. The error says what
+    /// to use instead.
     pub fn parse(name: &str) -> Result<Self, String> {
-        let use_one = format!("use \"{REPLACE}\" (the default), \"{REFUSE}\" or \"{SKIP}\"");
         match name {
             REPLACE => Ok(Self::Replace),
             REFUSE => Ok(Self::Refuse),
             SKIP => Ok(Self::Skip),
-            APPEND => Err(format!(
-                "adding a signature beside an existing one (\"{APPEND}\") isn't supported yet; \
-                 {use_one}"
+            APPEND => Ok(Self::Append),
+            other => Err(format!(
+                "unknown mode \"{other}\"; use \"{REPLACE}\" (the default), \"{REFUSE}\", \
+                 \"{SKIP}\" or \"{APPEND}\""
             )),
-            other => Err(format!("unknown mode \"{other}\"; {use_one}")),
         }
     }
 
@@ -958,6 +961,7 @@ impl IfSigned {
             Self::Replace => REPLACE,
             Self::Refuse => REFUSE,
             Self::Skip => SKIP,
+            Self::Append => APPEND,
         }
     }
 }
@@ -1245,7 +1249,15 @@ impl<'a> Profile<'a> {
             })?,
         };
         if let Some(name) = m.if_signed.as_deref() {
-            IfSigned::parse(name).map_err(|e| self.error(format!("`if_signed`: {e}")))?;
+            let mode =
+                IfSigned::parse(name).map_err(|e| self.error(format!("`if_signed`: {e}")))?;
+            if mode == IfSigned::Append && format == Format::Minisign {
+                return Err(self.error(format!(
+                    "`if_signed`: \"{APPEND}\" adds an Authenticode signature beside the ones in \
+                     a PE file; a Minisign signature is a file of its own, so there is nothing \
+                     to add to. Use \"{REPLACE}\", \"{REFUSE}\" or \"{SKIP}\""
+                )));
+            }
         }
         if format == Format::Minisign && provider != "file" {
             return Err(self.error(format!(
