@@ -875,29 +875,38 @@ impl Format {
 /// Checks the steps of a run that signs with several profiles, in the order
 /// given, as (profile name, format). Nothing is reordered: a step that
 /// changes the file may not come after one whose signature covers the whole
-/// file, since it would break that signature. Two steps of the same format
-/// are refused too: two Authenticode signatures would replace one another,
-/// and two Minisign signatures would be written to the same file. It is also
-/// run on each flow in the file when the file is read.
+/// file, since it would break that signature. Several Authenticode profiles
+/// may sign, each adding its signature beside the ones before it, but a
+/// profile named twice is refused. Two Minisign steps are refused too: both
+/// would be written to the same file. It is also run on each flow in the
+/// file when the file is read.
 pub fn check_flow(steps: &[(&str, Format)]) -> Result<(), Error> {
     for (j, &(later, later_format)) in steps.iter().enumerate() {
         for &(earlier, earlier_format) in &steps[..j] {
-            let which = if earlier == later {
-                format!("profile \"{later}\" is named twice")
-            } else {
-                format!("profiles \"{earlier}\" and \"{later}\" both sign with {later_format}")
-            };
             if earlier_format == later_format {
-                return Err(Error(match later_format {
-                    Format::Authenticode => format!(
-                        "{which}: the second signature would replace the first. To put one \
-                         beside the other, sign with one profile, then run endorse sign again \
-                         with the other and --if-signed append"
-                    ),
-                    Format::Minisign => format!(
-                        "{which}: both would write the same FILE.minisig; sign with one of them"
-                    ),
-                }));
+                match later_format {
+                    Format::Authenticode if earlier == later => {
+                        return Err(Error(format!(
+                            "profile \"{later}\" is named twice; a run signs with each profile \
+                             once"
+                        )));
+                    }
+                    Format::Authenticode => {}
+                    Format::Minisign => {
+                        let which = if earlier == later {
+                            format!("profile \"{later}\" is named twice")
+                        } else {
+                            format!(
+                                "profiles \"{earlier}\" and \"{later}\" both sign with \
+                                 {later_format}"
+                            )
+                        };
+                        return Err(Error(format!(
+                            "{which}: both would write the same FILE.minisig; sign with one of \
+                             them"
+                        )));
+                    }
+                }
             }
             if later_format.changes_file() && earlier_format.covers_whole_file() {
                 return Err(Error(format!(

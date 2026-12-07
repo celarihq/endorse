@@ -1383,6 +1383,20 @@ fn flows_that_work() {
     check_flow(&[("release", Authenticode)]).unwrap();
     check_flow(&[("updates", Minisign)]).unwrap();
     check_flow(&[("release", Authenticode), ("updates", Minisign)]).unwrap();
+    // Each Authenticode profile adds its signature beside the ones before.
+    check_flow(&[("a", Authenticode), ("b", Authenticode)]).unwrap();
+    check_flow(&[
+        ("a", Authenticode),
+        ("b", Authenticode),
+        ("c", Authenticode),
+    ])
+    .unwrap();
+    check_flow(&[
+        ("a", Authenticode),
+        ("b", Authenticode),
+        ("updates", Minisign),
+    ])
+    .unwrap();
 }
 
 #[test]
@@ -1394,39 +1408,44 @@ fn a_file_changed_after_a_whole_file_signature_is_refused() {
         "profile \"release\" (authenticode) changes the file after profile \"updates\" \
          (minisign) has signed it; put \"release\" before \"updates\""
     );
+    // Every Authenticode step after the Minisign one is refused, also with
+    // an Authenticode step before it.
+    let err = check_flow(&[("a", Authenticode), ("m", Minisign), ("b", Authenticode)]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "profile \"b\" (authenticode) changes the file after profile \"m\" (minisign) has \
+         signed it; put \"b\" before \"m\""
+    );
 }
 
 #[test]
-fn two_steps_of_one_format_are_refused() {
-    use Format::{Authenticode, Minisign};
-    let err = check_flow(&[("a", Authenticode), ("b", Authenticode)]).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "profiles \"a\" and \"b\" both sign with authenticode: the second signature would \
-         replace the first. To put one beside the other, sign with one profile, then run \
-         endorse sign again with the other and --if-signed append"
-    );
+fn two_minisign_steps_are_refused() {
+    use Format::Minisign;
     let err = check_flow(&[("a", Minisign), ("b", Minisign)]).unwrap_err();
     assert_eq!(
         err.to_string(),
         "profiles \"a\" and \"b\" both sign with minisign: both would write the same \
          FILE.minisig; sign with one of them"
     );
-    // A third step is checked against each before it.
-    let err = check_flow(&[("a", Authenticode), ("m", Minisign), ("b", Authenticode)])
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("\"a\" and \"b\""), "{err}");
 }
 
 #[test]
 fn the_same_profile_twice_is_refused() {
     use Format::{Authenticode, Minisign};
     let err = check_flow(&[("release", Authenticode), ("release", Authenticode)]).unwrap_err();
-    assert!(
-        err.to_string()
-            .starts_with("profile \"release\" is named twice: the second signature would replace"),
-        "{err}"
+    assert_eq!(
+        err.to_string(),
+        "profile \"release\" is named twice; a run signs with each profile once"
+    );
+    let err = check_flow(&[
+        ("release", Authenticode),
+        ("other", Authenticode),
+        ("release", Authenticode),
+    ])
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "profile \"release\" is named twice; a run signs with each profile once"
     );
     let err = check_flow(&[("updates", Minisign), ("updates", Minisign)]).unwrap_err();
     assert!(
@@ -1469,6 +1488,15 @@ fn a_flow_gives_its_profiles_in_order() {
         ["codesign", "updates"]
     );
     assert_eq!(names(&cfg.steps(&["other"]).unwrap()), ["other"]);
+}
+
+#[test]
+fn a_flow_may_list_several_authenticode_profiles() {
+    let cfg = with_flows("[flows]\nrelease = [\"codesign\", \"other\", \"updates\"]\n").unwrap();
+    assert_eq!(
+        names(&cfg.steps(&["release"]).unwrap()),
+        ["codesign", "other", "updates"]
+    );
 }
 
 #[test]
@@ -1574,10 +1602,11 @@ fn flow_mistakes_are_caught_when_loading() {
         ),
         "{err}"
     );
-    let err = load_error("[flows]\nrelease = [\"codesign\", \"other\"]\n");
+    let err = load_error("[flows]\nrelease = [\"codesign\", \"codesign\"]\n");
     assert!(
-        err.contains(
-            "flow \"release\": profiles \"codesign\" and \"other\" both sign with authenticode"
+        err.ends_with(
+            "flow \"release\": profile \"codesign\" is named twice; a run signs with each \
+             profile once"
         ),
         "{err}"
     );

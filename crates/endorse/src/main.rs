@@ -116,7 +116,8 @@ struct SignArgs {
     /// kind: replace it (the default), refuse (fail before anything is
     /// signed), skip (leave that file alone for that step) or append (add
     /// the new signature beside the ones a PE file has). Replaces every
-    /// profile's `if_signed`.
+    /// profile's `if_signed`. With several Authenticode profiles, it
+    /// decides for the first; the later ones add theirs beside it.
     #[arg(long, value_name = "MODE", value_parser = parse_if_signed)]
     if_signed: Option<IfSigned>,
 
@@ -668,12 +669,13 @@ fn check_output(output: Option<&PathBuf>, files: &[PathBuf]) -> Result<(), Strin
     Ok(())
 }
 
-/// Everything `sign` needs, from flags and, without --key, its profiles:
-/// a step for each format the run signs in. A run with several profiles
-/// has passed [`endorse_config::check_flow`], so it has at most one step of
-/// each, and the Authenticode step, which changes the file, comes first.
+/// Everything `sign` needs, from flags and, without --key, its profiles.
+/// A run with several profiles has passed [`endorse_config::check_flow`],
+/// so it has any number of Authenticode steps, which change the file and
+/// come first, then at most one Minisign step.
 struct Plan {
-    authenticode: Option<AuthenticodePlan>,
+    /// The Authenticode steps in run order; empty when the run has none.
+    authenticode: Vec<AuthenticodePlan>,
     minisign: Option<MinisignPlan>,
 }
 
@@ -682,9 +684,12 @@ struct AuthenticodePlan {
     digest: DigestAlgorithm,
     options: SignOptions,
     timestamp: TimestampSettings,
-    /// Add the signature beside the ones a file has (`if_signed =
-    /// "append"`), rather than replace them.
+    /// Add the signature beside the ones a file has, rather than replace
+    /// them: the first step's `if_signed = "append"`, and always for a
+    /// later step, which adds to what the earlier ones made.
     append: bool,
+    /// The profile it comes from, for messages; `None` with --key.
+    profile: Option<String>,
 }
 
 struct MinisignPlan {
@@ -798,7 +803,7 @@ fn select_steps<'c>(
         Some(config) => profile_steps(args, config, names)?,
     };
     // A profile can't say this (its file is refused when read), but
-    // --if-signed applies to every step.
+    // --if-signed applies to the Minisign step too.
     if steps
         .iter()
         .any(|s| s.format == Format::Minisign && s.if_signed == IfSigned::Append)
@@ -840,14 +845,28 @@ fn profile_steps<'c>(
         .collect();
     endorse_config::check_flow(&flow).map_err(|e| e.to_string())?;
     refuse_flags(args, &formats)?;
+    let mut authenticode_seen = false;
     Ok(profiles
         .into_iter()
         .zip(formats)
-        .map(|(profile, format)| Step {
-            format,
+        .map(|(profile, format)| {
             // --if-signed replaces every profile's own.
-            if_signed: args.if_signed.unwrap_or_else(|| profile.if_signed()),
-            profile: Some(profile),
+            let mut if_signed = args.if_signed.unwrap_or_else(|| profile.if_signed());
+            if format == Format::Authenticode {
+                // A later Authenticode step adds its signature beside the
+                // ones the earlier steps made in this run. `if_signed` is
+                // about signatures a file had before the run, which the
+                // first Authenticode step decides for all of them.
+                if authenticode_seen {
+                    if_signed = IfSigned::Append;
+                }
+                authenticode_seen = true;
+            }
+            Step {
+                format,
+                if_signed,
+                profile: Some(profile),
+            }
         })
         .collect())
 }
@@ -909,21 +928,41 @@ fn existing_signature(
 }
 
 /// Decides what every step does with every file, before any input is
-/// resolved, agent started or key opened. A step whose mode is `replace`
+/// resolved, agent started or key opened. The Authenticode steps share one
+/// decision, made with the first one's mode. A step whose mode is `replace`
 /// signs without looking; one whose mode is `append` signs every file, but
 /// looks for signed MSIs, which can hold only one signature. Files a step
-/// refuses, and signed MSIs it would append to, fail the run here, all
-/// named in one error, so nothing is signed; files it skips are reported
-/// with -v.
+/// refuses, signed MSIs it would append to, and MSIs a run with several
+/// Authenticode steps would sign fail the run here, each kind named in one
+/// error, so nothing is signed; files it skips are reported with -v.
 fn decide(cli: &Cli, args: &SignArgs, steps: &[Step<'_>]) -> Result<Vec<ToDo>, String> {
     let authenticode_in_run = steps.iter().any(|s| s.format == Format::Authenticode);
+    let authenticode_steps = steps
+        .iter()
+        .filter(|s| s.format == Format::Authenticode)
+        .count();
+    // The first Authenticode step decides for the later ones, which only
+    // add to what it makes.
+    let mut authenticode_seen = false;
+    let deciding: Vec<&Step<'_>> = steps
+        .iter()
+        .filter(|s| {
+            if s.format != Format::Authenticode {
+                return true;
+            }
+            let first = !authenticode_seen;
+            authenticode_seen = true;
+            first
+        })
+        .collect();
     let mut todo = Vec::with_capacity(args.files.len());
     let mut refused = Vec::new();
     let mut skipped = Vec::new();
     let mut signed_msis = Vec::new();
+    let mut msis_to_sign = Vec::new();
     for file in &args.files {
         let mut work = ToDo::default();
-        for step in steps {
+        for step in &deciding {
             let sign = match step.if_signed {
                 IfSigned::Replace => true,
                 // select_steps has refused it for a Minisign step.
@@ -950,6 +989,9 @@ fn decide(cli: &Cli, args: &SignArgs, steps: &[Step<'_>]) -> Result<Vec<ToDo>, S
                 Format::Minisign => work.minisign = sign,
             }
         }
+        if authenticode_steps > 1 && work.authenticode && is_msi(file)? {
+            msis_to_sign.push(file.display().to_string());
+        }
         todo.push(work);
     }
     if !refused.is_empty() {
@@ -969,6 +1011,13 @@ fn decide(cli: &Cli, args: &SignArgs, steps: &[Step<'_>]) -> Result<Vec<ToDo>, S
             signed_msis.join(", ")
         ));
     }
+    if !msis_to_sign.is_empty() {
+        return Err(format!(
+            "nothing was signed: this run makes {authenticode_steps} Authenticode signatures, and \
+             a Windows Installer file holds one: {}. Sign MSIs with one profile",
+            msis_to_sign.join(", ")
+        ));
+    }
     if cli.verbose {
         for (file, what) in &skipped {
             eprintln!("left {file} alone: already signed ({what})");
@@ -979,11 +1028,17 @@ fn decide(cli: &Cli, args: &SignArgs, steps: &[Step<'_>]) -> Result<Vec<ToDo>, S
 
 /// Whether `file` is an MSI with a signature already. Only presence counts.
 fn is_signed_msi(file: &Path) -> Result<bool, String> {
-    let failed = |e: endorse_core::Error| format!("{}: {e}", file.display());
-    if endorse_core::FileFormat::detect(file).map_err(failed)? != endorse_core::FileFormat::Msi {
+    if !is_msi(file)? {
         return Ok(false);
     }
-    endorse_core::is_signed(file).map_err(failed)
+    endorse_core::is_signed(file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// Whether `file` is a Windows Installer file.
+fn is_msi(file: &Path) -> Result<bool, String> {
+    endorse_core::FileFormat::detect(file)
+        .map(|format| format == endorse_core::FileFormat::Msi)
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// The keys and settings for the steps that have something to do.
@@ -997,13 +1052,6 @@ fn plan_signing(
         Some(config) => plan_profiles(cli, args, config, steps),
         None => plan_key(cli, args, steps.first().ok_or("checked: a run has a step")?),
     }
-}
-
-/// Whether the Authenticode step adds its signature beside existing ones.
-fn appends(steps: &[Step<'_>]) -> bool {
-    steps
-        .iter()
-        .any(|s| s.format == Format::Authenticode && s.if_signed == IfSigned::Append)
 }
 
 /// The plan for --key: one step.
@@ -1032,7 +1080,7 @@ fn plan_key(cli: &Cli, args: &SignArgs, step: &Step<'_>) -> Result<Plan, String>
             };
             check_minisign_key(&key, &public, Some(key_path))?;
             Ok(Plan {
-                authenticode: None,
+                authenticode: Vec::new(),
                 minisign: Some(MinisignPlan {
                     key: Box::new(key),
                     public,
@@ -1052,13 +1100,13 @@ fn plan_key(cli: &Cli, args: &SignArgs, step: &Step<'_>) -> Result<Plan, String>
             let key: Box<dyn KeySource> = Box::new(key);
             check_signing_certificate(key.as_ref(), Some(key_path))?;
             Ok(Plan {
-                authenticode: Some(authenticode_plan(
+                authenticode: vec![authenticode_plan(
                     cli,
                     args,
                     key,
                     None,
                     step.if_signed == IfSigned::Append,
-                )),
+                )],
                 minisign: None,
             })
         }
@@ -1130,15 +1178,20 @@ fn plan_profiles(
     }
 
     // The keys, in the profiles' order.
-    let mut authenticode = None;
+    let mut authenticode = Vec::new();
     let mut minisign = None;
-    for (((profile, r), format), public) in
-        profiles.iter().zip(&resolved).zip(&formats).zip(publics)
+    for ((((profile, r), format), public), step) in profiles
+        .iter()
+        .zip(&resolved)
+        .zip(&formats)
+        .zip(publics)
+        .zip(steps)
     {
         match format {
             Format::Authenticode => {
                 let key = open_authenticode_key(config, profile, r, &env, cli.verbose)?;
-                authenticode = Some((key, r));
+                // A later step's mode was set to append by profile_steps.
+                authenticode.push((key, r, step.if_signed == IfSigned::Append));
             }
             Format::Minisign => {
                 let (key, public) =
@@ -1149,16 +1202,17 @@ fn plan_profiles(
     }
 
     // Each key is checked before any is asked to sign.
-    if let Some((key, r)) = &authenticode {
+    for (key, r, _) in &authenticode {
         check_signing_certificate(key.as_ref(), key_origin(&r.provider))?;
     }
     if let Some((key, public, r)) = &minisign {
         check_minisign_key(key.as_ref(), public, key_origin(&r.provider))?;
     }
-    let append = appends(steps);
     Ok(Plan {
         authenticode: authenticode
-            .map(|(key, r)| authenticode_plan(cli, args, key, Some(r), append)),
+            .into_iter()
+            .map(|(key, r, append)| authenticode_plan(cli, args, key, Some(r), append))
+            .collect(),
         minisign: minisign.map(|(key, public, r)| MinisignPlan {
             key,
             public,
@@ -1291,6 +1345,7 @@ fn authenticode_plan(
         },
         timestamp,
         append,
+        profile: profile.map(|p| p.name.clone()),
     }
 }
 
@@ -1356,10 +1411,12 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
     };
     let steps = select_steps(args, config.as_ref(), &names)?;
     let authenticode_in_run = steps.iter().any(|s| s.format == Format::Authenticode);
+    // The first Authenticode step's mode is the one that can skip a file.
     if args.output.is_some()
         && steps
             .iter()
-            .any(|s| s.format == Format::Authenticode && s.if_signed == IfSigned::Skip)
+            .find(|s| s.format == Format::Authenticode)
+            .is_some_and(|s| s.if_signed == IfSigned::Skip)
     {
         return Err(
             "-o can't be used when the Authenticode step skips files that are already signed \
@@ -1379,16 +1436,24 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
         return Ok(());
     }
     let plan = plan_signing(cli, args, config.as_ref(), &steps)?;
-    let tsa = plan
+    // Each Authenticode step has its own timestamp client, from its own
+    // settings.
+    let clients: Vec<Option<Rfc3161<RustCrypto, Http>>> = plan
         .authenticode
-        .as_ref()
-        .filter(|a| a.timestamp.enabled)
-        .map(|a| (a, timestamp_client(&a.timestamp)));
-    if let Some((a, tsa)) = &tsa
-        && a.timestamp.preflight
-    {
-        // Before the key is used: no signature is spent if no server answers.
-        let server = tsa.preflight().map_err(|e| match e {
+        .iter()
+        .map(|a| a.timestamp.enabled.then(|| timestamp_client(&a.timestamp)))
+        .collect();
+    // Before any key is used: no signature is spent if no server answers.
+    // Steps with the same servers share one check.
+    let mut checked: Vec<&TimestampSettings> = Vec::new();
+    for (a, client) in plan.authenticode.iter().zip(&clients) {
+        let Some(client) = client.as_ref().filter(|_| a.timestamp.preflight) else {
+            continue;
+        };
+        if checked.iter().any(|t| same_servers(t, &a.timestamp)) {
+            continue;
+        }
+        let server = client.preflight().map_err(|e| match e {
             endorse_core::Error::Timestamp(msg) => {
                 format!("no timestamp server answered, so nothing was signed: {msg}")
             }
@@ -1397,14 +1462,18 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
         if cli.verbose {
             eprintln!("timestamp server answering: {server}");
         }
+        checked.push(&a.timestamp);
     }
-    let timestamper = tsa.as_ref().map(|(_, t)| t as &dyn Timestamper);
+    let timestampers: Vec<Option<&dyn Timestamper>> = clients
+        .iter()
+        .map(|c| c.as_ref().map(|t| t as &dyn Timestamper))
+        .collect();
     for (file, todo) in args.files.iter().zip(&todo) {
         sign_one(
             cli,
             args,
             &plan,
-            timestamper,
+            &timestampers,
             file,
             *todo,
             authenticode_in_run,
@@ -1413,17 +1482,24 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether two steps' timestamp settings name the same servers, tried the
+/// same way, so that one preflight answers for both.
+fn same_servers(a: &TimestampSettings, b: &TimestampSettings) -> bool {
+    a.urls == b.urls && a.fallback == b.fallback && a.retries == b.retries
+}
+
 /// Signs one file with the steps of the plan that `todo` says sign it.
 /// Each step's result waits beside its destination until all of them have
 /// been made and checked; only then is the signed file put in place, then
 /// its `.minisig`. A failure before that leaves everything as it was.
+/// `timestampers` has one entry per Authenticode step of the plan.
 /// `authenticode_in_run` says whether the run has an Authenticode step,
 /// even one with nothing to do here: with -o, it decides where things go.
 fn sign_one(
     cli: &Cli,
     args: &SignArgs,
     plan: &Plan,
-    timestamper: Option<&dyn Timestamper>,
+    timestampers: &[Option<&dyn Timestamper>],
     file: &Path,
     todo: ToDo,
     authenticode_in_run: bool,
@@ -1432,35 +1508,42 @@ fn sign_one(
     // The signed file: replacing the input, or at -o. A Minisign signature
     // signs its final bytes and goes beside it.
     let artifact = artifact(args, authenticode_in_run, file);
-    let authenticode = plan.authenticode.as_ref().filter(|_| todo.authenticode);
-    let minisign = plan.minisign.as_ref().filter(|_| todo.minisign);
-    let signed = match authenticode {
-        Some(a) => {
-            let stage = if a.append {
-                endorse_core::stage_append::<RustCrypto>
-            } else {
-                endorse_core::stage_file::<RustCrypto>
-            };
-            Some(
-                stage(
-                    file,
-                    artifact,
-                    a.digest,
-                    a.key.as_ref(),
-                    &a.options,
-                    timestamper,
-                )
-                .map_err(failed)?,
-            )
-        }
-        None => None,
+    let authenticode: &[AuthenticodePlan] = if todo.authenticode {
+        &plan.authenticode
+    } else {
+        &[]
     };
+    let minisign = plan.minisign.as_ref().filter(|_| todo.minisign);
+    // Each Authenticode step signs the file the step before it staged, the
+    // first the input. A staged file is dropped, which removes it, once the
+    // next one exists; on a failure, the one in hand is dropped too.
+    let mut signed: Option<endorse_core::Staged> = None;
+    let mut reports = Vec::with_capacity(authenticode.len());
+    for (a, timestamper) in authenticode.iter().zip(timestampers) {
+        let stage = if a.append {
+            endorse_core::stage_append::<RustCrypto>
+        } else {
+            endorse_core::stage_file::<RustCrypto>
+        };
+        let input = signed.as_ref().map_or(file, |staged| staged.path());
+        let (staged, report) = stage(
+            input,
+            artifact,
+            a.digest,
+            a.key.as_ref(),
+            &a.options,
+            *timestamper,
+        )
+        .map_err(failed)?;
+        signed = Some(staged);
+        reports.push((a, report));
+    }
     let signature = match minisign {
         Some(m) => {
             let output = minisign_output(args, authenticode_in_run, file);
             // The bytes Authenticode has staged, if it ran; they're signed
             // under the name they'll have.
-            let bytes = signed.as_ref().map_or(file, |(staged, _)| staged.path());
+            let bytes = signed.as_ref().map_or(file, |staged| staged.path());
             let staged = minisign::stage_file(
                 bytes,
                 artifact,
@@ -1475,7 +1558,7 @@ fn sign_one(
         None => None,
     };
 
-    if let Some((staged, report)) = signed {
+    if let Some(staged) = signed {
         // Found out before the rename, while both versions exist: signing
         // again with the same key and no timestamp gives the same bytes,
         // and a `.minisig` beside them then still matches. A Minisign step
@@ -1486,14 +1569,24 @@ fn sign_one(
             && !same_bytes(staged.path(), artifact);
         staged.commit().map_err(failed)?;
         if cli.verbose {
-            let done = if report.added {
-                "added a signature to"
-            } else {
-                "signed"
-            };
-            match report.timestamp_server {
-                Some(server) => eprintln!("{done} {} (timestamp: {server})", artifact.display()),
-                None => eprintln!("{done} {} (no timestamp)", artifact.display()),
+            // With several Authenticode steps, each line names its profile.
+            let several = plan.authenticode.len() > 1;
+            for (a, report) in &reports {
+                let done = if report.added {
+                    "added a signature to"
+                } else {
+                    "signed"
+                };
+                let with = match &a.profile {
+                    Some(name) if several => format!(" with \"{name}\""),
+                    _ => String::new(),
+                };
+                match &report.timestamp_server {
+                    Some(server) => {
+                        eprintln!("{done} {}{with} (timestamp: {server})", artifact.display())
+                    }
+                    None => eprintln!("{done} {}{with} (no timestamp)", artifact.display()),
+                }
             }
         }
         if stale {
@@ -1503,7 +1596,7 @@ fn sign_one(
     if let Some((staged, key_id)) = signature {
         let output = staged.destination().to_path_buf();
         staged.commit().map_err(|e| {
-            if authenticode.is_some() {
+            if !authenticode.is_empty() {
                 format!(
                     "{} is signed, but its Minisign signature wasn't written ({e}); run the same \
                      command again to sign it again and write both",
@@ -1920,7 +2013,7 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
     check_output(args.output.as_ref(), &args.files)?;
     // A profile's timestamp settings apply, but its key inputs aren't
     // needed. Without --profile, a file with no usable profile is fine. A
-    // flow's settings are its Authenticode profile's.
+    // flow's settings are its first Authenticode profile's.
     let named = profile_name(cli, "timestamp")?;
     let mut settings = TimestampSettings::default();
     if let Some(config) = load_config(cli)? {

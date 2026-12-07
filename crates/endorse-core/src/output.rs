@@ -9,6 +9,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Error;
 
@@ -30,8 +31,13 @@ impl TempFile {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
+        // Counted too: a signature added to a staged file makes a second
+        // temporary file beside the same output while the first still
+        // exists, and the clock alone doesn't promise them different names.
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(
-            ".{name}.endorse-{}-{unique:x}.tmp",
+            ".{name}.endorse-{}-{unique:x}-{count}.tmp",
             std::process::id()
         ));
         Self {

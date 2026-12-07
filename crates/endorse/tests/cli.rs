@@ -32,6 +32,8 @@ impl Project {
             "minisign.pub",
             "minisign-nopw.key",
             "minisign-nopw.pub",
+            "ec256.key",
+            "ec256.pem",
         ] {
             fs::copy(Path::new(FIXTURES).join(f), dir.join("keys").join(f)).unwrap();
         }
@@ -1518,7 +1520,7 @@ fn the_wrong_order_is_refused_before_anything_else() {
 }
 
 #[test]
-fn two_steps_of_one_format_are_refused() {
+fn steps_a_run_cannot_hold_are_refused() {
     let toml = format!(
         "{FLOW_PROFILES}\n[profiles.release2]\nprovider = \"file\"\nkey = \"keys/leaf.key\"\n\
          cert = \"keys/chain.pem\"\ntimestamp = false\n\n[profiles.updates2]\n\
@@ -1527,21 +1529,28 @@ fn two_steps_of_one_format_are_refused() {
     let p = Project::new("flow-twice", &toml);
     let cases = [
         (
-            "release,release2",
-            "profiles \"release\" and \"release2\" both sign with authenticode: the second \
-             signature would replace the first. To put one beside the other, sign with one \
-             profile, then run endorse sign again with the other and --if-signed append",
-        ),
-        (
             "updates,updates2",
             "profiles \"updates\" and \"updates2\" both sign with minisign: both would write the \
              same FILE.minisig",
         ),
-        ("release,release", "profile \"release\" is named twice"),
+        (
+            "release,release",
+            "profile \"release\" is named twice; a run signs with each profile once",
+        ),
+        (
+            "release,release2,release",
+            "profile \"release\" is named twice; a run signs with each profile once",
+        ),
         ("updates,updates", "profile \"updates\" is named twice"),
         (
+            "updates,release",
+            "profile \"release\" (authenticode) changes the file after profile \"updates\" \
+             (minisign) has signed it",
+        ),
+        (
             "release,updates,release2",
-            "profiles \"release\" and \"release2\" both sign with authenticode",
+            "profile \"release2\" (authenticode) changes the file after profile \"updates\" \
+             (minisign) has signed it",
         ),
         ("release,", "has an empty profile name"),
     ];
@@ -2622,6 +2631,317 @@ fn output_with_authenticode_skip_is_refused_up_front() {
     assert!(out.status.success(), "{}", stderr(&out));
     p.minisign_verify("out.exe", &p.out("out.exe.minisig"), "minisign-nopw.pub");
     assert!(p.app_unchanged());
+}
+
+// ---- Several Authenticode profiles in one run ----
+
+/// A second signer, with an EC key, and variants named after their
+/// `if_signed`; to go after [`IF_SIGNED_PROFILES`].
+const EC_PROFILES: &str = r#"
+[profiles.ec]
+provider = "file"
+key = "keys/ec256.key"
+cert = "keys/ec256.pem"
+timestamp = false
+
+[profiles.ec-skip]
+provider = "file"
+key = "keys/ec256.key"
+cert = "keys/ec256.pem"
+timestamp = false
+if_signed = "skip"
+
+[profiles.ec-refuse]
+provider = "file"
+key = "keys/ec256.key"
+cert = "keys/ec256.pem"
+timestamp = false
+if_signed = "refuse"
+"#;
+
+fn two_signers() -> String {
+    format!("{IF_SIGNED_PROFILES}{EC_PROFILES}")
+}
+
+fn signatures(path: &Path) -> usize {
+    endorse_core::pe::signature_count(path).unwrap()
+}
+
+#[test]
+fn two_authenticode_profiles_leave_both_signatures() {
+    let p = Project::new("multi", &two_signers());
+    let out = p.run(&["sign", "-p", "release,ec", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(signatures(&p.app()), 2);
+    assert_eq!(p.out_entries(), ["app.exe"], "no temporary files");
+
+    // Again: the first profile replaces the signatures the file had, then
+    // the second adds its own.
+    let out = p.run(&["sign", "-p", "release,ec", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(signatures(&p.app()), 2);
+    assert_eq!(p.out_entries(), ["app.exe"]);
+}
+
+#[test]
+fn a_flow_of_two_authenticode_profiles_then_minisign() {
+    let toml = format!(
+        "default = \"all\"\n[flows]\nall = [\"release\", \"ec\", \"updates\"]\n{}",
+        two_signers()
+    );
+    let p = Project::new("multi-flow", &toml);
+    let out = p.run(&["sign", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(signatures(&p.app()), 2);
+    // The Minisign signature is over the final file, not the original.
+    let signature = p.out("app.exe.minisig");
+    p.minisign_verify("app.exe", &signature, "minisign-nopw.pub");
+    let original = fs::read(Path::new(FIXTURES).join("tiny-x86_64.exe")).unwrap();
+    assert!(!minisig_verifies(&p, &original, &signature));
+    assert_eq!(p.out_entries(), ["app.exe", "app.exe.minisig"]);
+}
+
+#[test]
+fn several_authenticode_profiles_are_all_or_nothing() {
+    // The second key can't be opened.
+    let toml = format!(
+        "{}\n[profiles.missing]\nprovider = \"file\"\nkey = \"keys/missing.key\"\n\
+         cert = \"keys/ec256.pem\"\ntimestamp = false\n",
+        two_signers()
+    );
+    let p = Project::new("multi-atomic", &toml);
+    let out = p.run(&["sign", "-p", "release,missing", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("missing.key"), "{}", stderr(&out));
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"]);
+
+    // The second signature fails once the first is staged: its timestamp
+    // server, at a closed local port, isn't checked beforehand.
+    let toml = format!(
+        "{}\n[profiles.late]\nprovider = \"file\"\nkey = \"keys/ec256.key\"\n\
+         cert = \"keys/ec256.pem\"\n\n[profiles.late.timestamp]\n\
+         urls = [\"http://127.0.0.1:9\"]\nretries = 1\npreflight = false\n",
+        two_signers()
+    );
+    let p = Project::new("multi-atomic2", &toml);
+    let out = p.run(&["sign", "-p", "release,late,updates", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("127.0.0.1:9"), "{}", stderr(&out));
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"], "no temporary files left");
+}
+
+/// Two profiles as [`unopenable`] makes them, `release` with `if_signed`
+/// and `second` after it: neither key can be opened in CI.
+fn two_unopenable(if_signed: &str) -> String {
+    format!(
+        r#"{}
+[profiles.second]
+provider = "file"
+key = "keys/leaf-aes.pfx"
+password = "${{input.second_password}}"
+
+[profiles.second.timestamp]
+urls = ["http://127.0.0.1:9"]
+retries = 1
+
+[profiles.second.inputs.second_password]
+env = "SECOND_PFX_PASSWORD"
+"#,
+        unopenable(if_signed)
+    )
+}
+
+#[test]
+fn the_first_profile_skipping_leaves_the_file_alone_for_all() {
+    let p = Project::new("multi-skip", &two_unopenable("skip"));
+    p.sign_with_key("app.exe");
+    let signed = fs::read(p.app()).unwrap();
+    let out = p.run(
+        &["-v", "sign", "-p", "release,second", "app.exe"],
+        &[("CI", "true")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("left app.exe alone: already signed (Authenticode)"),
+        "{err}"
+    );
+    assert_nothing_opened(&err);
+    assert!(!err.contains("SECOND_PFX_PASSWORD"), "{err}");
+    assert_eq!(fs::read(p.app()).unwrap(), signed);
+    assert_eq!(signatures(&p.app()), 1);
+
+    // An unsigned file gets both signatures.
+    let p = Project::new("multi-skip2", &two_signers());
+    p.sign_with_key("app.exe");
+    let signed = fs::read(p.app()).unwrap();
+    p.unsigned("two.exe");
+    let out = p.run(
+        &["sign", "-p", "release-skip,ec", "app.exe", "two.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fs::read(p.app()).unwrap(), signed);
+    assert_eq!(signatures(&p.out("two.exe")), 2);
+}
+
+#[test]
+fn the_first_profile_appending_keeps_what_the_file_had() {
+    let p = Project::new("multi-append", &two_signers());
+    p.sign_with_key("app.exe");
+    let out = p.run(&["sign", "-p", "release-append,ec", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(signatures(&p.app()), 3);
+
+    p.unsigned("two.exe");
+    p.sign_with_key("two.exe");
+    let out = p.run(
+        &[
+            "sign",
+            "-p",
+            "release,ec",
+            "--if-signed",
+            "append",
+            "two.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(signatures(&p.out("two.exe")), 3);
+
+    // Refusing fails the run, and nothing changes.
+    let before = fs::read(p.app()).unwrap();
+    let out = p.run(
+        &[
+            "sign",
+            "-p",
+            "release,ec",
+            "--if-signed",
+            "refuse",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("already signed: app.exe (Authenticode)"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read(p.app()).unwrap(), before);
+    assert_eq!(p.out_entries(), ["app.exe", "two.exe"]);
+}
+
+#[test]
+fn a_later_profile_adds_its_signature_whatever_its_own_setting() {
+    let p = Project::new("multi-later", &two_signers());
+    for later in ["ec-skip", "ec-refuse"] {
+        let profiles = format!("release,{later}");
+        // On an unsigned file, and on one the first profile signs again.
+        p.unsigned("app.exe");
+        let out = p.run(&["sign", "-p", &profiles, "app.exe"], &[]);
+        assert!(out.status.success(), "{later}: {}", stderr(&out));
+        assert_eq!(signatures(&p.app()), 2, "{later}");
+        let out = p.run(&["sign", "-p", &profiles, "app.exe"], &[]);
+        assert!(out.status.success(), "{later}: {}", stderr(&out));
+        assert_eq!(signatures(&p.app()), 2, "{later}");
+    }
+}
+
+#[test]
+fn several_authenticode_profiles_refuse_msis_they_would_sign() {
+    let p = Project::new("multi-msi", &two_unopenable("replace"));
+    fs::copy(Path::new(FIXTURES).join("test.msi"), p.out("fresh.msi")).unwrap();
+    let msi = fs::read(p.out("fresh.msi")).unwrap();
+    let out = p.run(
+        &["sign", "-p", "release,second", "app.exe", "fresh.msi"],
+        &[("CI", "true")],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "nothing was signed: this run makes 2 Authenticode signatures, and a Windows \
+             Installer file holds one: fresh.msi. Sign MSIs with one profile"
+        ),
+        "{err}"
+    );
+    assert_nothing_opened(&err);
+    assert!(!err.contains("SECOND_PFX_PASSWORD"), "{err}");
+    assert!(p.app_unchanged());
+    assert_eq!(fs::read(p.out("fresh.msi")).unwrap(), msi);
+
+    // A signed MSI the first profile skips is left alone.
+    let p = Project::new("multi-msi2", &two_signers());
+    fs::copy(Path::new(FIXTURES).join("test.msi"), p.out("setup.msi")).unwrap();
+    p.sign_with_key("setup.msi");
+    let setup = fs::read(p.out("setup.msi")).unwrap();
+    let out = p.run(
+        &["sign", "-p", "release-skip,ec", "setup.msi", "app.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fs::read(p.out("setup.msi")).unwrap(), setup);
+    assert_eq!(signatures(&p.app()), 2);
+}
+
+#[test]
+fn several_authenticode_profiles_with_an_output_file() {
+    let p = Project::new("multi-o", &two_signers());
+    let out = p.run(
+        &["sign", "-p", "release,ec", "-o", "out.exe", "app.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(signatures(&p.out("out.exe")), 2);
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe", "out.exe"]);
+}
+
+#[test]
+fn verbose_names_each_profile_when_there_are_several() {
+    let p = Project::new("multi-v", &two_signers());
+    let out = p.run(&["-v", "sign", "-p", "release,ec", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "signed app.exe with \"release\" (no timestamp)\nadded a signature to app.exe with \
+             \"ec\" (no timestamp)\n"
+        ),
+        "{err}"
+    );
+
+    // One profile: as before.
+    let out = p.run(&["-v", "sign", "-p", "release", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("signed app.exe (no timestamp)"), "{err}");
+    assert!(!err.contains(" with "), "{err}");
+}
+
+#[test]
+fn each_authenticode_profile_uses_its_own_timestamp_settings() {
+    // The first has no timestamp; the second's server, a closed local
+    // port, is checked before any key signs.
+    let toml = format!(
+        "{}\n[profiles.stamped]\nprovider = \"file\"\nkey = \"keys/ec256.key\"\n\
+         cert = \"keys/ec256.pem\"\n\n[profiles.stamped.timestamp]\n\
+         urls = [\"http://127.0.0.1:9\"]\nretries = 1\n",
+        two_signers()
+    );
+    let p = Project::new("multi-ts", &toml);
+    let out = p.run(&["sign", "-p", "release,stamped", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("http://127.0.0.1:9") && err.contains("nothing was signed"),
+        "{err}"
+    );
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"]);
 }
 
 // ---- filled-in values are never printed ----

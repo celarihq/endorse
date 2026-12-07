@@ -686,6 +686,60 @@ fn signtool_adds_a_signature_to_ours() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Two signatures made in one run, as `endorse sign -p a,b` makes them: the
+/// second is staged from the first's staged file, and only the last is put
+/// in place.
+#[test]
+fn signtool_reads_two_signatures_staged_one_after_the_other() {
+    let Some(signtool) = signtool() else {
+        eprintln!("skipped: no signtool (Windows SDK) installed");
+        return;
+    };
+    let dir = scratch("append-chain");
+    let file = dir.join("app.exe");
+    let (first, first_report) = pe::stage_file::<RustCrypto>(
+        &fixture("tiny-x86_64.exe"),
+        &file,
+        DigestAlgorithm::Sha256,
+        &pem_key(),
+        &SignOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert!(!first_report.added);
+    let (second, second_report) = pe::stage_append::<RustCrypto>(
+        first.path(),
+        &file,
+        DigestAlgorithm::Sha384,
+        &ec256_key(),
+        &SignOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert!(second_report.added);
+    drop(first);
+    second.commit().unwrap();
+    assert_eq!(pe::signature_count(&file).unwrap(), 2);
+
+    let v = verify_all(&signtool, &file);
+    assert_eq!(
+        v.hashes,
+        [
+            our_hash(&file, DigestAlgorithm::Sha256),
+            our_hash(&file, DigestAlgorithm::Sha384),
+        ],
+        "{}",
+        v.text
+    );
+    assert_only_untrusted_root(&v, 2);
+    let names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["app.exe"], "no temporary files left");
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Where two files first differ, for a failure message.
 fn first_difference(ours: &[u8], theirs: &[u8]) -> String {
     match ours.iter().zip(theirs).position(|(a, b)| a != b) {

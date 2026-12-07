@@ -97,7 +97,13 @@ Every file is looked at before any input is asked for, agent started or key open
 
 ### Adding a signature beside another
 
-`append` puts a second signature in a file that keeps its first, for example one from each of two certificates. Two Authenticode profiles in one run are still refused ([below](#several-profiles-in-one-run)), so sign with one, then run again with the other:
+A file can hold several signatures, for example one from each of two certificates. To make both in one run, name both profiles ([below](#several-profiles-in-one-run)):
+
+```sh
+endorse sign -p certum,azure app.exe                  # both signatures in app.exe
+```
+
+`append` adds a signature to a file that was signed earlier, and keeps the ones it has:
 
 ```sh
 endorse sign -p certum app.exe                        # the first signature
@@ -107,7 +113,7 @@ endorse sign -p azure --if-signed append app.exe      # a second one beside it
 - It works for PE files and Authenticode only. A signed MSI is refused before anything is signed, because Windows Installer files hold one signature. A Minisign profile can't use it.
 - An added signature is written as signtool writes it, with its own digest, certificates and timestamp.
 - Before adding, endorse checks that the file still matches its first signature. It refuses a file that has changed since it was signed, and one whose signature uses a digest other than SHA-2, which it can't check.
-- Running the same command twice adds the signature twice.
+- Running the same `--if-signed append` command twice adds the signature twice. Running `-p certum,azure` twice leaves two signatures: its first profile replaces the ones the file had.
 - `replace` on a file with several signatures removes all of them and leaves the new one.
 - `endorse timestamp` stamps the first signature. An added one keeps the timestamp it was made with.
 - `signtool verify /pa /all /v` shows every signature. With two, PowerShell's `Get-AuthenticodeSignature` reports the added one, not the first, and does the same for a file signtool made.
@@ -169,13 +175,20 @@ Some settings are allowed only in your own file. A project's file can't give an 
 
 ### Several profiles in one run
 
-`sign` can apply several profiles in one run, in the order given, as a comma-separated list or a repeated `-p` (`ENDORSE_PROFILE` may be a list too). For now that means an Authenticode profile, then a Minisign one:
+`sign` can apply several profiles in one run, in the order given, as a comma-separated list or a repeated `-p` (`ENDORSE_PROFILE` may be a list too). A run can hold several Authenticode profiles and at most one Minisign profile, which comes last:
 
 ```sh
 endorse sign -p release,updates app.exe    # app.exe signed, then app.exe.minisig over the signed file
+endorse sign -p certum,azure app.exe       # both signatures in app.exe
 ```
 
-Order matters because Authenticode writes its signature into the file, and a Minisign signature covers every byte of it. The Minisign step therefore signs the file as it is once the Authenticode signature is in it. The other way round, the Authenticode step would break the Minisign signature it came after, so `-p updates,release` is refused rather than reordered. Two Authenticode profiles are refused, because the second signature would replace the first; to put one beside the other, sign with one, then run `endorse sign` again with the other and `--if-signed append`. Two Minisign ones are refused too (both would write the same `.minisig`). All this is checked before any input is asked for or any key is opened.
+Order matters because Authenticode writes its signature into the file, and a Minisign signature covers every byte of it. The Minisign step therefore signs the file as it is once the Authenticode signatures are in it. The other way round, an Authenticode step would break the Minisign signature it came after, so `-p updates,release` is refused rather than reordered. Two Minisign profiles are refused (both would write the same `.minisig`), and so is a profile named twice. All this is checked before any input is asked for or any key is opened.
+
+The Authenticode profiles in a run act as one on each file:
+
+- The first Authenticode profile's `if_signed`, or `--if-signed`, decides what happens to the signatures the file had before the run: `replace` removes them, then every profile signs; `refuse` fails the run; `skip` leaves the file alone for every Authenticode profile; `append` keeps them, and every profile adds its own.
+- Every later Authenticode profile adds its signature beside the ones the earlier profiles made in this run. Its own `if_signed` isn't used there, since that setting is about signatures the file had before the run. So `-p certum,azure` always leaves both signatures.
+- A Windows Installer file holds one signature, so a run with two or more Authenticode profiles refuses an MSI it would sign, before anything is opened. Sign MSIs with one profile. An MSI the first profile skips, because it's signed already, is left alone.
 
 To keep the list in the project's file, give it a name under `[flows]`. A flow's name works wherever a profile's does: `--profile`, `ENDORSE_PROFILE` and `default`.
 
@@ -183,9 +196,12 @@ To keep the list in the project's file, give it a name under `[flows]`. A flow's
 default = "release"
 
 [flows]
-release = ["codesign", "updates"]
+release = ["certum", "azure", "updates"]
 
-[profiles.codesign]
+[profiles.certum]
+# ...
+
+[profiles.azure]
 # ...
 
 [profiles.updates]
@@ -194,20 +210,22 @@ format = "minisign"
 ```
 
 ```sh
-endorse sign app.exe               # the default flow: codesign, then updates
+endorse sign app.exe               # the default flow: certum, azure, then updates
 endorse sign -p release app.exe    # the same flow, by name
 ```
 
 A flow lists profiles, not other flows, and a name can't be both a profile and a flow. The order rules above are checked when the file is read, so a wrong flow is an error on every run, whatever the run names. Flows go in the project's file, not your own file.
 
 - `--format` can't be given with several profiles, or with a flow of several; each signs in its own profile's format.
-- The flags for one format apply to that profile's step: `--digest`, `--description`, `--url`, the timestamp flags and `--no-aia` to the Authenticode step, `--public-key` and `--trusted-comment` to the Minisign step. `--input name=value` goes to every profile with an input of that name.
+- The flags for one format apply to that format's steps: `--digest`, `--description`, `--url`, the timestamp flags, `--no-preflight` and `--no-aia` to every Authenticode step, `--public-key` and `--trusted-comment` to the Minisign step. `--input name=value` goes to every profile with an input of that name.
+- Each Authenticode step uses its own profile's digest, description, URL and timestamp settings, under those flags. Every timestamp server that will be used is checked before any key signs.
 - Every profile's inputs are resolved before any key is opened, and the missing ones from all of them are reported together.
 - `-o out.exe` names the signed file, as with Authenticode alone; the Minisign step then writes `out.exe.minisig`, over `out.exe`'s bytes.
-- Each step follows its own profile's `if_signed`, or `--if-signed` for both. If the Authenticode step skips a signed file, the Minisign step signs it as it is. If the Minisign step skips a file because its `.minisig` is there and the Authenticode step changed the file, endorse warns that the `.minisig` no longer matches. A step with nothing to do on any file is dropped: its inputs aren't asked for and its key isn't opened.
-- `endorse timestamp` takes one profile or flow; given a flow, it uses its Authenticode profile's timestamp settings. `logout` and the `agent` commands work with one profile, so with a flow of several, name one of them.
+- The Minisign step follows its own profile's `if_signed`, and the Authenticode steps follow the first one's, as above. `--if-signed` replaces both. If the Authenticode steps skip a signed file, the Minisign step signs it as it is. If the Minisign step skips a file because its `.minisig` is there and the Authenticode steps changed the file, endorse warns that the `.minisig` no longer matches. A step with nothing to do on any file is dropped: its inputs aren't asked for and its key isn't opened.
+- With `-v`, a run with several Authenticode profiles names the profile on each line it prints for a signature.
+- `endorse timestamp` takes one profile or flow; given a flow, it uses its first Authenticode profile's timestamp settings. `logout` and the `agent` commands work with one profile, so with a flow of several, name one of them.
 
-It's all or nothing. Both keys are opened and checked, then for each file the signed copy is built beside it and the Minisign signature made over that copy, and both signatures are checked. Only then is the signed file renamed over the original, then the `.minisig` into place. A failure before the renames leaves the folder as it was. The one gap is between the two renames: if the second fails, the file is signed but its `.minisig` wasn't written, and endorse says so; running the same command again makes both.
+It's all or nothing. Every key is opened and checked, then for each file the signed copy is built beside it, one signature after another, and the Minisign signature made over the last copy, and every signature is checked. Only then is the signed file renamed over the original, then the `.minisig` into place. A failure before the renames leaves the folder as it was. The one gap is between the two renames: if the second fails, the file is signed but its `.minisig` wasn't written, and endorse says so; running the same command again makes both.
 
 When a run changes a file with Authenticode (`sign` without a Minisign step, or `endorse timestamp`) and a `.minisig` is beside it, endorse warns that it no longer matches the file and should be made again.
 
