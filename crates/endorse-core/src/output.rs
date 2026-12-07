@@ -67,6 +67,25 @@ pub(crate) fn working_copy(input: &Path, output: &Path) -> Result<(TempFile, Fil
     Ok((temp, file))
 }
 
+/// Writes `contents` to a temporary file beside `output`, then renames it
+/// over `output`: a failure leaves no file and `output` as it was.
+#[cfg(feature = "minisign")]
+pub(crate) fn write_file(output: &Path, contents: &[u8]) -> Result<(), Error> {
+    use std::io::Write;
+
+    let temp = TempFile::beside(output);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp.path)
+        .map_err(|e| Error::io("creating the temporary file", e))?;
+    // On disk before the rename, as the signed files are.
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| Error::io("writing the temporary file", e))?;
+    temp.commit(file, output)
+}
+
 impl TempFile {
     /// Renames the finished copy over `output`. `file` is closed first,
     /// since Windows can't rename an open file.

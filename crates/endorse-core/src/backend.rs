@@ -172,7 +172,9 @@ mod rustcrypto {
                 Some(KeyAlgorithm::Rsa) => verify_rsa(spki, algorithm, digest, signature),
                 Some(KeyAlgorithm::EcP256) => verify_ecdsa!(p256, spki, digest, signature),
                 Some(KeyAlgorithm::EcP384) => verify_ecdsa!(p384, spki, digest, signature),
-                None => Err(Error::BadSignature(
+                // Ed25519 signs messages, not digests, so it can't be
+                // checked here.
+                Some(KeyAlgorithm::Ed25519) | None => Err(Error::BadSignature(
                     "the certificate's key type isn't supported (RSA, P-256 and P-384 are)".into(),
                 )),
             }

@@ -502,15 +502,58 @@ impl Default for TimestampSettings {
     }
 }
 
+/// The kind of signature a profile makes (`format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    /// Embedded in PE and MSI files (the default).
+    #[default]
+    Authenticode,
+    /// A `.minisig` file beside the signed file, with an Ed25519 key.
+    Minisign,
+}
+
+const AUTHENTICODE: &str = "authenticode";
+const MINISIGN: &str = "minisign";
+
+impl Format {
+    /// Parses `authenticode` or `minisign`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            AUTHENTICODE => Some(Self::Authenticode),
+            MINISIGN => Some(Self::Minisign),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Authenticode => AUTHENTICODE,
+            Self::Minisign => MINISIGN,
+        }
+    }
+}
+
+impl fmt::Display for Format {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// A profile with every value resolved.
 #[derive(Debug)]
 pub struct Resolved {
     pub name: String,
+    pub format: Format,
     pub provider: Provider,
     pub digest: Option<DigestAlgorithm>,
     pub description: Option<String>,
     pub url: Option<String>,
     pub timestamp: TimestampSettings,
+    /// Minisign: the `.pub` file, relative paths taken from the
+    /// configuration file's folder.
+    pub public_key: Option<PathBuf>,
+    /// Minisign: the trusted comment; the default when `None`.
+    pub trusted_comment: Option<String>,
 }
 
 /// Asks the person for a value at a terminal.
@@ -572,6 +615,8 @@ impl<'a> Profile<'a> {
         let mut out: Vec<(&'static str, &'a str)> = [
             ("description", m.description.as_deref()),
             ("url", m.url.as_deref()),
+            ("public_key", m.public_key.as_deref()),
+            ("trusted_comment", m.trusted_comment.as_deref()),
         ]
         .into_iter()
         .filter_map(|(name, v)| v.map(|v| (name, v)))
@@ -757,6 +802,42 @@ impl<'a> Profile<'a> {
             }
             _ => {}
         }
+        let format = match m.format.as_deref() {
+            None => Format::Authenticode,
+            Some(name) => Format::from_name(name).ok_or_else(|| {
+                self.error(format!(
+                    "`format` is \"{name}\"; use \"{AUTHENTICODE}\" (the default) or \"{MINISIGN}\""
+                ))
+            })?,
+        };
+        if format == Format::Minisign && provider != "file" {
+            return Err(self.error(format!(
+                "`format = \"{MINISIGN}\"` works only with the file provider for now (a minisign \
+                 secret key file), not {provider}"
+            )));
+        }
+        // Settings that belong to the other format.
+        let by_format: &[(&str, bool, Format)] = &[
+            ("cert", m.cert.is_some(), Format::Authenticode),
+            ("digest", m.digest.is_some(), Format::Authenticode),
+            ("description", m.description.is_some(), Format::Authenticode),
+            ("url", m.url.is_some(), Format::Authenticode),
+            ("timestamp", m.timestamp.is_some(), Format::Authenticode),
+            ("public_key", m.public_key.is_some(), Format::Minisign),
+            (
+                "trusted_comment",
+                m.trusted_comment.is_some(),
+                Format::Minisign,
+            ),
+        ];
+        let stray: Vec<String> = by_format
+            .iter()
+            .filter(|(_, set, only)| *set && *only != format)
+            .map(|(name, _, only)| format!("`{name}` is for the {only} format"))
+            .collect();
+        if !stray.is_empty() {
+            return Err(self.error(format!("{}, not {format}", stray.join("; "))));
+        }
         match session_of(m) {
             "login" | "agent" => {}
             "cache" if provider == "certum" => {}
@@ -904,6 +985,15 @@ impl<'a> Profile<'a> {
             std::iter::empty(),
         )?;
         Ok(values.inputs.take())
+    }
+
+    /// The kind of signature the profile makes (checked when loaded).
+    pub fn format(&self) -> Format {
+        self.model
+            .format
+            .as_deref()
+            .and_then(Format::from_name)
+            .unwrap_or_default()
     }
 
     /// Whether the profile's key is held by an agent (`session = "agent"`).
@@ -1083,11 +1173,14 @@ impl<'a> Profile<'a> {
         };
         Ok(Resolved {
             name: self.name.to_string(),
+            format: self.format(),
             provider,
             digest: m.digest.as_deref().and_then(DigestAlgorithm::from_name),
             description: text("description", &m.description)?,
             url: text("url", &m.url)?,
             timestamp: self.timestamp_with(values)?,
+            public_key: text("public_key", &m.public_key)?.map(|p| self.config.dir.join(p)),
+            trusted_comment: text("trusted_comment", &m.trusted_comment)?,
         })
     }
 

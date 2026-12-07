@@ -18,13 +18,28 @@ certum = ["dep:hmac", "dep:serde_json", "dep:sha1", "rustcrypto"]
 azure = ["dep:base64ct", "dep:serde_json", "rustcrypto"]
 # Windows Installer files (MSI, MSP, MST), which are OLE compound files.
 msi = ["dep:cfb"]
+# Minisign signatures (Ed25519 over BLAKE2b-512) and minisign key files.
+minisign = [
+    "dep:base64ct",
+    "dep:blake2",
+    "dep:curve25519-dalek",
+    "dep:ed25519-dalek",
+    "dep:scrypt",
+    "rustcrypto",
+]
 
 [dependencies]
 # Already in the tree through der's PEM support.
 base64ct = { version = "1.8.3", features = ["alloc"], optional = true }
+# zeroize: the checksum over a decrypted key wipes its state when dropped.
+blake2 = { version = "0.11.0", default-features = false, features = ["zeroize"], optional = true }
 cfb = { version = "=0.16.0", optional = true }
 cryptoki = { version = "0.12.1", optional = true }
+# Not used directly: only a version floor for ed25519-dalek's dependency,
+# since 5.0.0 is affected by RUSTSEC-2026-0620.
+curve25519-dalek = { version = "5.1.0", default-features = false, optional = true }
 der = { version = "0.8.3", features = ["alloc", "oid", "pem", "std"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"], optional = true }
 getrandom = "0.4.3"
 hmac = { version = "0.13.0", optional = true }
 p12-keystore = { version = "0.4.2", optional = true }
@@ -33,6 +48,8 @@ pkcs8 = { version = "0.11.0", features = ["3des", "encryption", "pem"], optional
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"], optional = true }
 p384 = { version = "0.14.0", features = ["ecdsa", "pkcs8", "pem"], optional = true }
 rsa = { version = "0.10.0", optional = true, features = ["pkcs1v15"] }
+# minisign's secret key encryption; already in the tree through pkcs8.
+scrypt = { version = "0.12.0", default-features = false, optional = true }
 serde_json = { version = "1.0.154", optional = true }
 sha1 = { version = "0.11.0", optional = true }
 sha2 = { version = "0.11.3", optional = true }
@@ -43,5 +60,7 @@ zeroize = "1.9.2"
 workspace = true
 
 [dev-dependencies]
+# An independent Minisign verifier, to check our signatures against.
+minisign-verify = "0.3.0"
 # Only to set a storage's class ID in a test; already in the tree through cfb.
 uuid = "1.29.3"

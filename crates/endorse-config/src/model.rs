@@ -26,12 +26,19 @@ pub(crate) struct ProfileModel {
     pub provider: String,
 
     // Common to every provider.
+    /// `authenticode` (the default) or `minisign`.
+    pub format: Option<String>,
     pub digest: Option<String>,
     pub description: Option<String>,
     pub url: Option<String>,
     pub timestamp: Option<TimestampModel>,
     #[serde(default)]
     pub inputs: BTreeMap<String, InputModel>,
+
+    // format = "minisign"
+    /// The `.pub` file: the key ID and public key a signature names.
+    pub public_key: Option<String>,
+    pub trusted_comment: Option<String>,
 
     // provider = "file": `key` is the key file, `cert` its certificates.
     // provider = "pkcs11": `key` picks the key, `cert` adds certificates.

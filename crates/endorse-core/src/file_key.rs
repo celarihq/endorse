@@ -32,7 +32,7 @@ impl PrivateKey {
             Some(KeyAlgorithm::EcP384) => p384::ecdsa::SigningKey::from_pkcs8_der(der)
                 .map(Self::P384)
                 .map_err(|e| e.to_string()),
-            None => Err("not an RSA, P-256 or P-384 key".into()),
+            _ => Err("not an RSA, P-256 or P-384 key".into()),
         }
     }
 
@@ -223,7 +223,10 @@ impl KeySource for FileKey {
         if !scheme.fits(algorithm) {
             return Err(scheme.unfit(algorithm));
         }
-        let (Scheme::RsaPkcs1v15(digest_algorithm) | Scheme::Ecdsa(digest_algorithm)) = scheme;
+        // Every scheme that fits these keys hashes the message first.
+        let Some(digest_algorithm) = scheme.digest() else {
+            return Err(scheme.unfit(algorithm));
+        };
         let digest = RustCrypto::digest(digest_algorithm, message);
         let digest = digest.as_bytes();
         let failed = |e: rsa::signature::Error| Error::Provider(format!("signing failed: {e}"));

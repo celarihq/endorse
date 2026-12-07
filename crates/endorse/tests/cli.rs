@@ -28,6 +28,10 @@ impl Project {
             "chain.pem",
             "tls.key",
             "tls.pem",
+            "minisign.key",
+            "minisign.pub",
+            "minisign-nopw.key",
+            "minisign-nopw.pub",
         ] {
             fs::copy(Path::new(FIXTURES).join(f), dir.join("keys").join(f)).unwrap();
         }
@@ -53,6 +57,7 @@ impl Project {
             "ENDORSE_PROFILE",
             "ENDORSE_KEY_PASSWORD",
             "SIGN_PFX_PASSWORD",
+            "MINISIGN_PASSWORD",
             "CERTUM_EMAIL",
             "CERTUM_OTP",
             "CERTUM_CLIENT_ID",
@@ -786,5 +791,466 @@ fn the_user_file_supplies_a_password_by_command() {
         !String::from_utf8_lossy(&out.stdout).contains("test-password")
             && !stderr(&out).contains("test-password"),
         "the value is never shown"
+    );
+}
+
+// ---- Minisign ----
+
+/// The comments make.sh gave the reference minisign for its signatures of
+/// minisign-message.txt.
+const TRUSTED: &str = "timestamp:1700000000\tfile:minisign-message.txt\thashed";
+
+impl Project {
+    fn out(&self, name: &str) -> PathBuf {
+        self.0.join("build").join("out").join(name)
+    }
+
+    fn key(&self, name: &str) -> String {
+        self.0.join("keys").join(name).to_str().unwrap().to_string()
+    }
+
+    /// Puts the message the reference signatures cover in `build/out`.
+    fn with_message(self) -> Self {
+        fs::copy(
+            Path::new(FIXTURES).join("minisign-message.txt"),
+            self.out("minisign-message.txt"),
+        )
+        .unwrap();
+        self
+    }
+
+    /// Checks `signature` over `file` with minisign-verify and the given
+    /// `.pub`, returning the trusted comment.
+    fn minisign_verify(&self, file: &str, signature: &Path, public: &str) -> String {
+        let public = minisign_verify::PublicKey::decode(
+            &fs::read_to_string(self.0.join("keys").join(public)).unwrap(),
+        )
+        .unwrap();
+        let sig =
+            minisign_verify::Signature::decode(&fs::read_to_string(signature).unwrap()).unwrap();
+        public
+            .verify(&fs::read(self.out(file)).unwrap(), &sig, false)
+            .unwrap();
+        sig.trusted_comment().to_string()
+    }
+
+    fn app_unchanged(&self) -> bool {
+        fs::read(self.app()).unwrap()
+            == fs::read(Path::new(FIXTURES).join("tiny-x86_64.exe")).unwrap()
+    }
+}
+
+/// A signature file's lines after the untrusted comment: the signature,
+/// the trusted comment and the signature over both.
+fn signed_lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(String::from)
+        .collect()
+}
+
+fn no_config(name: &str) -> Project {
+    let p = Project::new(name, "");
+    fs::remove_file(p.0.join("endorse.toml")).unwrap();
+    p
+}
+
+#[test]
+fn minisign_with_a_key_file_writes_a_minisig_beside_the_file() {
+    let p = no_config("mini-key");
+    let key = p.key("minisign-nopw.key");
+    let out = p.run(
+        &[
+            "-v", "sign", "--format", "minisign", "--key", &key, "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    // minisign names the key ID in the .pub file's comment.
+    let pub_file = fs::read_to_string(p.key("minisign-nopw.pub")).unwrap();
+    let key_id = pub_file.lines().next().unwrap().rsplit(' ').next().unwrap();
+    assert!(
+        stderr(&out).contains(&format!("key ID {key_id}")),
+        "{}",
+        stderr(&out)
+    );
+    let signature = p.out("app.exe.minisig");
+    let trusted = p.minisign_verify("app.exe", &signature, "minisign-nopw.pub");
+    assert!(
+        trusted.starts_with("timestamp:") && trusted.ends_with("\tfile:app.exe\thashed"),
+        "{trusted}"
+    );
+    assert!(
+        fs::read_to_string(&signature)
+            .unwrap()
+            .starts_with("untrusted comment: signature from endorse\n")
+    );
+    assert!(p.app_unchanged(), "the input is only read");
+}
+
+#[test]
+fn minisign_output_flag_and_trusted_comment() {
+    let p = no_config("mini-o");
+    let key = p.key("minisign-nopw.key");
+    let out = p.run(
+        &[
+            "sign",
+            "--format",
+            "minisign",
+            "--key",
+            &key,
+            "--public-key",
+            &p.key("minisign-nopw.pub"),
+            "--trusted-comment",
+            "release 1.0",
+            "-o",
+            "custom.sig",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!p.out("app.exe.minisig").exists());
+    let trusted = p.minisign_verify("app.exe", &p.out("custom.sig"), "minisign-nopw.pub");
+    assert_eq!(trusted, "release 1.0");
+
+    // -o names one signature file, so it takes one input.
+    let out = p.run(
+        &[
+            "sign", "--format", "minisign", "--key", &key, "-o", "x.sig", "app.exe", "app.exe",
+        ],
+        &[],
+    );
+    assert!(
+        stderr(&out).contains("only be used with one input"),
+        "{}",
+        stderr(&out)
+    );
+
+    // A .pub that isn't the key's is refused, and nothing is written.
+    fs::remove_file(p.out("custom.sig")).unwrap();
+    let out = p.run(
+        &[
+            "sign",
+            "--format",
+            "minisign",
+            "--key",
+            &key,
+            "--public-key",
+            &p.key("minisign.pub"),
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("isn't the one in the public key file"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!p.out("app.exe.minisig").exists());
+}
+
+#[test]
+fn minisign_password_protected_key_from_the_environment() {
+    let p = no_config("mini-pw").with_message();
+    let key = p.key("minisign.key");
+    let args = [
+        "sign",
+        "--format",
+        "minisign",
+        "--key",
+        &key,
+        "--trusted-comment",
+        TRUSTED,
+        "minisign-message.txt",
+    ];
+    let out = p.run(&args, &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("give its password"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!p.out("minisign-message.txt.minisig").exists());
+
+    let out = p.run(&args, &[("ENDORSE_KEY_PASSWORD", "test-password")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    // The same as the reference minisign's signature, apart from the
+    // untrusted comment.
+    assert_eq!(
+        signed_lines(&p.out("minisign-message.txt.minisig")),
+        signed_lines(&Path::new(FIXTURES).join("minisign-message.txt.minisig"))
+    );
+}
+
+#[test]
+fn minisign_with_a_profile() {
+    let p = Project::new(
+        "mini-profile",
+        r#"
+[profiles.mini]
+format = "minisign"
+provider = "file"
+key = "keys/minisign-nopw.key"
+public_key = "keys/minisign-nopw.pub"
+trusted_comment = "built by ${env.BUILDER}"
+"#,
+    );
+    let out = p.run(&["sign", "app.exe"], &[("BUILDER", "ci")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let trusted = p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
+    assert_eq!(trusted, "built by ci");
+    assert!(p.app_unchanged());
+
+    // The flag beats the profile.
+    let out = p.run(
+        &["sign", "--trusted-comment", "by hand", "app.exe"],
+        &[("BUILDER", "ci")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let trusted = p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
+    assert_eq!(trusted, "by hand");
+
+    // Authenticode-only flags are refused, saying why.
+    let out = p.run(
+        &["sign", "--description", "x", "app.exe"],
+        &[("BUILDER", "ci")],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--description is for Authenticode"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn flags_for_the_other_format_are_refused() {
+    let p = no_config("mini-flags");
+    let mini = p.key("minisign-nopw.key");
+    let cases: [(Vec<&str>, &str); 5] = [
+        (
+            vec!["--format", "minisign", "--key", &mini, "--digest", "sha384"],
+            "--digest is for Authenticode; a Minisign signature has no certificate, digest choice or timestamp",
+        ),
+        (
+            vec![
+                "--format",
+                "minisign",
+                "--key",
+                &mini,
+                "--timestamp-url",
+                "http://127.0.0.1:9",
+                "--no-aia",
+            ],
+            "--timestamp-url, --no-aia are for Authenticode",
+        ),
+        (
+            vec![
+                "--format", "minisign", "--key", &mini, "--cert", "c.pem", "--url", "u",
+            ],
+            "--cert, --url are for Authenticode",
+        ),
+        (
+            vec!["--key", &mini, "--trusted-comment", "x"],
+            "--trusted-comment is for Minisign signatures; add --format minisign",
+        ),
+        (
+            vec!["--format", "gpg", "--key", &mini],
+            "unknown format \"gpg\"",
+        ),
+    ];
+    for (flags, expected) in cases {
+        let mut args = vec!["sign"];
+        args.extend(flags);
+        args.push("app.exe");
+        let out = p.run(&args, &[]);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            stderr(&out).contains(expected),
+            "{expected:?} in: {}",
+            stderr(&out)
+        );
+    }
+    assert!(!p.out("app.exe.minisig").exists());
+    assert!(p.app_unchanged());
+}
+
+#[test]
+fn a_key_used_with_the_wrong_format_says_what_to_do() {
+    let p = no_config("mini-wrongkey");
+    // A minisign key without --format minisign.
+    let mini = p.key("minisign-nopw.key");
+    let out = p.run(&["sign", "--key", &mini, "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("is a minisign secret key")
+            && stderr(&out).contains("--format minisign"),
+        "{}",
+        stderr(&out)
+    );
+    // A PEM key with it.
+    let pem = p.key("leaf.key");
+    let out = p.run(
+        &["sign", "--format", "minisign", "--key", &pem, "app.exe"],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--format minisign needs a minisign secret key"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(p.app_unchanged());
+    assert!(!p.out("app.exe.minisig").exists());
+
+    // A profile that forgot `format = "minisign"`: the key is refused for
+    // Authenticode, pointing at Minisign.
+    let p = Project::new(
+        "mini-noformat",
+        "[profiles.p]\nprovider = \"file\"\nkey = \"keys/minisign-nopw.key\"\ntimestamp = false\n",
+    );
+    let out = p.run(&["sign", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("an Ed25519 key can't sign Authenticode")
+            && stderr(&out).contains("format = \"minisign\""),
+        "{}",
+        stderr(&out)
+    );
+    assert!(p.app_unchanged());
+    // --format minisign on the command line overrides the profile, whose
+    // Authenticode settings (here `timestamp = false`) then don't apply.
+    let out = p.run(&["sign", "--format", "minisign", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
+    assert!(p.app_unchanged());
+}
+
+const MINISIGN_AGENT_PROFILE: &str = r#"
+[profiles.mini]
+format = "minisign"
+provider = "file"
+key = "keys/minisign.key"
+password = "${input.key_password}"
+public_key = "keys/minisign.pub"
+trusted_comment = "timestamp:1700000000\tfile:minisign-message.txt\thashed"
+session = "agent"
+
+[profiles.mini.inputs.key_password]
+env = "MINISIGN_PASSWORD"
+prompt = "Password for minisign.key"
+secret = true
+"#;
+
+#[test]
+fn minisign_signs_through_the_agent() {
+    let p = Project::new("mini-agent", MINISIGN_AGENT_PROFILE).with_message();
+    let agents = Agents::new(&p, "mini");
+    let signature = p.out("minisign-message.txt.minisig");
+
+    // The first run starts the agent, but has no password to log in with.
+    let out = agents.run(&["sign", "minisign-message.txt"], &[("CI", "true")]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("set MINISIGN_PASSWORD"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!signature.exists());
+
+    // With it, the run logs in through the agent and signs.
+    let out = agents.run(
+        &["-v", "sign", "minisign-message.txt"],
+        &[("MINISIGN_PASSWORD", "test-password")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("logging in through the agent"),
+        "{}",
+        stderr(&out)
+    );
+    let first = signed_lines(&signature);
+    fs::remove_file(&signature).unwrap();
+
+    // Later runs need nothing, and sign through the agent.
+    let out = agents.run(&["-v", "sign", "minisign-message.txt"], &[("CI", "true")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("signing through the agent"),
+        "{}",
+        stderr(&out)
+    );
+    let second = signed_lines(&signature);
+
+    // The same lines as signing without the agent (here: the reference
+    // minisign's, which the --key test matches too).
+    let reference = signed_lines(&Path::new(FIXTURES).join("minisign-message.txt.minisig"));
+    assert_eq!(first, reference);
+    assert_eq!(second, reference);
+    p.minisign_verify("minisign-message.txt", &signature, "minisign.pub");
+
+    let out = agents.run(&["agent", "status"], &[]);
+    assert!(
+        stderr(&out).contains("an Ed25519 key with no certificate"),
+        "{}",
+        stderr(&out)
+    );
+    // The agent's key can't sign Authenticode.
+    let out = agents.run(&["sign", "--format", "authenticode", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("an Ed25519 key can't sign Authenticode"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(p.app_unchanged());
+}
+
+#[test]
+fn minisign_through_the_agent_needs_the_public_key_file() {
+    let p = Project::new(
+        "mini-agent-nopub",
+        r#"
+[profiles.mini]
+format = "minisign"
+provider = "file"
+key = "keys/minisign-nopw.key"
+session = "agent"
+"#,
+    );
+    let agents = Agents::new(&p, "mininopub");
+    let out = agents.run(&["sign", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("signs through the agent")
+            && err.contains("`public_key`")
+            && err.contains("--public-key"),
+        "{err}"
+    );
+    assert_eq!(agents.sockets(), 0, "refused before an agent was started");
+    assert!(!p.out("app.exe.minisig").exists());
+
+    // Given on the command line, it works.
+    let out = agents.run(
+        &[
+            "sign",
+            "--public-key",
+            &p.key("minisign-nopw.pub"),
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
+    let out = agents.run(&["agent", "start"], &[]);
+    assert!(
+        stderr(&out).contains("already logged in: an Ed25519 key with no certificate"),
+        "{}",
+        stderr(&out)
     );
 }

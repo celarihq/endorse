@@ -1091,3 +1091,156 @@ fn where_the_user_file_is() {
         None
     );
 }
+
+const MINISIGN_PROFILE: &str = r#"
+[profiles.release]
+format = "minisign"
+provider = "file"
+key = "keys/minisign.key"
+password = "${input.key_password}"
+public_key = "keys/minisign.pub"
+trusted_comment = "release ${env.VERSION}"
+
+[profiles.release.inputs.key_password]
+env = "MINISIGN_PASSWORD"
+secret = true
+"#;
+
+#[test]
+fn minisign_profiles_resolve() {
+    let cfg = config(MINISIGN_PROFILE).unwrap();
+    let profile = cfg.profile(None).unwrap();
+    assert_eq!(profile.format(), Format::Minisign);
+    let fake = Fake::new(&[("MINISIGN_PASSWORD", "hunter2"), ("VERSION", "1.2")]);
+    let var = |n: &str| fake.var(n);
+    let overrides = BTreeMap::new();
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let r = profile.resolve(&env).unwrap();
+    assert_eq!(r.format, Format::Minisign);
+    let (key, cert, password) = file_parts(&r);
+    assert_eq!(key, Path::new("/project/keys/minisign.key"));
+    assert_eq!((cert, password), (None, Some("hunter2")));
+    assert_eq!(
+        r.public_key.as_deref(),
+        Some(Path::new("/project/keys/minisign.pub"))
+    );
+    assert_eq!(r.trusted_comment.as_deref(), Some("release 1.2"));
+
+    // Through the agent, the client resolves the public key and comment
+    // but none of the key's inputs.
+    let text = MINISIGN_PROFILE.replace(
+        "provider = \"file\"",
+        "provider = \"file\"\nsession = \"agent\"",
+    );
+    let cfg = config(&text).unwrap();
+    let only_version = Fake::new(&[("VERSION", "1.2")]);
+    let var = |n: &str| only_version.var(n);
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let r = cfg.profile(None).unwrap().resolve(&env).unwrap();
+    assert!(matches!(r.provider, Provider::Agent));
+    assert_eq!(r.format, Format::Minisign);
+    assert_eq!(
+        r.public_key.as_deref(),
+        Some(Path::new("/project/keys/minisign.pub"))
+    );
+    assert_eq!(r.trusted_comment.as_deref(), Some("release 1.2"));
+
+    // Without `format`, a profile is Authenticode, as before.
+    let r = resolve_with(
+        "dev",
+        &Fake::new(&[("DEV_KEY", "k.pem")]),
+        false,
+        &overrides,
+    )
+    .unwrap();
+    assert_eq!(r.format, Format::Authenticode);
+    assert_eq!((r.public_key, r.trusted_comment), (None, None));
+    let cfg = config("[profiles.p]\nformat = \"authenticode\"\nprovider = \"file\"\nkey = \"k\"\n")
+        .unwrap();
+    assert_eq!(cfg.profile(None).unwrap().format(), Format::Authenticode);
+}
+
+#[test]
+fn minisign_mistakes() {
+    let base = "[profiles.p]\nformat = \"minisign\"\nprovider = \"file\"\nkey = \"k\"\n";
+    assert!(
+        config(base).is_ok(),
+        "public_key and trusted_comment are optional"
+    );
+    let cases = [
+        (
+            "[profiles.p]\nformat = \"gpg\"\nprovider = \"file\"\nkey = \"k\"\n".to_string(),
+            "`format` is \"gpg\"; use \"authenticode\" (the default) or \"minisign\"",
+        ),
+        (
+            "[profiles.p]\nformat = \"minisign\"\nprovider = \"pkcs11\"\nmodule = \"m\"\n"
+                .to_string(),
+            "works only with the file provider for now (a minisign secret key file), not pkcs11",
+        ),
+        (
+            format!("{base}cert = \"c.pem\"\n"),
+            "`cert` is for the authenticode format, not minisign",
+        ),
+        (
+            format!("{base}digest = \"sha256\"\ndescription = \"d\"\n"),
+            "`digest` is for the authenticode format; `description` is for the authenticode format, not minisign",
+        ),
+        (
+            format!("{base}url = \"https://x\"\n"),
+            "`url` is for the authenticode format, not minisign",
+        ),
+        (
+            format!("{base}timestamp = false\n"),
+            "`timestamp` is for the authenticode format, not minisign",
+        ),
+        (
+            format!("{base}[profiles.p.timestamp]\nretries = 1\n"),
+            "`timestamp` is for the authenticode format, not minisign",
+        ),
+        (
+            "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\npublic_key = \"k.pub\"\n".to_string(),
+            "`public_key` is for the minisign format, not authenticode",
+        ),
+        (
+            "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\ntrusted_comment = \"x\"\n".to_string(),
+            "`trusted_comment` is for the minisign format, not authenticode",
+        ),
+        (
+            format!("{base}trusted_comment = \"${{input.nope}}\"\n"),
+            "there's no [profiles.p.inputs.nope]",
+        ),
+        (format!("{base}trusted_coment = \"x\"\n"), "trusted_coment"),
+    ];
+    for (text, expected) in cases {
+        let err = config(&text).unwrap_err().to_string();
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    }
+}
+
+#[test]
+fn a_user_file_can_switch_a_profile_to_minisign_settings() {
+    // The merge works as for any setting; the result is checked as a whole.
+    let project = "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n";
+    let cfg = with_user(
+        project,
+        "[profiles.p]\nformat = \"minisign\"\npublic_key = \"/keys/k.pub\"\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.profile(None).unwrap().format(), Format::Minisign);
+    let err = with_user(project, "[profiles.p]\npublic_key = \"/keys/k.pub\"\n").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("`public_key` is for the minisign format, not authenticode"),
+        "{err}"
+    );
+}

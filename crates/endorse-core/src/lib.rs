@@ -21,6 +21,8 @@ mod chain;
 mod error;
 #[cfg(feature = "rustcrypto")]
 pub mod file_key;
+#[cfg(feature = "minisign")]
+pub mod minisign;
 #[cfg(feature = "msi")]
 pub mod msi;
 mod output;
@@ -160,6 +162,8 @@ pub enum KeyAlgorithm {
     EcP256,
     /// ECDSA on NIST P-384.
     EcP384,
+    /// Ed25519 (RFC 8032), which signs messages rather than digests.
+    Ed25519,
 }
 
 impl KeyAlgorithm {
@@ -173,6 +177,10 @@ impl KeyAlgorithm {
         let id = asn1::parse_oid(r.expect(asn1::OID, "").ok()?.content).ok()?;
         if id == oids::RSA_ENCRYPTION {
             return Some(Self::Rsa);
+        }
+        // RFC 8410: no parameters.
+        if id == oids::ED25519 {
+            return r.is_empty().then_some(Self::Ed25519);
         }
         if id != oids::EC_PUBLIC_KEY {
             return None;
@@ -194,11 +202,13 @@ impl KeyAlgorithm {
 
     /// The signatureAlgorithm in an Authenticode SignerInfo, as signtool
     /// writes it: rsaEncryption, or id-ecPublicKey (both with NULL
-    /// parameters), whatever the digest.
+    /// parameters), whatever the digest. (Authenticode refuses Ed25519 keys
+    /// before this is asked; RFC 8419 would name id-Ed25519.)
     pub(crate) fn signer_info_oid(self) -> ObjectIdentifier {
         match self {
             Self::Rsa => oids::RSA_ENCRYPTION,
             Self::EcP256 | Self::EcP384 => oids::EC_PUBLIC_KEY,
+            Self::Ed25519 => oids::ED25519,
         }
     }
 }
@@ -212,14 +222,19 @@ pub enum Scheme {
     /// ECDSA over the message's digest, on the key's curve; the signature is
     /// DER-encoded.
     Ecdsa(DigestAlgorithm),
+    /// Pure Ed25519 over the message itself, with no digest first; the
+    /// signature is the 64 raw bytes.
+    Ed25519,
 }
 
 impl Scheme {
-    /// The scheme CMS signatures use for a key of this type.
+    /// The scheme a key of this type signs with. `digest` is what RSA and
+    /// ECDSA hash the message with; Ed25519 ignores it.
     pub fn for_key(key: KeyAlgorithm, digest: DigestAlgorithm) -> Self {
         match key {
             KeyAlgorithm::Rsa => Self::RsaPkcs1v15(digest),
             KeyAlgorithm::EcP256 | KeyAlgorithm::EcP384 => Self::Ecdsa(digest),
+            KeyAlgorithm::Ed25519 => Self::Ed25519,
         }
     }
 
@@ -227,6 +242,7 @@ impl Scheme {
     pub fn digest(self) -> Option<DigestAlgorithm> {
         match self {
             Self::RsaPkcs1v15(d) | Self::Ecdsa(d) => Some(d),
+            Self::Ed25519 => None,
         }
     }
 
@@ -235,6 +251,7 @@ impl Scheme {
         match self {
             Self::RsaPkcs1v15(_) => key == KeyAlgorithm::Rsa,
             Self::Ecdsa(_) => matches!(key, KeyAlgorithm::EcP256 | KeyAlgorithm::EcP384),
+            Self::Ed25519 => key == KeyAlgorithm::Ed25519,
         }
     }
 
@@ -249,6 +266,7 @@ impl std::fmt::Display for Scheme {
         match self {
             Self::RsaPkcs1v15(d) => write!(f, "RSA PKCS#1 v1.5 over {d}"),
             Self::Ecdsa(d) => write!(f, "ECDSA over {d}"),
+            Self::Ed25519 => f.write_str("Ed25519"),
         }
     }
 }
@@ -259,6 +277,7 @@ impl std::fmt::Display for KeyAlgorithm {
             Self::Rsa => "RSA",
             Self::EcP256 => "ECDSA P-256",
             Self::EcP384 => "ECDSA P-384",
+            Self::Ed25519 => "Ed25519",
         })
     }
 }
@@ -303,6 +322,7 @@ pub(crate) mod oids {
     pub const EC_PUBLIC_KEY: Oid = Oid::new_unwrap("1.2.840.10045.2.1");
     pub const P256: Oid = Oid::new_unwrap("1.2.840.10045.3.1.7");
     pub const P384: Oid = Oid::new_unwrap("1.3.132.0.34");
+    pub const ED25519: Oid = Oid::new_unwrap("1.3.101.112");
 
     pub const SIGNED_DATA: Oid = Oid::new_unwrap("1.2.840.113549.1.7.2");
     pub const CONTENT_TYPE: Oid = Oid::new_unwrap("1.2.840.113549.1.9.3");
@@ -372,5 +392,45 @@ mod tests {
             Scheme::Ecdsa(d).unfit(KeyAlgorithm::Rsa).to_string(),
             Error::Key("an RSA key can't sign with ECDSA over SHA-384".into()).to_string()
         );
+    }
+
+    #[test]
+    fn ed25519_signs_messages_without_a_digest() {
+        for d in [
+            DigestAlgorithm::Sha256,
+            DigestAlgorithm::Sha384,
+            DigestAlgorithm::Sha512,
+        ] {
+            assert_eq!(Scheme::for_key(KeyAlgorithm::Ed25519, d), Scheme::Ed25519);
+            assert!(!Scheme::RsaPkcs1v15(d).fits(KeyAlgorithm::Ed25519));
+            assert!(!Scheme::Ecdsa(d).fits(KeyAlgorithm::Ed25519));
+        }
+        assert_eq!(Scheme::Ed25519.digest(), None);
+        assert!(Scheme::Ed25519.fits(KeyAlgorithm::Ed25519));
+        for key in [
+            KeyAlgorithm::Rsa,
+            KeyAlgorithm::EcP256,
+            KeyAlgorithm::EcP384,
+        ] {
+            assert!(!Scheme::Ed25519.fits(key), "{key}");
+        }
+        assert_eq!(
+            Scheme::Ed25519.unfit(KeyAlgorithm::Rsa).to_string(),
+            "an RSA key can't sign with Ed25519"
+        );
+        assert_eq!(KeyAlgorithm::Ed25519.to_string(), "Ed25519");
+    }
+
+    #[test]
+    fn ed25519_public_keys_are_recognised() {
+        // RFC 8410, section 10.1.
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend_from_slice(&[0x19; 32]);
+        assert_eq!(KeyAlgorithm::of_spki(&spki), Some(KeyAlgorithm::Ed25519));
+        // Ed448 (1.3.101.113) isn't Ed25519.
+        spki[8] = 0x71;
+        assert_eq!(KeyAlgorithm::of_spki(&spki), None);
     }
 }

@@ -117,6 +117,7 @@ fn algorithm_code(a: KeyAlgorithm) -> u8 {
         KeyAlgorithm::Rsa => 1,
         KeyAlgorithm::EcP256 => 2,
         KeyAlgorithm::EcP384 => 3,
+        KeyAlgorithm::Ed25519 => 4,
         _ => 0,
     }
 }
@@ -126,6 +127,7 @@ fn algorithm_of(code: u8) -> Option<KeyAlgorithm> {
         1 => Some(KeyAlgorithm::Rsa),
         2 => Some(KeyAlgorithm::EcP256),
         3 => Some(KeyAlgorithm::EcP384),
+        4 => Some(KeyAlgorithm::Ed25519),
         _ => None,
     }
 }
@@ -153,6 +155,7 @@ fn scheme_code(scheme: Scheme) -> Option<[u8; 2]> {
     match scheme {
         Scheme::RsaPkcs1v15(d) => Some([1, digest_code(d)?]),
         Scheme::Ecdsa(d) => Some([2, digest_code(d)?]),
+        Scheme::Ed25519 => Some([3, 0]),
         _ => None,
     }
 }
@@ -161,6 +164,7 @@ fn scheme_of(kind: u8, digest: u8) -> Option<Scheme> {
     match kind {
         1 => Some(Scheme::RsaPkcs1v15(digest_of(digest)?)),
         2 => Some(Scheme::Ecdsa(digest_of(digest)?)),
+        3 => (digest == 0).then_some(Scheme::Ed25519),
         _ => None,
     }
 }
@@ -632,6 +636,40 @@ mod tests {
         }
         assert_eq!(scheme_of(9, 1), None);
         assert_eq!(scheme_of(1, 9), None);
+        // Ed25519 has no digest, and a digest given with it is refused.
+        assert_eq!(scheme_code(Scheme::Ed25519), Some([3, 0]));
+        assert_eq!(scheme_of(3, 0), Some(Scheme::Ed25519));
+        assert_eq!(scheme_of(3, 1), None);
+        assert_eq!(scheme_of(1, 0), None);
+    }
+
+    #[test]
+    fn key_types_round_trip() {
+        for a in [
+            KeyAlgorithm::Rsa,
+            KeyAlgorithm::EcP256,
+            KeyAlgorithm::EcP384,
+            KeyAlgorithm::Ed25519,
+        ] {
+            assert_eq!(algorithm_of(algorithm_code(a)), Some(a), "{a}");
+        }
+        assert_eq!(algorithm_code(KeyAlgorithm::Ed25519), 4);
+        assert_eq!(algorithm_of(0), None);
+        assert_eq!(algorithm_of(5), None);
+    }
+
+    #[test]
+    fn info_with_an_ed25519_key() {
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend_from_slice(&[7; 32]);
+        let info = parse_info(&info_reply(4, &spki, &[])).unwrap();
+        assert_eq!(info.algorithm, KeyAlgorithm::Ed25519);
+        assert_eq!(info.public_key, spki);
+        assert!(info.chain.is_empty());
+        // The type code must agree with the public key.
+        assert!(parse_info(&info_reply(1, &spki, &[])).is_none());
     }
 
     /// An INFO reply as the agent writes it.

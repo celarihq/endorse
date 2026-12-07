@@ -2,7 +2,7 @@
 
 Sign Windows binaries and other files from Linux, macOS or Windows, with the key wherever it lives: a file, a PKCS#11 token (tested with a YubiKey 4), or a cloud service (Certum SimplySign, Azure Artifact Signing).
 
-Work in progress. It can sign PE files (EXE, DLL, SYS, ...) and Windows Installer files (MSI, MSP, MST) with an RSA, P-256 or P-384 key from a PEM or PFX file or a PKCS#11 token, with an RFC 3161 timestamp. The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
+Work in progress. It can sign PE files (EXE, DLL, SYS, ...) and Windows Installer files (MSI, MSP, MST) with an RSA, P-256 or P-384 key from a PEM or PFX file or a PKCS#11 token, with an RFC 3161 timestamp. It can also make Minisign signatures of any file with a minisign key ([below](#minisign)). The `go-prototype` branch has a working Go version for Certum SimplySign only, kept as a reference.
 
 ## Signing
 
@@ -36,6 +36,45 @@ Timestamp servers are reached over plain HTTP, as usual: the token is signed by 
 A signature should carry the certificates between the signing certificate and the root, or Windows may not trust it offline. When the key comes with only its own certificate (Certum sends just that, and tokens may hold no intermediates), endorse downloads the missing ones from the certificate's Authority Information Access (AIA) link, as Windows does. A download is used only if it really issued the certificate below it: the names match, it's a CA, and its key verifies that certificate's signature. The root is left out, as signtool leaves it out. When intermediates are given (`--cert`, `cert` in a profile, or from the key file or token), nothing is fetched. If the chain can't be completed, endorse signs anyway and warns, since Windows may still find the intermediates itself. For builds without network access, give the intermediates with `cert` and pass `--no-aia`.
 
 Before the key is used, `sign` checks that some timestamp server answers (`--no-preflight` skips this), so a server outage doesn't cost a signature. During signing, a server that can't be reached gets three attempts, 1 s and 2 s apart (`--timestamp-retries`), before the next is tried; a server whose reply fails the checks is skipped at once. Retries reuse the same signature value, so they never need the key again. After a server fails, the rest of the run starts with the one that last worked.
+
+## Minisign
+
+endorse can also sign any file the way [Minisign](https://jedisct1.github.io/minisign/) does, with a key made by `minisign -G`. The signature goes in a separate file beside the signed one, which is left as it is.
+
+```sh
+ENDORSE_KEY_PASSWORD=... endorse sign --format minisign --key minisign.key dist/app.tar.gz
+minisign -V -p minisign.pub -m dist/app.tar.gz      # reads dist/app.tar.gz.minisig
+```
+
+- The signature is written to `FILE.minisig`; `-o` names it instead when there's one file.
+- The key's password comes from `ENDORSE_KEY_PASSWORD`, or the variable `--password-env` names. A key made with `minisign -G -W` has none.
+- `--public-key minisign.pub` names the key's public key file; the key must then match it. Without it, the key ID and public key are read from the secret key.
+- `--trusted-comment` sets the comment that's signed with the file. The default is what minisign writes: `timestamp:<seconds>`, `file:<name>` and `hashed`, separated by tabs. The untrusted comment is `signature from endorse`.
+- endorse writes Minisign's Ed25519 format (`ED`, over the file's BLAKE2b-512 hash), which Minisign 0.x and 2.x and minisign-verify all accept. Minisign 2's SLH-DSA keys and `.minisig2` signatures aren't supported yet; make an Ed25519 key pair with `minisign -G -E`.
+- There's no certificate, digest choice or timestamp, so `--cert`, `--digest`, `--description`, `--url`, the timestamp flags and `--no-aia` are errors with `--format minisign`. A minisign key without `--format minisign` is refused too.
+
+In a profile:
+
+```toml
+[profiles.release]
+format          = "minisign"                    # default "authenticode"
+provider        = "file"                        # the only provider for Minisign so far
+key             = "keys/minisign.key"
+password        = "${input.key_password}"
+public_key      = "keys/minisign.pub"           # optional, but needed with the agent
+trusted_comment = "release ${env.VERSION}"      # optional
+
+[profiles.release.inputs.key_password]
+env = "MINISIGN_PASSWORD"
+prompt = "Password for minisign.key"
+secret = true
+```
+
+`cert`, `digest`, `description`, `url` and `timestamp` are errors in such a profile, and `public_key` and `trusted_comment` are errors in any other. `--format` on the command line overrides the profile's.
+
+With `session = "agent"` (below) the password is given once: the agent decrypts the key and holds it, and later runs send it the file's hash and get signatures back. A run that signs through the agent never opens the key file, so it needs `public_key` (or `--public-key`) to know the key ID.
+
+Before anything is written, both signatures in the file (over the hash, and over the signature and trusted comment) are checked against the public key, so a signer that returns the wrong key's signature fails here. The signature file is written beside its target and renamed into place. Key files are read in both forms minisign writes, encrypted (scrypt, as minisign sets it) or not; settings in a key file that ask scrypt for more memory or time than minisign's own are refused.
 
 ## Profiles
 
@@ -222,7 +261,7 @@ endorse agent status       # what it holds, and when it stops
 endorse agent stop
 ```
 
-The first `endorse sign` with the profile starts an agent if none is running. Finding it empty, that run gathers the profile's inputs (at its terminal, or from the environment or `--input`) and hands them to the agent, which opens the key and keeps it; this is the only login. Later runs send what's to be signed (the signature's attributes, which hold the file's hash, never the file) to the agent and get signatures back, each checked against the certificate as usual. Runs that arrive while it's logging in wait, and don't log in themselves.
+The first `endorse sign` with the profile starts an agent if none is running. Finding it empty, that run gathers the profile's inputs (at its terminal, or from the environment or `--input`) and hands them to the agent, which opens the key and keeps it; this is the only login. Later runs send what's to be signed (the signature's attributes, which hold the file's hash, or for Minisign the hash itself; never the file) to the agent and get signatures back, each checked against the certificate, or Minisign's public key, as usual. Runs that arrive while it's logging in wait, and don't log in themselves.
 
 `endorse agent start` logs in through the agent ahead of time, which suits tools that hide prompts, such as Velopack: run it at a terminal before the build. The agent stops on `endorse agent stop` or after 15 minutes with nothing to do (`agent start --idle 30s`, `2h`, …; an agent `sign` starts uses 15 minutes). When a Certum or Azure login ends, the agent holds nothing again and the next run logs in through it. Nothing is written to disk.
 
@@ -234,7 +273,7 @@ It listens on a Unix socket in a folder only you can open: `$XDG_RUNTIME_DIR/end
 mise run check
 ```
 
-Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files (64-bit and 32-bit PE files, and an MSI), and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). MSI hashes are checked against signtool's for the same file, and a change to a stream after signing must be caught. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign, including MSIs with nested storages and an MSI signed by signtool that endorse then timestamps. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. Azure Artifact Signing is tested the same way, against a fake Entra token endpoint and signing service, including slow and failed operations, a refused secret or token, a missing role, and a certificate renewed mid-run, and against a fake GitHub ID token service for the OIDC login; the Azure CLI login is tested with a stand-in `az`. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
+Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files (64-bit and 32-bit PE files, and an MSI), and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). MSI hashes are checked against signtool's for the same file, and a change to a stream after signing must be caught. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign, including MSIs with nested storages and an MSI signed by signtool that endorse then timestamps. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. Azure Artifact Signing is tested the same way, against a fake Entra token endpoint and signing service, including slow and failed operations, a refused secret or token, a missing role, and a certificate renewed mid-run, and against a fake GitHub ID token service for the OIDC login; the Azure CLI login is tested with a stand-in `az`. Minisign signatures must match, byte for byte, those the reference `minisign` (pinned in `mise.toml`) made over the same file with the same comments, for an encrypted and an unencrypted key, and must pass the separate `minisign-verify` crate, which also has to catch a changed file or trusted comment; signing through the agent must give the same lines. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
 
 The SoftHSM tests run only when `ENDORSE_TEST_SOFTHSM_MODULE` names SoftHSM's library. They need `softhsm2-util` and OpenSC's `pkcs11-tool`, which Debian and Ubuntu package (there's no current SoftHSM for Windows; WSL works). Each test builds its own token, and signing through it must give the same bytes as signing with the same key from PEM:
 
@@ -244,7 +283,7 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 
 ## Layout
 
-- `crates/endorse-core`: key sources (file, PKCS#11, Certum, Azure), hashing (behind a backend trait; RustCrypto by default), signature building and timestamps. No network or config code: the Certum and Azure protocols are here, but the caller supplies the HTTP client.
+- `crates/endorse-core`: key sources (file, PKCS#11, Certum, Azure, minisign key files), hashing (behind a backend trait; RustCrypto by default), Authenticode and Minisign signature building, and timestamps. No network or config code: the Certum and Azure protocols are here, but the caller supplies the HTTP client.
 - `crates/endorse-config`: finding, reading and resolving `endorse.toml`.
 - `crates/endorse`: the command-line tool, including HTTP and terminal prompts.
 

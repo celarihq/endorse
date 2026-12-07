@@ -14,7 +14,7 @@ use crate::asn1::{
 use crate::asn1::{INTEGER, OID, Reader, SEQUENCE, SET, Tlv, parse_oid, read_single};
 use crate::backend::CryptoBackend;
 use crate::timestamp::{Stamp, Timestamper, counter_signature_attribute};
-use crate::{DigestAlgorithm, Error, KeySource, Scheme, oids};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme, oids};
 
 /// What the signature says about the signed content, shown by Windows in
 /// the UAC prompt and the file's properties.
@@ -164,6 +164,13 @@ pub fn sign<B: CryptoBackend>(
 /// that certificate must allow code signing. [`sign`] checks this itself;
 /// callers use it to refuse a key before anything else is done with it.
 pub fn signing_certificate(key: &dyn KeySource) -> Result<&Certificate, Error> {
+    if key.key_algorithm() == KeyAlgorithm::Ed25519 {
+        return Err(Error::Key(
+            "an Ed25519 key can't sign Authenticode, which needs RSA or ECDSA; it makes Minisign \
+             signatures (--format minisign, or `format = \"minisign\"` in the profile)"
+                .into(),
+        ));
+    }
     let leaf = key.certificates().first().ok_or_else(|| {
         Error::Key(
             "Authenticode needs a signing certificate, and this key has none; give one with \
@@ -489,6 +496,45 @@ mod tests {
     #[test]
     fn no_eku_means_any_use() {
         check_certificate(&fixture_cert("root.pem")).unwrap();
+    }
+
+    /// An Ed25519 key that even comes with a (code signing) certificate.
+    struct Ed25519Key(Vec<Certificate>);
+
+    impl KeySource for Ed25519Key {
+        fn public_key(&self) -> &[u8] {
+            &[]
+        }
+        fn key_algorithm(&self) -> KeyAlgorithm {
+            KeyAlgorithm::Ed25519
+        }
+        fn certificates(&self) -> &[Certificate] {
+            &self.0
+        }
+        fn sign(&self, _: Scheme, _: &[u8]) -> Result<Vec<u8>, Error> {
+            panic!("an Ed25519 key must be refused before it's asked to sign")
+        }
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    #[test]
+    fn an_ed25519_key_is_refused_pointing_at_minisign() {
+        let key = Ed25519Key(vec![fixture_cert("leaf.pem")]);
+        let err = signing_certificate(&key).unwrap_err();
+        assert!(matches!(err, Error::Key(_)), "{err}");
+        assert!(err.to_string().contains("Minisign"), "{err}");
+        let err = sign::<crate::backend::RustCrypto>(
+            Subject::PeImage,
+            &[0; 32],
+            DigestAlgorithm::Sha256,
+            &key,
+            &SignOptions::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Minisign"), "{err}");
+        let err = signing_certificate(&Ed25519Key(Vec::new())).unwrap_err();
+        assert!(err.to_string().contains("Minisign"), "{err}");
     }
 
     #[test]

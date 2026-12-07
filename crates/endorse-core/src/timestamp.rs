@@ -509,7 +509,11 @@ fn verify_signer<B: CryptoBackend>(
     attrs_set[0] = SET;
     let attrs_digest = B::digest(algorithm, &attrs_set);
     let spki = cert.tbs_certificate().subject_public_key_info().to_der()?;
-    if crate::KeyAlgorithm::of_spki(&spki).is_none() {
+    use crate::KeyAlgorithm::{EcP256, EcP384, Rsa};
+    if !matches!(
+        crate::KeyAlgorithm::of_spki(&spki),
+        Some(Rsa | EcP256 | EcP384)
+    ) {
         return Ok(false); // a key type we can't check; Windows still does
     }
     B::verify(&spki, algorithm, attrs_digest.as_bytes(), signature.content).map_err(|_| {

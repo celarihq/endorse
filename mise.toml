@@ -1,5 +1,9 @@
 [tools]
 rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "i686-pc-windows-msvc" }
+# The reference tool: makes the Minisign test fixtures (see tests/fixtures/make.sh).
+# 0.12, not 2.x: its Ed25519 signatures are deterministic, so endorse's can be
+# compared with them byte for byte. 2.0.0 adds random noise to each signature.
+minisign = "0.12"
 
 [tasks.check]
 description = "Format check, lints and tests"

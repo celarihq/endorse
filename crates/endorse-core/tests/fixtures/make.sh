@@ -2,7 +2,8 @@
 # Regenerates the test fixtures in this folder. Needs OpenSSL 3+ and the MSVC
 # linker, so run it on Windows. The keys and certificates are for tests only
 # and sign nothing real.
-#   sh make.sh
+#   sh make.sh            everything
+#   sh make.sh minisign   only the Minisign fixtures (needs only mise's minisign)
 set -eu
 # Git Bash would otherwise rewrite "/CN=..." and linker options as paths.
 export MSYS_NO_PATHCONV=1
@@ -11,6 +12,39 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # Native Windows programs need a Windows path to the temporary folder.
 if command -v cygpath > /dev/null; then tmpw=$(cygpath -m "$tmp"); else tmpw=$tmp; fi
+
+# --- Minisign: two key pairs, one with the password "test-password" and one
+# unencrypted (-W), a small message, and signatures over it made by the
+# reference minisign (pinned in mise.toml) with fixed comments, which endorse
+# must reproduce byte for byte. minisign reads passwords from standard input
+# when it isn't a terminal. These are made at the end of a full run, or alone
+# with `sh make.sh minisign`, which leaves every other fixture as it is. ---
+minisign_fixtures() {
+    printf 'test-password\ntest-password\n' |
+        mise exec -- minisign -G -f -p minisign.pub -s minisign.key
+    mise exec -- minisign -G -f -W -p minisign-nopw.pub -s minisign-nopw.key
+    printf 'endorse minisign test message\n' > minisign-message.txt
+    trusted=$(printf 'timestamp:1700000000\tfile:minisign-message.txt\thashed')
+    printf 'test-password\n' |
+        mise exec -- minisign -S -s minisign.key -m minisign-message.txt \
+            -x minisign-message.txt.minisig -c "endorse test signature" -t "$trusted"
+    mise exec -- minisign -S -s minisign-nopw.key -m minisign-message.txt \
+        -x minisign-message-nopw.txt.minisig -c "endorse test signature" -t "$trusted"
+    # On Windows minisign ends its lines with CRLF; the fixtures keep LF, as
+    # minisign writes elsewhere and endorse writes everywhere. minisign reads
+    # both, as the checks below show.
+    for f in minisign.key minisign.pub minisign-nopw.key minisign-nopw.pub \
+        minisign-message.txt.minisig minisign-message-nopw.txt.minisig; do
+        tr -d '\r' < "$f" > "$tmp/lf" && cat "$tmp/lf" > "$f"
+    done
+    mise exec -- minisign -V -p minisign.pub -m minisign-message.txt -x minisign-message.txt.minisig
+    mise exec -- minisign -V -p minisign-nopw.pub -m minisign-message.txt \
+        -x minisign-message-nopw.txt.minisig
+}
+if [ "${1:-}" = minisign ]; then
+    minisign_fixtures
+    exit 0
+fi
 
 # --- A tiny Windows executable: no_std, no C runtime, one function and one
 # read-only string. Built with the project's own Rust and the MSVC linker. ---
@@ -220,3 +254,6 @@ $db.Commit()
 [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
 PS1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$tmpw/make-msi.ps1" -Out "$(cygpath -w "$PWD")\test.msi"
+
+# Last, so a full run makes them too.
+minisign_fixtures

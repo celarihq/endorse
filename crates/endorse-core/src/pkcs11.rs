@@ -193,6 +193,7 @@ fn public_material(cert: &Certificate) -> Option<Vec<u8>> {
         KeyAlgorithm::EcP256 | KeyAlgorithm::EcP384 => {
             info.subject_public_key.as_bytes().map(<[u8]>::to_vec)
         }
+        KeyAlgorithm::Ed25519 => None,
     }
 }
 
@@ -551,7 +552,10 @@ impl KeySource for Pkcs11Key {
         if !scheme.fits(self.algorithm) {
             return Err(scheme.unfit(self.algorithm));
         }
-        let (Scheme::RsaPkcs1v15(algorithm) | Scheme::Ecdsa(algorithm)) = scheme;
+        // Token keys are RSA or ECDSA, whose schemes hash the message first.
+        let Some(algorithm) = scheme.digest() else {
+            return Err(scheme.unfit(self.algorithm));
+        };
         // The token signs the digest, hashed here.
         let digest = RustCrypto::digest(algorithm, message);
         let digest = digest.as_bytes();
@@ -559,6 +563,7 @@ impl KeySource for Pkcs11Key {
         let (mechanism, data) = match self.algorithm {
             KeyAlgorithm::Rsa => (Mechanism::RsaPkcs, digest_info(algorithm, digest)?),
             KeyAlgorithm::EcP256 | KeyAlgorithm::EcP384 => (Mechanism::Ecdsa, digest.to_vec()),
+            KeyAlgorithm::Ed25519 => return Err(scheme.unfit(self.algorithm)),
         };
         let guard = self
             .session
@@ -608,7 +613,7 @@ impl KeySource for Pkcs11Key {
 fn ecdsa_to_der(algorithm: KeyAlgorithm, raw: Vec<u8>) -> Result<Vec<u8>, Error> {
     let bad = |e: p256::ecdsa::Error| Error::Provider(format!("the token's ECDSA signature: {e}"));
     match algorithm {
-        KeyAlgorithm::Rsa => Ok(raw),
+        KeyAlgorithm::Rsa | KeyAlgorithm::Ed25519 => Ok(raw),
         KeyAlgorithm::EcP256 => Ok(p256::ecdsa::Signature::from_slice(&raw)
             .map_err(bad)?
             .to_der()
