@@ -1736,6 +1736,127 @@ fn flags_and_commands_with_several_profiles() {
     assert!(p.is_signed());
 }
 
+/// [`FLOW_PROFILES`] with a flow `both` of them, in the order given, and
+/// `top` (such as `default`) before it.
+fn with_flow(top: &str, order: &str) -> String {
+    format!("{top}\n[flows]\nboth = [{order}]\n{FLOW_PROFILES}")
+}
+
+#[test]
+fn a_flow_in_the_file_signs_with_its_profiles() {
+    let p = Project::new(
+        "flow-file",
+        &with_flow("default = \"both\"", "\"release\", \"updates\""),
+    );
+    let original = fs::read(Path::new(FIXTURES).join("tiny-x86_64.exe")).unwrap();
+    let signature = p.out("app.exe.minisig");
+    // `default`, then -p, then ENDORSE_PROFILE.
+    let env = [("ENDORSE_PROFILE", "both")];
+    for (args, env) in [
+        (&["sign", "app.exe"][..], &[][..]),
+        (&["sign", "-p", "both", "app.exe"], &[]),
+        (&["sign", "app.exe"], &env),
+    ] {
+        let out = p.run(args, env);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert!(p.is_signed(), "{args:?}");
+        // The signature is over the signed file, not the original.
+        p.minisign_verify("app.exe", &signature, "minisign-nopw.pub");
+        assert!(!minisig_verifies(&p, &original, &signature));
+        fs::write(p.app(), &original).unwrap();
+        fs::remove_file(&signature).unwrap();
+    }
+}
+
+#[test]
+fn format_is_refused_with_a_flow_of_several_profiles() {
+    let p = Project::new(
+        "flow-file-format",
+        &with_flow("", "\"release\", \"updates\""),
+    );
+    let out = p.run(
+        &["sign", "-p", "both", "--format", "minisign", "app.exe"],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "--format can't be used with several profiles; each signs in the format its profile \
+             sets"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"]);
+}
+
+#[test]
+fn a_flow_in_the_wrong_order_fails_when_the_file_is_read() {
+    let p = Project::new(
+        "flow-file-order",
+        &with_flow("", "\"updates\", \"release\""),
+    );
+    let out = p.run(&["sign", "-p", "release", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "flow \"both\": profile \"release\" (authenticode) changes the file after profile \
+             \"updates\" (minisign) has signed it"
+        ),
+        "{err}"
+    );
+    assert!(p.app_unchanged());
+    assert_eq!(p.out_entries(), ["app.exe"]);
+}
+
+#[test]
+fn timestamp_with_a_flow_uses_its_authenticode_profile() {
+    // A closed local port, as in profile_timestamp_servers_are_used.
+    let toml = with_flow("default = \"both\"", "\"release\", \"updates\"").replace(
+        "timestamp = false",
+        "[profiles.release.timestamp]\nurls = [\"http://127.0.0.1:9\"]\nretries = 1",
+    );
+    let p = Project::new("flow-file-ts", &toml);
+    let out = p.run(&["sign", "-p", "release", "--no-timestamp", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    for args in [
+        &["timestamp", "app.exe"][..],
+        &["-p", "both", "timestamp", "app.exe"],
+    ] {
+        let out = p.run(args, &[("CI", "true")]);
+        assert!(!out.status.success(), "{args:?}");
+        let err = stderr(&out);
+        assert!(err.contains("http://127.0.0.1:9"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn commands_that_work_with_one_profile_refuse_a_flow_of_several() {
+    let p = Project::new(
+        "flow-file-one",
+        &with_flow("default = \"both\"", "\"release\", \"updates\""),
+    );
+    for args in [
+        &["logout"][..],
+        &["-p", "both", "logout"],
+        &["agent", "status"],
+        &["-p", "both", "agent", "status"],
+    ] {
+        let out = p.run(args, &[]);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            stderr(&out).contains(
+                "flow \"both\" signs with several profiles (release, updates); this command works \
+                 with one profile, so name one of them with --profile"
+            ),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+}
+
 #[test]
 fn a_minisig_left_behind_by_authenticode_gets_a_warning() {
     let p = Project::new("flow-stale", FLOW_PROFILES);

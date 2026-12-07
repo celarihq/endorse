@@ -306,7 +306,7 @@ fn mistakes_are_caught_when_loading() {
         ),
         (
             "default = \"nope\"\n[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n",
-            "isn't defined",
+            "`default` names \"nope\", which isn't a profile or a flow",
         ),
         (
             "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\ntimestamp = \"off\"\n",
@@ -1416,6 +1416,169 @@ fn the_same_profile_twice_is_refused() {
             .starts_with("profile \"updates\" is named twice: both would write the same"),
         "{err}"
     );
+}
+
+// ---- Flows ----
+
+/// An Authenticode profile, a Minisign one and a second Authenticode one,
+/// with `flows` and `default` put in front.
+fn with_flows(top: &str) -> Result<Config, Error> {
+    config(&format!(
+        "{top}\n\
+         [profiles.codesign]\nprovider = \"file\"\nkey = \"k.pem\"\n\n\
+         [profiles.updates]\nformat = \"minisign\"\nprovider = \"file\"\nkey = \"m.key\"\n\
+         public_key = \"m.pub\"\n\n\
+         [profiles.other]\nprovider = \"file\"\nkey = \"o.pem\"\n"
+    ))
+}
+
+fn names<'a>(steps: &[Profile<'a>]) -> Vec<&'a str> {
+    steps.iter().map(Profile::name).collect()
+}
+
+fn load_error(top: &str) -> String {
+    let err = with_flows(top).unwrap_err().to_string();
+    assert!(err.contains("endorse.toml"), "names the file: {err}");
+    err
+}
+
+#[test]
+fn a_flow_gives_its_profiles_in_order() {
+    let cfg = with_flows("[flows]\nrelease = [\"codesign\", \"updates\"]\n").unwrap();
+    assert_eq!(cfg.flow_names(), ["release"]);
+    assert_eq!(
+        names(&cfg.steps(&["release"]).unwrap()),
+        ["codesign", "updates"]
+    );
+    assert_eq!(names(&cfg.steps(&["other"]).unwrap()), ["other"]);
+}
+
+#[test]
+fn default_may_name_a_flow() {
+    let cfg = with_flows("default = \"release\"\n[flows]\nrelease = [\"codesign\", \"updates\"]\n")
+        .unwrap();
+    assert_eq!(names(&cfg.steps(&[]).unwrap()), ["codesign", "updates"]);
+}
+
+#[test]
+fn steps_mix_flows_and_profiles() {
+    let cfg = with_flows("[flows]\nmac = [\"updates\"]\n").unwrap();
+    assert_eq!(
+        names(&cfg.steps(&["other", "mac"]).unwrap()),
+        ["other", "updates"]
+    );
+}
+
+#[test]
+fn one_profile_from_a_flow() {
+    let cfg = with_flows(
+        "default = \"release\"\n[flows]\nrelease = [\"codesign\", \"updates\"]\n\
+         mac = [\"updates\"]\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.profile(Some("mac")).unwrap().name(), "updates");
+    let expected = "flow \"release\" signs with several profiles (codesign, updates); this \
+                    command works with one profile, so name one of them with --profile";
+    let err = cfg.profile(Some("release")).unwrap_err().to_string();
+    assert!(err.ends_with(expected), "{err}");
+    let err = cfg.profile(None).unwrap_err().to_string();
+    assert!(err.ends_with(expected), "the default: {err}");
+}
+
+#[test]
+fn names_that_are_not_profiles_or_flows() {
+    let cfg = with_flows("").unwrap();
+    let err = cfg.steps(&["nope"]).unwrap_err().to_string();
+    assert!(
+        err.ends_with("no profile \"nope\"; defined: codesign, other, updates"),
+        "{err}"
+    );
+    let err = cfg.steps(&[]).unwrap_err().to_string();
+    assert!(
+        err.ends_with(
+            "several profiles (codesign, other, updates); choose one with --profile or set \
+             `default`"
+        ),
+        "{err}"
+    );
+
+    let cfg = with_flows("[flows]\nrelease = [\"codesign\", \"updates\"]\n").unwrap();
+    let err = cfg.steps(&["nope"]).unwrap_err().to_string();
+    assert!(
+        err.ends_with(
+            "no profile or flow \"nope\"; profiles: codesign, other, updates; flows: release"
+        ),
+        "{err}"
+    );
+    let err = cfg.profile(None).unwrap_err().to_string();
+    assert!(
+        err.ends_with(
+            "several profiles (codesign, other, updates) and flows (release); choose one with \
+             --profile or set `default`"
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn flow_mistakes_are_caught_when_loading() {
+    let err = load_error("[flows]\nother = [\"codesign\"]\n");
+    assert!(
+        err.ends_with("\"other\" is the name of both a profile and a flow; rename one of them"),
+        "{err}"
+    );
+    let err = load_error("[flows]\nrelease = []\n");
+    assert!(
+        err.ends_with(
+            "flow \"release\" has no profiles; list the ones it signs with, as in release = \
+             [\"codesign\", \"updates\"]"
+        ),
+        "{err}"
+    );
+    let err = load_error("[flows]\nrelease = [\"codesign\", \"mac\"]\nmac = [\"updates\"]\n");
+    assert!(
+        err.ends_with("flow \"release\" lists \"mac\", which is a flow; a flow lists profiles"),
+        "{err}"
+    );
+    let err = load_error("[flows]\nrelease = [\"codesign\", \"nope\"]\n");
+    assert!(
+        err.ends_with(
+            "flow \"release\" lists \"nope\", which isn't a profile; defined: codesign, other, \
+             updates"
+        ),
+        "{err}"
+    );
+    let err = load_error("[flows]\nrelease = [\"updates\", \"codesign\"]\n");
+    assert!(
+        err.ends_with(
+            "flow \"release\": profile \"codesign\" (authenticode) changes the file after \
+             profile \"updates\" (minisign) has signed it; put \"codesign\" before \"updates\""
+        ),
+        "{err}"
+    );
+    let err = load_error("[flows]\nrelease = [\"codesign\", \"other\"]\n");
+    assert!(
+        err.contains(
+            "flow \"release\": profiles \"codesign\" and \"other\" both sign with authenticode"
+        ),
+        "{err}"
+    );
+    let err = load_error("default = \"nope\"\n[flows]\nrelease = [\"codesign\"]\n");
+    assert!(
+        err.ends_with("`default` names \"nope\", which isn't a profile or a flow"),
+        "{err}"
+    );
+}
+
+#[test]
+fn flows_are_not_allowed_in_the_user_file() {
+    let err = UserConfig::parse(
+        "[flows]\nrelease = [\"codesign\", \"updates\"]\n",
+        Path::new("u.toml"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("unknown field `flows`"), "{err}");
 }
 
 // ---- What a project's file may not set ----

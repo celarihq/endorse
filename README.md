@@ -128,7 +128,7 @@ endorse sign -p dev app.exe       # another profile
 ```
 
 - The file is `--config`, then `ENDORSE_CONFIG`, then the nearest `endorse.toml` in the current folder or one above it.
-- The profile is `--profile`, then `ENDORSE_PROFILE`, then `default`, then the file's only profile. `sign` can take several ([below](#several-profiles-in-one-run)).
+- The profile is `--profile`, then `ENDORSE_PROFILE`, then `default`, then the file's only profile. A name there may also be a flow, a saved list of profiles. `sign` can take several ([below](#several-profiles-in-one-run)).
 - `${input.name}` uses a declared input and `${env.NAME}` reads a variable; `$$` is a literal `$`. An input comes from `--input name=value`, then its environment variable, then a command from your own file (below), then a prompt.
 - endorse never prints a value it filled in from a variable or an input. Errors, warnings and `-v` output show where it came from (`${env.NAME}`, `${input.name}`) instead. Values shorter than four characters are shown as they are.
 - Prompts happen only when standard input is a terminal and `CI` isn't set, so a CI job fails at once, naming the variable to set, instead of waiting. Every input is resolved before the key is used, and all missing ones are reported together.
@@ -161,12 +161,35 @@ endorse sign -p release,updates app.exe    # app.exe signed, then app.exe.minisi
 
 Order matters because Authenticode writes its signature into the file, and a Minisign signature covers every byte of it. The Minisign step therefore signs the file as it is once the Authenticode signature is in it. The other way round, the Authenticode step would break the Minisign signature it came after, so `-p updates,release` is refused rather than reordered. Two Authenticode profiles are refused (the second signature would replace the first), and so are two Minisign ones (both would write the same `.minisig`). All this is checked before any input is asked for or any key is opened.
 
-- `--format` can't be given with several profiles; each signs in its own profile's format.
+To keep the list in the project's file, give it a name under `[flows]`. A flow's name works wherever a profile's does: `--profile`, `ENDORSE_PROFILE` and `default`.
+
+```toml
+default = "release"
+
+[flows]
+release = ["codesign", "updates"]
+
+[profiles.codesign]
+# ...
+
+[profiles.updates]
+format = "minisign"
+# ...
+```
+
+```sh
+endorse sign app.exe               # the default flow: codesign, then updates
+endorse sign -p release app.exe    # the same flow, by name
+```
+
+A flow lists profiles, not other flows, and a name can't be both a profile and a flow. The order rules above are checked when the file is read, so a wrong flow is an error on every run, whatever the run names. Flows go in the project's file, not your own file.
+
+- `--format` can't be given with several profiles, or with a flow of several; each signs in its own profile's format.
 - The flags for one format apply to that profile's step: `--digest`, `--description`, `--url`, the timestamp flags and `--no-aia` to the Authenticode step, `--public-key` and `--trusted-comment` to the Minisign step. `--input name=value` goes to every profile with an input of that name.
 - Every profile's inputs are resolved before any key is opened, and the missing ones from all of them are reported together.
 - `-o out.exe` names the signed file, as with Authenticode alone; the Minisign step then writes `out.exe.minisig`, over `out.exe`'s bytes.
 - Each step follows its own profile's `if_signed`, or `--if-signed` for both. If the Authenticode step skips a signed file, the Minisign step signs it as it is. If the Minisign step skips a file because its `.minisig` is there and the Authenticode step changed the file, endorse warns that the `.minisig` no longer matches. A step with nothing to do on any file is dropped: its inputs aren't asked for and its key isn't opened.
-- `endorse timestamp`, `logout` and the `agent` commands take one profile.
+- `endorse timestamp` takes one profile or flow; given a flow, it uses its Authenticode profile's timestamp settings. `logout` and the `agent` commands work with one profile, so with a flow of several, name one of them.
 
 It's all or nothing. Both keys are opened and checked, then for each file the signed copy is built beside it and the Minisign signature made over that copy, and both signatures are checked. Only then is the signed file renamed over the original, then the `.minisig` into place. A failure before the renames leaves the folder as it was. The one gap is between the two renames: if the second fails, the file is signed but its `.minisig` wasn't written, and endorse says so; running the same command again makes both.
 

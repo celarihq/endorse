@@ -46,8 +46,8 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Profile from the configuration file. Default: ENDORSE_PROFILE, the
-    /// file's `default`, or its only profile. `sign` takes several, comma-
+    /// Profile or flow from the configuration file. Default: ENDORSE_PROFILE,
+    /// the file's `default`, or its only profile. `sign` takes several, comma-
     /// separated or repeated, and applies them in order: `-p release,updates`
     /// signs with Authenticode, then with Minisign over the signed file.
     #[arg(short, long, global = true, value_name = "NAME", value_delimiter = ',')]
@@ -790,14 +790,16 @@ fn select_steps<'c>(
             if_signed: args.if_signed.unwrap_or_default(),
         }]);
     };
-    let profiles: Vec<Profile<'c>> = if names.is_empty() {
-        vec![config.profile(None).map_err(|e| e.to_string())?]
-    } else {
-        names
-            .iter()
-            .map(|n| config.profile(Some(n)).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?
-    };
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let profiles = config.steps(&names).map_err(|e| e.to_string())?;
+    // A flow named once can still give several profiles.
+    if profiles.len() > 1 && args.format.is_some() {
+        return Err(
+            "--format can't be used with several profiles; each signs in the format its profile \
+             sets"
+                .into(),
+        );
+    }
     // --format replaces a single profile's own.
     let formats: Vec<Format> = match (profiles.as_slice(), args.format) {
         ([_], Some(format)) => vec![format],
@@ -1273,13 +1275,6 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
         }
         None => {
             let names = profile_names(cli)?;
-            if names.len() > 1 && args.format.is_some() {
-                return Err(
-                    "--format can't be used with several profiles; each signs in the format its \
-                     profile sets"
-                        .into(),
-                );
-            }
             let config = load_config(cli)?.ok_or(
                 "nothing to sign with: pass --key, or add an endorse.toml with a profile (see the \
                  README)",
@@ -1840,12 +1835,17 @@ fn logout(cli: &Cli) -> Result<(), String> {
 fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
     check_output(args.output.as_ref(), &args.files)?;
     // A profile's timestamp settings apply, but its key inputs aren't
-    // needed. Without --profile, a file with no usable profile is fine.
+    // needed. Without --profile, a file with no usable profile is fine. A
+    // flow's settings are its Authenticode profile's.
     let named = profile_name(cli, "timestamp")?;
     let mut settings = TimestampSettings::default();
     if let Some(config) = load_config(cli)? {
-        let profile = match config.profile(named.as_deref()) {
-            Ok(p) => Some(p),
+        let names: Vec<&str> = named.as_deref().into_iter().collect();
+        let profile = match config.steps(&names) {
+            Ok(steps) if steps.len() == 1 => steps.into_iter().next(),
+            Ok(steps) => steps
+                .into_iter()
+                .find(|p| p.format() == Format::Authenticode),
             Err(e) if named.is_some() => return Err(e.to_string()),
             Err(_) => None,
         };

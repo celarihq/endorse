@@ -10,8 +10,12 @@ use serde::de::{self, MapAccess, Visitor};
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileModel {
-    /// The profile used when none is named.
+    /// The profile or flow used when none is named.
     pub default: Option<String>,
+    /// Flows: each a name for a list of profiles that a run signs with, in
+    /// order. Only in a project's file.
+    #[serde(default)]
+    pub flows: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileModel>,
 }

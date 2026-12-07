@@ -19,6 +19,12 @@
 //! secret = true
 //! ```
 //!
+//! A flow names a list of profiles that one run signs with, in order:
+//! `[flows]` with `release = ["codesign", "updates"]`. A flow's name can be
+//! used wherever a profile's can, `default` included, and the order of its
+//! profiles is checked ([`check_flow`]) when the file is read. Flows go in
+//! the project's file only.
+//!
 //! A project's file may be read in a job that holds signing credentials
 //! while the repository's content isn't trusted, so it mustn't be able to
 //! make endorse run a program or load code, send a credential to a server
@@ -339,7 +345,8 @@ fn user_file_hint() -> &'static str {
     }
 }
 
-/// A loaded `endorse.toml`.
+/// A loaded `endorse.toml`: its profiles, its flows (each a list of
+/// profiles), and which of them `default` names.
 #[derive(Debug)]
 pub struct Config {
     path: PathBuf,
@@ -444,17 +451,59 @@ impl Config {
             user_file,
             project_endpoints,
         };
+        for name in config.model.profiles.keys() {
+            if let Some(profile) = config.named_profile(name) {
+                profile.check()?;
+            }
+        }
+        config.check_flows()?;
         if let Some(name) = &config.model.default
             && !config.model.profiles.contains_key(name)
+            && !config.model.flows.contains_key(name)
         {
             return Err(config.error(format!(
-                "`default` names profile \"{name}\", which isn't defined"
+                "`default` names \"{name}\", which isn't a profile or a flow"
             )));
         }
-        for name in config.model.profiles.keys() {
-            config.profile(Some(name))?.check()?;
-        }
         Ok(config)
+    }
+
+    /// Checks the flows once every profile has been checked: names shared
+    /// with a profile, then each flow's list and the order of its profiles.
+    fn check_flows(&self) -> Result<(), Error> {
+        let flows = &self.model.flows;
+        let profiles = &self.model.profiles;
+        if let Some(name) = flows.keys().find(|f| profiles.contains_key(*f)) {
+            return Err(self.error(format!(
+                "\"{name}\" is the name of both a profile and a flow; rename one of them"
+            )));
+        }
+        for (flow, entries) in flows {
+            if entries.is_empty() {
+                return Err(self.error(format!(
+                    "flow \"{flow}\" has no profiles; list the ones it signs with, as in \
+                     {flow} = [\"codesign\", \"updates\"]"
+                )));
+            }
+            if let Some(entry) = entries.iter().find(|e| flows.contains_key(*e)) {
+                return Err(self.error(format!(
+                    "flow \"{flow}\" lists \"{entry}\", which is a flow; a flow lists profiles"
+                )));
+            }
+            if let Some(entry) = entries.iter().find(|e| !profiles.contains_key(*e)) {
+                return Err(self.error(format!(
+                    "flow \"{flow}\" lists \"{entry}\", which isn't a profile; defined: {}",
+                    list_or_none(&self.profile_names())
+                )));
+            }
+            let steps: Vec<(&str, Format)> = entries
+                .iter()
+                .filter_map(|e| self.named_profile(e))
+                .map(|p| (p.name(), p.format()))
+                .collect();
+            check_flow(&steps).map_err(|e| self.error(format!("flow \"{flow}\": {e}")))?;
+        }
+        Ok(())
     }
 
     /// Looks for [`FILE_NAME`] in `start` and each folder above it.
@@ -490,42 +539,117 @@ impl Config {
         self.model.profiles.keys().map(String::as_str).collect()
     }
 
-    /// The profile named `name`; without a name, the `default` one or the
-    /// only one.
-    pub fn profile(&self, name: Option<&str>) -> Result<Profile<'_>, Error> {
-        let names = self.profile_names();
-        let chosen = match name.or(self.model.default.as_deref()) {
-            Some(n) => n,
-            None if names.len() == 1 => names[0],
-            None if names.is_empty() => {
-                return Err(self.error("no profiles defined".to_string()));
-            }
-            None => {
-                return Err(self.error(format!(
-                    "several profiles ({}); choose one with --profile or set `default`",
-                    names.join(", ")
-                )));
-            }
-        };
-        let (name, model) = self.model.profiles.get_key_value(chosen).ok_or_else(|| {
-            self.error(format!(
-                "no profile \"{chosen}\"; defined: {}",
-                if names.is_empty() {
-                    "none".to_string()
-                } else {
-                    names.join(", ")
+    pub fn flow_names(&self) -> Vec<&str> {
+        self.model.flows.keys().map(String::as_str).collect()
+    }
+
+    /// The profiles a run signs with, in order. Each of `names` is a
+    /// profile, which gives itself, or a flow, which gives its profiles in
+    /// order. Without names: what `default` names, else the file's only
+    /// profile. The order of the result isn't checked here: the caller runs
+    /// [`check_flow`] on it.
+    pub fn steps(&self, names: &[&str]) -> Result<Vec<Profile<'_>>, Error> {
+        if names.is_empty() {
+            let chosen = match self.model.default.as_deref() {
+                Some(name) => name,
+                None => {
+                    let profiles = self.profile_names();
+                    let flows = self.flow_names();
+                    return match profiles.as_slice() {
+                        [only] => self.expand(only),
+                        [] => Err(self.error("no profiles defined".to_string())),
+                        _ if flows.is_empty() => Err(self.error(format!(
+                            "several profiles ({}); choose one with --profile or set `default`",
+                            profiles.join(", ")
+                        ))),
+                        _ => Err(self.error(format!(
+                            "several profiles ({}) and flows ({}); choose one with --profile or \
+                             set `default`",
+                            profiles.join(", "),
+                            flows.join(", ")
+                        ))),
+                    };
                 }
-            ))
-        })?;
-        Ok(Profile {
-            name,
-            model,
-            config: self,
-        })
+            };
+            return self.expand(chosen);
+        }
+        let mut steps = Vec::new();
+        for name in names {
+            steps.extend(self.expand(name)?);
+        }
+        Ok(steps)
+    }
+
+    /// The one profile for a command that works with one: the profile named
+    /// `name`, or a flow of one profile; without a name, what `default`
+    /// names or the file's only profile.
+    pub fn profile(&self, name: Option<&str>) -> Result<Profile<'_>, Error> {
+        let names: Vec<&str> = name.into_iter().collect();
+        let mut steps = self.steps(&names)?;
+        if steps.len() == 1 {
+            return Ok(steps.remove(0));
+        }
+        let flow = name.or(self.model.default.as_deref()).unwrap_or_default();
+        let profiles: Vec<&str> = steps.iter().map(Profile::name).collect();
+        Err(self.error(format!(
+            "flow \"{flow}\" signs with several profiles ({}); this command works with one \
+             profile, so name one of them with --profile",
+            profiles.join(", ")
+        )))
+    }
+
+    /// The profiles `name` stands for: itself, or a flow's.
+    fn expand(&self, name: &str) -> Result<Vec<Profile<'_>>, Error> {
+        if let Some(profile) = self.named_profile(name) {
+            return Ok(vec![profile]);
+        }
+        let Some(entries) = self.model.flows.get(name) else {
+            let profiles = list_or_none(&self.profile_names());
+            return Err(self.error(if self.model.flows.is_empty() {
+                format!("no profile \"{name}\"; defined: {profiles}")
+            } else {
+                format!(
+                    "no profile or flow \"{name}\"; profiles: {profiles}; flows: {}",
+                    self.flow_names().join(", ")
+                )
+            }));
+        };
+        // Every entry was checked to be a profile when the file was read.
+        entries
+            .iter()
+            .map(|entry| {
+                self.named_profile(entry).ok_or_else(|| {
+                    self.error(format!(
+                        "flow \"{name}\" lists \"{entry}\", which isn't a profile"
+                    ))
+                })
+            })
+            .collect()
+    }
+
+    /// The profile called `name`, if there is one.
+    fn named_profile(&self, name: &str) -> Option<Profile<'_>> {
+        self.model
+            .profiles
+            .get_key_value(name)
+            .map(|(name, model)| Profile {
+                name,
+                model,
+                config: self,
+            })
     }
 
     fn error(&self, msg: String) -> Error {
         Error(format!("{}: {msg}", self.path.display()))
+    }
+}
+
+/// `names` joined by ", ", or "none".
+fn list_or_none(names: &[&str]) -> String {
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(", ")
     }
 }
 
@@ -753,7 +877,8 @@ impl Format {
 /// changes the file may not come after one whose signature covers the whole
 /// file, since it would break that signature. Two steps of the same format
 /// are refused too: two Authenticode signatures would replace one another,
-/// and two Minisign signatures would be written to the same file.
+/// and two Minisign signatures would be written to the same file. It is also
+/// run on each flow in the file when the file is read.
 pub fn check_flow(steps: &[(&str, Format)]) -> Result<(), Error> {
     for (j, &(later, later_format)) in steps.iter().enumerate() {
         for &(earlier, earlier_format) in &steps[..j] {
