@@ -28,6 +28,9 @@ pub(crate) struct ProfileModel {
     // Common to every provider.
     /// `authenticode` (the default) or `minisign`.
     pub format: Option<String>,
+    /// `replace` (the default), `refuse` or `skip`: what to do with a file
+    /// that already has a signature of the profile's format.
+    pub if_signed: Option<String>,
     pub digest: Option<String>,
     pub description: Option<String>,
     pub url: Option<String>,

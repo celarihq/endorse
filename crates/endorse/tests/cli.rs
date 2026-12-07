@@ -1660,3 +1660,525 @@ fn a_flow_step_can_sign_through_its_agent() {
     p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
     assert_eq!(agents.sockets(), 1);
 }
+
+// ---- Files that are already signed ----
+
+/// A profile with `if_signed` set whose password nobody gives (these runs
+/// set CI) and whose timestamp server is a closed local port: a run that
+/// got as far as resolving its inputs or checking the servers would say so.
+fn unopenable(if_signed: &str) -> String {
+    format!(
+        r#"
+[profiles.release]
+provider = "file"
+key = "keys/leaf-aes.pfx"
+password = "${{input.pfx_password}}"
+if_signed = "{if_signed}"
+
+[profiles.release.timestamp]
+urls = ["http://127.0.0.1:9"]
+retries = 1
+
+[profiles.release.inputs.pfx_password]
+env = "SIGN_PFX_PASSWORD"
+"#
+    )
+}
+
+/// Neither an input nor a timestamp server was asked for.
+fn assert_nothing_opened(err: &str) {
+    assert!(
+        !err.contains("SIGN_PFX_PASSWORD") && !err.contains("missing values"),
+        "no inputs resolved: {err}"
+    );
+    assert!(
+        !err.contains("127.0.0.1") && !err.contains("timestamp server"),
+        "no preflight: {err}"
+    );
+}
+
+/// The Authenticode and Minisign profiles of [`FLOW_PROFILES`], with
+/// variants named after their `if_signed`.
+const IF_SIGNED_PROFILES: &str = r#"
+[profiles.release]
+provider = "file"
+key = "keys/leaf.key"
+cert = "keys/chain.pem"
+timestamp = false
+
+[profiles.release-skip]
+provider = "file"
+key = "keys/leaf.key"
+cert = "keys/chain.pem"
+timestamp = false
+if_signed = "skip"
+
+[profiles.release-refuse]
+provider = "file"
+key = "keys/leaf.key"
+cert = "keys/chain.pem"
+timestamp = false
+if_signed = "refuse"
+
+[profiles.updates]
+format = "minisign"
+provider = "file"
+key = "keys/minisign-nopw.key"
+public_key = "keys/minisign-nopw.pub"
+
+[profiles.updates-skip]
+format = "minisign"
+provider = "file"
+key = "keys/minisign-nopw.key"
+public_key = "keys/minisign-nopw.pub"
+if_signed = "skip"
+
+[profiles.updates-refuse]
+format = "minisign"
+provider = "file"
+key = "keys/minisign-nopw.key"
+public_key = "keys/minisign-nopw.pub"
+if_signed = "refuse"
+"#;
+
+impl Project {
+    /// Signs `build/out/name` with the test key, without a profile.
+    fn sign_with_key(&self, name: &str) {
+        let out = self.run(
+            &[
+                "sign",
+                "--no-timestamp",
+                "--key",
+                &self.key("leaf.key"),
+                "--cert",
+                &self.key("chain.pem"),
+                name,
+            ],
+            &[],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(endorse_core::is_signed(&self.out(name)).unwrap());
+    }
+
+    /// An unsigned copy of the test executable in `build/out`.
+    fn unsigned(&self, name: &str) {
+        fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), self.out(name)).unwrap();
+    }
+}
+
+#[test]
+fn refuse_fails_before_inputs_and_keys_naming_every_signed_file() {
+    let p = Project::new("ifs-refuse", &unopenable("refuse"));
+    p.sign_with_key("app.exe");
+    let signed = fs::read(p.app()).unwrap();
+
+    let out = p.run(&["sign", "app.exe"], &[("CI", "true")]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(
+            "nothing was signed, because this run refuses files that are already signed: \
+             app.exe (Authenticode)"
+        ),
+        "{err}"
+    );
+    assert_nothing_opened(&err);
+    assert_eq!(fs::read(p.app()).unwrap(), signed);
+
+    // With unsigned files among them, nothing at all is signed, and the
+    // error names every signed one.
+    p.unsigned("two.exe");
+    p.unsigned("three.exe");
+    p.sign_with_key("three.exe");
+    let three = fs::read(p.out("three.exe")).unwrap();
+    let out = p.run(
+        &["sign", "two.exe", "app.exe", "three.exe"],
+        &[("CI", "true")],
+    );
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("already signed: app.exe (Authenticode), three.exe (Authenticode)"),
+        "{err}"
+    );
+    assert!(!err.contains("two.exe"), "{err}");
+    assert_nothing_opened(&err);
+    assert_eq!(fs::read(p.app()).unwrap(), signed);
+    assert_eq!(fs::read(p.out("three.exe")).unwrap(), three);
+    assert!(!endorse_core::is_signed(&p.out("two.exe")).unwrap());
+    assert_eq!(p.out_entries(), ["app.exe", "three.exe", "two.exe"]);
+
+    // A file that is neither PE nor MSI is the usual error, still before
+    // anything is opened.
+    fs::write(p.out("notes.txt"), "not a program").unwrap();
+    let out = p.run(&["sign", "notes.txt"], &[("CI", "true")]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("notes.txt: not a PE file (EXE, DLL, ...) or an MSI"),
+        "{err}"
+    );
+    assert_nothing_opened(&err);
+}
+
+#[test]
+fn skip_leaves_signed_files_alone_and_signs_the_rest() {
+    let p = Project::new("ifs-skip", IF_SIGNED_PROFILES);
+    p.sign_with_key("app.exe");
+    let signed = fs::read(p.app()).unwrap();
+    p.unsigned("two.exe");
+    let out = p.run(
+        &["-v", "sign", "-p", "release-skip", "app.exe", "two.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("left app.exe alone: already signed (Authenticode)")
+            && err.contains("signed two.exe (no timestamp)")
+            && !err.contains("signed app.exe"),
+        "{err}"
+    );
+    assert_eq!(fs::read(p.app()).unwrap(), signed);
+    assert!(endorse_core::is_signed(&p.out("two.exe")).unwrap());
+
+    // Without -v, a skip says nothing.
+    p.unsigned("three.exe");
+    let out = p.run(&["sign", "-p", "release-skip", "app.exe", "three.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+    assert_eq!(fs::read(p.app()).unwrap(), signed);
+    assert!(endorse_core::is_signed(&p.out("three.exe")).unwrap());
+    assert_eq!(p.out_entries(), ["app.exe", "three.exe", "two.exe"]);
+}
+
+#[test]
+fn skip_with_every_file_signed_opens_nothing() {
+    let p = Project::new("ifs-skip-all", &unopenable("skip"));
+    p.sign_with_key("app.exe");
+    p.unsigned("two.exe");
+    p.sign_with_key("two.exe");
+    let signed = fs::read(p.app()).unwrap();
+    let out = p.run(&["-v", "sign", "app.exe", "two.exe"], &[("CI", "true")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("left app.exe alone: already signed (Authenticode)")
+            && err.contains("left two.exe alone: already signed (Authenticode)")
+            && err.contains("nothing to sign: every file is already signed"),
+        "{err}"
+    );
+    assert_nothing_opened(&err);
+    assert_eq!(fs::read(p.app()).unwrap(), signed);
+    let out = p.run(&["sign", "app.exe", "two.exe"], &[("CI", "true")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+
+    // A profile that signs through the agent doesn't start one.
+    let p = Project::new(
+        "ifs-skip-agent",
+        &AGENT_PROFILE.replace(
+            "timestamp = false",
+            "timestamp = false\nif_signed = \"skip\"",
+        ),
+    );
+    let agents = Agents::new(&p, "skipall");
+    p.sign_with_key("app.exe");
+    let out = agents.run(&["sign", "app.exe"], &[("CI", "true")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+    assert_eq!(agents.sockets(), 0, "no agent was started");
+}
+
+#[test]
+fn minisign_refuses_skips_or_replaces_an_existing_minisig() {
+    let p = Project::new("ifs-mini", IF_SIGNED_PROFILES);
+    let signature = p.out("app.exe.minisig");
+    fs::write(&signature, "an old signature").unwrap();
+
+    let out = p.run(&["sign", "-p", "updates-refuse", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out)
+            .contains("refuses files that are already signed: app.exe (Minisign, app.exe.minisig)"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_to_string(&signature).unwrap(), "an old signature");
+    assert!(p.app_unchanged());
+
+    let out = p.run(&["-v", "sign", "-p", "updates-skip", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("left app.exe alone: already signed (Minisign, app.exe.minisig)")
+            && stderr(&out).contains("nothing to sign"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read_to_string(&signature).unwrap(), "an old signature");
+
+    // The default replaces it.
+    let out = p.run(&["sign", "-p", "updates", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    p.minisign_verify("app.exe", &signature, "minisign-nopw.pub");
+    assert!(p.app_unchanged());
+
+    // With -o, the signature file named there is the one looked at.
+    let out = p.run(
+        &["sign", "-p", "updates-skip", "-o", "custom.sig", "app.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    p.minisign_verify("app.exe", &p.out("custom.sig"), "minisign-nopw.pub");
+    fs::write(p.out("custom.sig"), "kept").unwrap();
+    let out = p.run(
+        &["sign", "-p", "updates-skip", "-o", "custom.sig", "app.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(p.out("custom.sig")).unwrap(), "kept");
+}
+
+#[test]
+fn each_step_of_a_flow_follows_its_own_mode() {
+    // Authenticode leaves the signed file alone; Minisign signs it as it is.
+    let p = Project::new("ifs-flow", IF_SIGNED_PROFILES);
+    p.sign_with_key("app.exe");
+    let signed = fs::read(p.app()).unwrap();
+    let out = p.run(
+        &["-v", "sign", "-p", "release-skip,updates", "app.exe"],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("left app.exe alone: already signed (Authenticode)")
+            && err.contains("signed app.exe (Minisign, key ID"),
+        "{err}"
+    );
+    assert_eq!(fs::read(p.app()).unwrap(), signed);
+    p.minisign_verify("app.exe", &p.out("app.exe.minisig"), "minisign-nopw.pub");
+
+    // Authenticode signs; Minisign leaves the `.minisig` it finds, which
+    // no longer matches, and the usual warning says so.
+    let p = Project::new("ifs-flow-stale", IF_SIGNED_PROFILES);
+    let out = p.run(&["sign", "-p", "updates", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let old = fs::read(p.out("app.exe.minisig")).unwrap();
+    let out = p.run(&["sign", "-p", "release,updates-skip", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("warning: app.exe.minisig no longer matches app.exe"),
+        "{err}"
+    );
+    assert!(p.is_signed());
+    assert_eq!(fs::read(p.out("app.exe.minisig")).unwrap(), old);
+
+    // A refused step fails the flow before anything changes.
+    let before = fs::read(p.app()).unwrap();
+    let out = p.run(&["sign", "-p", "release,updates-refuse", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("app.exe (Minisign, app.exe.minisig)"),
+        "{}",
+        stderr(&out)
+    );
+    let out = p.run(&["sign", "-p", "release-refuse,updates", "app.exe"], &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("already signed: app.exe (Authenticode)"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(fs::read(p.app()).unwrap(), before);
+    assert_eq!(fs::read(p.out("app.exe.minisig")).unwrap(), old);
+    assert_eq!(p.out_entries(), ["app.exe", "app.exe.minisig"]);
+}
+
+#[test]
+fn the_if_signed_flag() {
+    // It replaces the profile's setting.
+    let p = Project::new("ifs-flag", IF_SIGNED_PROFILES);
+    p.sign_with_key("app.exe");
+    let out = p.run(&["sign", "-p", "release-refuse", "app.exe"], &[]);
+    assert!(!out.status.success());
+    let out = p.run(
+        &[
+            "-v",
+            "sign",
+            "-p",
+            "release-refuse",
+            "--if-signed",
+            "skip",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("left app.exe alone"),
+        "{}",
+        stderr(&out)
+    );
+    let out = p.run(
+        &[
+            "-v",
+            "sign",
+            "-p",
+            "release-skip",
+            "--if-signed",
+            "replace",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("signed app.exe (no timestamp)"),
+        "{}",
+        stderr(&out)
+    );
+    // In a flow, for every step.
+    fs::write(p.out("app.exe.minisig"), "old").unwrap();
+    let out = p.run(
+        &[
+            "sign",
+            "-p",
+            "release,updates",
+            "--if-signed",
+            "refuse",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("app.exe (Authenticode), app.exe (Minisign, app.exe.minisig)"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Without the setting or the flag, a signed file is signed again.
+    let out = p.run(&["-v", "sign", "-p", "release", "app.exe"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("signed app.exe (no timestamp)"),
+        "{}",
+        stderr(&out)
+    );
+
+    // With --key. Skipping, the key isn't even opened: this one needs a
+    // password nobody gives.
+    let key = p.key("leaf-aes.key");
+    let chain = p.key("chain.pem");
+    let with_key = |mode: &'static str| {
+        p.run(
+            &[
+                "-v",
+                "sign",
+                "--if-signed",
+                mode,
+                "--no-timestamp",
+                "--key",
+                &key,
+                "--cert",
+                &chain,
+                "app.exe",
+            ],
+            &[],
+        )
+    };
+    let out = with_key("skip");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("left app.exe alone"),
+        "{}",
+        stderr(&out)
+    );
+    let out = with_key("refuse");
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("already signed: app.exe (Authenticode)"),
+        "{}",
+        stderr(&out)
+    );
+    let out = with_key("replace");
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("give its password"),
+        "{}",
+        stderr(&out)
+    );
+
+    // `append` and unknown words.
+    for (mode, expected) in [
+        (
+            "append",
+            "adding a signature beside an existing one (\"append\") isn't supported yet; use \
+             \"replace\" (the default), \"refuse\" or \"skip\"",
+        ),
+        (
+            "sometimes",
+            "unknown mode \"sometimes\"; use \"replace\" (the default), \"refuse\" or \"skip\"",
+        ),
+    ] {
+        let out = p.run(
+            &["sign", "-p", "release", "--if-signed", mode, "app.exe"],
+            &[],
+        );
+        assert!(!out.status.success(), "{mode}");
+        assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn output_with_authenticode_skip_is_refused_up_front() {
+    let expected = "-o can't be used when the Authenticode step skips files that are already \
+                    signed";
+    // From the flag, and from the profile; nothing is looked at or opened.
+    let p = Project::new("ifs-o", &unopenable("refuse"));
+    let out = p.run(
+        &["sign", "--if-signed", "skip", "-o", "out.exe", "app.exe"],
+        &[("CI", "true")],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+    assert_nothing_opened(&stderr(&out));
+    let p = Project::new("ifs-o2", &unopenable("skip"));
+    let out = p.run(&["sign", "-o", "out.exe", "app.exe"], &[("CI", "true")]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+    assert_nothing_opened(&stderr(&out));
+    assert_eq!(p.out_entries(), ["app.exe"]);
+
+    // In a flow too; a Minisign step that skips is fine with -o.
+    let p = Project::new("ifs-o3", IF_SIGNED_PROFILES);
+    let out = p.run(
+        &[
+            "sign",
+            "-p",
+            "release-skip,updates",
+            "-o",
+            "out.exe",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+    let out = p.run(
+        &[
+            "sign",
+            "-p",
+            "release,updates-skip",
+            "-o",
+            "out.exe",
+            "app.exe",
+        ],
+        &[],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    p.minisign_verify("out.exe", &p.out("out.exe.minisig"), "minisign-nopw.pub");
+    assert!(p.app_unchanged());
+}

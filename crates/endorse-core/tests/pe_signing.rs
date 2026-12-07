@@ -420,3 +420,46 @@ fn a_staged_file_changes_nothing_until_committed() {
     assert_eq!(fs::read(dir.path("again.exe")).unwrap(), finished);
     assert_eq!(dir.entries(), ["again.exe", "app.exe", "signed.exe"]);
 }
+
+#[test]
+fn is_signed_sees_a_certificate_table() {
+    let dir = Scratch::new("is-signed-pe");
+    for name in ["tiny-x86_64.exe", "tiny-i686.exe"] {
+        let src = fixture(name);
+        assert!(!endorse_core::is_signed(&src).unwrap(), "{name}");
+        assert!(!pe::is_signed(&src).unwrap(), "{name}");
+        let out = dir.path(name);
+        pe::sign_file::<RustCrypto>(
+            &src,
+            &out,
+            DigestAlgorithm::Sha256,
+            &test_key(),
+            &SignOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert!(endorse_core::is_signed(&out).unwrap(), "{name}");
+        assert!(pe::is_signed(&out).unwrap(), "{name}");
+    }
+
+    // Presence is all that counts: a signature that no longer matches the
+    // file is still one.
+    let broken = dir.path("tiny-x86_64.exe");
+    let (table, _) = pe::read_layout(&mut File::open(&broken).unwrap())
+        .unwrap()
+        .cert_table
+        .unwrap();
+    let mut bytes = fs::read(&broken).unwrap();
+    bytes[table as usize - 1] ^= 0xff;
+    fs::write(&broken, bytes).unwrap();
+    assert!(endorse_core::is_signed(&broken).unwrap());
+
+    // Neither a PE file nor an MSI.
+    let err = endorse_core::is_signed(&fixture("leaf.pem")).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    assert!(
+        err.to_string()
+            .contains("not a PE file (EXE, DLL, ...) or an MSI"),
+        "{err}"
+    );
+}

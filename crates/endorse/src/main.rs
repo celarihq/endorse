@@ -10,8 +10,8 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use endorse_config::{
-    AzureLogin, CodeSource, Config, Environment, Format, Profile, Provider, Resolved, SessionMode,
-    TimestampSettings, TokenChoice, UserConfig, process_var,
+    AzureLogin, CodeSource, Config, Environment, Format, IfSigned, Profile, Provider, Resolved,
+    SessionMode, TimestampSettings, TokenChoice, UserConfig, process_var,
 };
 use endorse_core::DigestAlgorithm;
 use endorse_core::KeySource;
@@ -106,6 +106,13 @@ struct SignArgs {
     /// minisign secret key. Replaces the profile's `format`.
     #[arg(long, value_name = "FORMAT", value_parser = parse_format)]
     format: Option<Format>,
+
+    /// What to do with a file that already has a signature of a step's
+    /// kind: replace it (the default), refuse (fail before anything is
+    /// signed) or skip (leave that file alone for that step). Replaces
+    /// every profile's `if_signed`.
+    #[arg(long, value_name = "MODE", value_parser = parse_if_signed)]
+    if_signed: Option<IfSigned>,
 
     /// Key file, instead of a profile: PEM (PKCS#8, PKCS#1 or SEC1, maybe
     /// encrypted), PFX/PKCS#12, or a minisign secret key.
@@ -221,6 +228,10 @@ fn parse_digest(s: &str) -> Result<DigestAlgorithm, String> {
 fn parse_format(s: &str) -> Result<Format, String> {
     Format::from_name(s)
         .ok_or_else(|| format!("unknown format {s:?}; use authenticode or minisign"))
+}
+
+fn parse_if_signed(s: &str) -> Result<IfSigned, String> {
+    IfSigned::parse(s)
 }
 
 fn parse_input(s: &str) -> Result<(String, String), String> {
@@ -740,79 +751,33 @@ fn read_public_key(path: &Path) -> Result<minisign::PublicKey, String> {
     minisign::PublicKey::from_text(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn plan_signing(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
-    if let Some(key_path) = &args.key {
-        if !cli.profile.is_empty() {
-            return Err("--key and --profile can't be used together".into());
-        }
-        let format = args.format.unwrap_or_default();
-        refuse_flags(args, &[format])?;
-        let password = args
-            .password_env
-            .as_deref()
-            .or(Some("ENDORSE_KEY_PASSWORD"))
-            .and_then(process_var)
-            .map(Zeroizing::new);
-        let loaded = load_key_file(
-            key_path,
-            args.cert.as_deref(),
-            password.as_deref().map(|p| p.as_str()),
-        )?;
-        return match (format, loaded) {
-            (Format::Minisign, LoadedKey::Minisign(key)) => {
-                let public = match &args.public_key {
-                    Some(path) => read_public_key(path)?,
-                    None => key.public(),
-                };
-                check_minisign_key(&key, &public, Some(key_path))?;
-                Ok(Plan {
-                    authenticode: None,
-                    minisign: Some(MinisignPlan {
-                        key: Box::new(key),
-                        public,
-                        options: minisign::SignOptions {
-                            trusted_comment: args.trusted_comment.clone(),
-                            untrusted_comment: None,
-                        },
-                    }),
-                })
-            }
-            (Format::Minisign, LoadedKey::File(_)) => Err(not_a_minisign_key(key_path)),
-            (Format::Authenticode, LoadedKey::Minisign(_)) => Err(format!(
-                "{} is a minisign secret key, which makes Minisign signatures; add --format minisign",
-                key_path.display()
-            )),
-            (Format::Authenticode, LoadedKey::File(key)) => {
-                let key: Box<dyn KeySource> = Box::new(key);
-                check_signing_certificate(key.as_ref(), Some(key_path))?;
-                Ok(Plan {
-                    authenticode: Some(authenticode_plan(cli, args, key, None)),
-                    minisign: None,
-                })
-            }
-        };
-    }
-    plan_profiles(cli, args)
+/// One step of a run, chosen before anything is resolved or opened.
+struct Step<'c> {
+    format: Format,
+    /// The profile it comes from; `None` with --key.
+    profile: Option<Profile<'c>>,
+    /// What it does with a file that already has its kind of signature.
+    if_signed: IfSigned,
 }
 
-/// The plan for the run's profiles, one or several, applied in order. Each
-/// stage is done for every profile before the next begins, so nothing is
-/// opened for one profile that another could have refused first: the
-/// order is checked, then every input is resolved, then the keys are
-/// opened, then checked, all before any file is read.
-fn plan_profiles(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
-    let names = profile_names(cli)?;
-    if names.len() > 1 && args.format.is_some() {
-        return Err(
-            "--format can't be used with several profiles; each signs in the format its profile \
-             sets"
-                .into(),
-        );
-    }
-    let config = load_config(cli)?.ok_or(
-        "nothing to sign with: pass --key, or add an endorse.toml with a profile (see the README)",
-    )?;
-    let profiles: Vec<Profile<'_>> = if names.is_empty() {
+/// The run's steps in order: the --key step, or one per profile (with
+/// `config`). The order and the flags are checked here; nothing is
+/// resolved or opened.
+fn select_steps<'c>(
+    args: &SignArgs,
+    config: Option<&'c Config>,
+    names: &[String],
+) -> Result<Vec<Step<'c>>, String> {
+    let Some(config) = config else {
+        let format = args.format.unwrap_or_default();
+        refuse_flags(args, &[format])?;
+        return Ok(vec![Step {
+            format,
+            profile: None,
+            if_signed: args.if_signed.unwrap_or_default(),
+        }]);
+    };
+    let profiles: Vec<Profile<'c>> = if names.is_empty() {
         vec![config.profile(None).map_err(|e| e.to_string())?]
     } else {
         names
@@ -825,13 +790,219 @@ fn plan_profiles(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
         ([_], Some(format)) => vec![format],
         _ => profiles.iter().map(Profile::format).collect(),
     };
-    let steps: Vec<(&str, Format)> = profiles
+    let flow: Vec<(&str, Format)> = profiles
         .iter()
         .map(Profile::name)
         .zip(formats.iter().copied())
         .collect();
-    endorse_config::check_flow(&steps).map_err(|e| e.to_string())?;
+    endorse_config::check_flow(&flow).map_err(|e| e.to_string())?;
     refuse_flags(args, &formats)?;
+    Ok(profiles
+        .into_iter()
+        .zip(formats)
+        .map(|(profile, format)| Step {
+            format,
+            // --if-signed replaces every profile's own.
+            if_signed: args.if_signed.unwrap_or_else(|| profile.if_signed()),
+            profile: Some(profile),
+        })
+        .collect())
+}
+
+/// What the steps do with one file: sign it, or leave it alone. `false`
+/// too for a step the run doesn't have.
+#[derive(Debug, Clone, Copy, Default)]
+struct ToDo {
+    authenticode: bool,
+    minisign: bool,
+}
+
+impl ToDo {
+    fn signs(self, format: Format) -> bool {
+        match format {
+            Format::Authenticode => self.authenticode,
+            Format::Minisign => self.minisign,
+        }
+    }
+}
+
+/// The file a run leaves signed: the input, or -o when the run has an
+/// Authenticode step.
+fn artifact<'a>(args: &'a SignArgs, authenticode_in_run: bool, file: &'a Path) -> &'a Path {
+    match (authenticode_in_run, &args.output) {
+        (true, Some(output)) => output,
+        _ => file,
+    }
+}
+
+/// Where the Minisign step writes `file`'s signature: -o in a run with no
+/// Authenticode step, else FILE.minisig beside the signed file.
+fn minisign_output(args: &SignArgs, authenticode_in_run: bool, file: &Path) -> PathBuf {
+    match (authenticode_in_run, &args.output) {
+        (false, Some(output)) => output.clone(),
+        _ => minisig_path(artifact(args, authenticode_in_run, file)),
+    }
+}
+
+/// The signature of `format` that `file` already has, described for
+/// messages, or `None`. Only presence counts: a signature isn't checked.
+fn existing_signature(
+    args: &SignArgs,
+    format: Format,
+    authenticode_in_run: bool,
+    file: &Path,
+) -> Result<Option<String>, String> {
+    match format {
+        Format::Authenticode => endorse_core::is_signed(file)
+            .map(|signed| signed.then(|| "Authenticode".to_string()))
+            .map_err(|e| format!("{}: {e}", file.display())),
+        Format::Minisign => {
+            let signature = minisign_output(args, authenticode_in_run, file);
+            Ok(signature
+                .exists()
+                .then(|| format!("Minisign, {}", signature.display())))
+        }
+    }
+}
+
+/// Decides what every step does with every file, before any input is
+/// resolved, agent started or key opened. A step whose mode is `replace`
+/// signs without looking. Files a step refuses fail the run here, all named
+/// in one error, so nothing is signed; files it skips are reported with -v.
+fn decide(cli: &Cli, args: &SignArgs, steps: &[Step<'_>]) -> Result<Vec<ToDo>, String> {
+    let authenticode_in_run = steps.iter().any(|s| s.format == Format::Authenticode);
+    let mut todo = Vec::with_capacity(args.files.len());
+    let mut refused = Vec::new();
+    let mut skipped = Vec::new();
+    for file in &args.files {
+        let mut work = ToDo::default();
+        for step in steps {
+            let sign = match step.if_signed {
+                IfSigned::Replace => true,
+                mode => match existing_signature(args, step.format, authenticode_in_run, file)? {
+                    None => true,
+                    Some(what) => {
+                        let found = (file.display().to_string(), what);
+                        match mode {
+                            IfSigned::Refuse => refused.push(found),
+                            _ => skipped.push(found),
+                        }
+                        false
+                    }
+                },
+            };
+            match step.format {
+                Format::Authenticode => work.authenticode = sign,
+                Format::Minisign => work.minisign = sign,
+            }
+        }
+        todo.push(work);
+    }
+    if !refused.is_empty() {
+        let refused: Vec<String> = refused
+            .iter()
+            .map(|(file, what)| format!("{file} ({what})"))
+            .collect();
+        return Err(format!(
+            "nothing was signed, because this run refuses files that are already signed: {}",
+            refused.join(", ")
+        ));
+    }
+    if cli.verbose {
+        for (file, what) in &skipped {
+            eprintln!("left {file} alone: already signed ({what})");
+        }
+    }
+    Ok(todo)
+}
+
+/// The keys and settings for the steps that have something to do.
+fn plan_signing(
+    cli: &Cli,
+    args: &SignArgs,
+    config: Option<&Config>,
+    steps: &[Step<'_>],
+) -> Result<Plan, String> {
+    match config {
+        Some(config) => plan_profiles(cli, args, config, steps),
+        None => plan_key(
+            cli,
+            args,
+            steps.first().map(|s| s.format).unwrap_or_default(),
+        ),
+    }
+}
+
+/// The plan for --key: one step, in `format`.
+fn plan_key(cli: &Cli, args: &SignArgs, format: Format) -> Result<Plan, String> {
+    let key_path = args
+        .key
+        .as_ref()
+        .ok_or("checked: a run without a profile has --key")?;
+    let password = args
+        .password_env
+        .as_deref()
+        .or(Some("ENDORSE_KEY_PASSWORD"))
+        .and_then(process_var)
+        .map(Zeroizing::new);
+    let loaded = load_key_file(
+        key_path,
+        args.cert.as_deref(),
+        password.as_deref().map(|p| p.as_str()),
+    )?;
+    match (format, loaded) {
+        (Format::Minisign, LoadedKey::Minisign(key)) => {
+            let public = match &args.public_key {
+                Some(path) => read_public_key(path)?,
+                None => key.public(),
+            };
+            check_minisign_key(&key, &public, Some(key_path))?;
+            Ok(Plan {
+                authenticode: None,
+                minisign: Some(MinisignPlan {
+                    key: Box::new(key),
+                    public,
+                    options: minisign::SignOptions {
+                        trusted_comment: args.trusted_comment.clone(),
+                        untrusted_comment: None,
+                    },
+                }),
+            })
+        }
+        (Format::Minisign, LoadedKey::File(_)) => Err(not_a_minisign_key(key_path)),
+        (Format::Authenticode, LoadedKey::Minisign(_)) => Err(format!(
+            "{} is a minisign secret key, which makes Minisign signatures; add --format minisign",
+            key_path.display()
+        )),
+        (Format::Authenticode, LoadedKey::File(key)) => {
+            let key: Box<dyn KeySource> = Box::new(key);
+            check_signing_certificate(key.as_ref(), Some(key_path))?;
+            Ok(Plan {
+                authenticode: Some(authenticode_plan(cli, args, key, None)),
+                minisign: None,
+            })
+        }
+    }
+}
+
+/// The plan for the run's profiles, one or several, applied in order: the
+/// steps [`select_steps`] chose (and checked), less those [`decide`] found
+/// nothing to do for. Each stage is done for every profile before the next
+/// begins, so nothing is opened for one profile that another could have
+/// refused first: every input is resolved, then the keys are opened, then
+/// checked, all before any file is signed.
+fn plan_profiles(
+    cli: &Cli,
+    args: &SignArgs,
+    config: &Config,
+    steps: &[Step<'_>],
+) -> Result<Plan, String> {
+    let profiles: Vec<&Profile<'_>> = steps
+        .iter()
+        .map(|s| s.profile.as_ref())
+        .collect::<Option<_>>()
+        .ok_or("checked: a run with profiles has one for every step")?;
+    let formats: Vec<Format> = steps.iter().map(|s| s.format).collect();
 
     // An --input goes to every profile that has an input of that name.
     let overrides: BTreeMap<String, String> = args.input.iter().cloned().collect();
@@ -886,12 +1057,12 @@ fn plan_profiles(cli: &Cli, args: &SignArgs) -> Result<Plan, String> {
     {
         match format {
             Format::Authenticode => {
-                let key = open_authenticode_key(&config, profile, r, &env, cli.verbose)?;
+                let key = open_authenticode_key(config, profile, r, &env, cli.verbose)?;
                 authenticode = Some((key, r));
             }
             Format::Minisign => {
                 let (key, public) =
-                    open_minisign_key(&config, profile, r, public, &env, cli.verbose)?;
+                    open_minisign_key(config, profile, r, public, &env, cli.verbose)?;
                 minisign = Some((key, public, r));
             }
         }
@@ -1071,9 +1242,63 @@ fn complete_chain(key: Box<dyn KeySource>, verbose: bool) -> Box<dyn KeySource> 
     }
 }
 
+/// Signs every file. First, with nothing resolved or opened: the steps are
+/// chosen and checked ([`select_steps`]), then what each does with each
+/// file is decided ([`decide`]), which may refuse the run. A step with
+/// nothing to do is dropped, so its inputs aren't resolved and its key
+/// isn't opened; with no step left, the run is done. Then the keys are
+/// opened ([`plan_signing`]), the timestamp servers checked, and each file
+/// signed as decided.
 fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
     check_output(args.output.as_ref(), &args.files)?;
-    let plan = plan_signing(cli, args)?;
+    let (config, names) = match &args.key {
+        Some(_) => {
+            if !cli.profile.is_empty() {
+                return Err("--key and --profile can't be used together".into());
+            }
+            (None, Vec::new())
+        }
+        None => {
+            let names = profile_names(cli)?;
+            if names.len() > 1 && args.format.is_some() {
+                return Err(
+                    "--format can't be used with several profiles; each signs in the format its \
+                     profile sets"
+                        .into(),
+                );
+            }
+            let config = load_config(cli)?.ok_or(
+                "nothing to sign with: pass --key, or add an endorse.toml with a profile (see the \
+                 README)",
+            )?;
+            (Some(config), names)
+        }
+    };
+    let steps = select_steps(args, config.as_ref(), &names)?;
+    let authenticode_in_run = steps.iter().any(|s| s.format == Format::Authenticode);
+    if args.output.is_some()
+        && steps
+            .iter()
+            .any(|s| s.format == Format::Authenticode && s.if_signed == IfSigned::Skip)
+    {
+        return Err(
+            "-o can't be used when the Authenticode step skips files that are already signed \
+             (if_signed = \"skip\"): a skipped file would leave nothing at the output"
+                .into(),
+        );
+    }
+    let todo = decide(cli, args, &steps)?;
+    let steps: Vec<Step<'_>> = steps
+        .into_iter()
+        .filter(|s| todo.iter().any(|t| t.signs(s.format)))
+        .collect();
+    if steps.is_empty() {
+        if cli.verbose {
+            eprintln!("nothing to sign: every file is already signed");
+        }
+        return Ok(());
+    }
+    let plan = plan_signing(cli, args, config.as_ref(), &steps)?;
     let tsa = plan
         .authenticode
         .as_ref()
@@ -1094,31 +1319,42 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
         }
     }
     let timestamper = tsa.as_ref().map(|(_, t)| t as &dyn Timestamper);
-    for file in &args.files {
-        sign_one(cli, args, &plan, timestamper, file)?;
+    for (file, todo) in args.files.iter().zip(&todo) {
+        sign_one(
+            cli,
+            args,
+            &plan,
+            timestamper,
+            file,
+            *todo,
+            authenticode_in_run,
+        )?;
     }
     Ok(())
 }
 
-/// Signs one file with every step of the plan. Each step's result waits
-/// beside its destination until all of them have been made and checked;
-/// only then is the signed file put in place, then its `.minisig`. A
-/// failure before that leaves everything as it was.
+/// Signs one file with the steps of the plan that `todo` says sign it.
+/// Each step's result waits beside its destination until all of them have
+/// been made and checked; only then is the signed file put in place, then
+/// its `.minisig`. A failure before that leaves everything as it was.
+/// `authenticode_in_run` says whether the run has an Authenticode step,
+/// even one with nothing to do here: with -o, it decides where things go.
 fn sign_one(
     cli: &Cli,
     args: &SignArgs,
     plan: &Plan,
     timestamper: Option<&dyn Timestamper>,
     file: &Path,
+    todo: ToDo,
+    authenticode_in_run: bool,
 ) -> Result<(), String> {
     let failed = |e: endorse_core::Error| format!("{}: {e}", file.display());
     // The signed file: replacing the input, or at -o. A Minisign signature
     // signs its final bytes and goes beside it.
-    let artifact = match (&plan.authenticode, &args.output) {
-        (Some(_), Some(output)) => output.as_path(),
-        _ => file,
-    };
-    let signed = match &plan.authenticode {
+    let artifact = artifact(args, authenticode_in_run, file);
+    let authenticode = plan.authenticode.as_ref().filter(|_| todo.authenticode);
+    let minisign = plan.minisign.as_ref().filter(|_| todo.minisign);
+    let signed = match authenticode {
         Some(a) => Some(
             endorse_core::stage_file::<RustCrypto>(
                 file,
@@ -1132,12 +1368,9 @@ fn sign_one(
         ),
         None => None,
     };
-    let signature = match &plan.minisign {
+    let signature = match minisign {
         Some(m) => {
-            let output = match (&plan.authenticode, &args.output) {
-                (None, Some(output)) => output.clone(),
-                _ => minisig_path(artifact),
-            };
+            let output = minisign_output(args, authenticode_in_run, file);
             // The bytes Authenticode has staged, if it ran; they're signed
             // under the name they'll have.
             let bytes = signed.as_ref().map_or(file, |(staged, _)| staged.path());
@@ -1158,7 +1391,9 @@ fn sign_one(
     if let Some((staged, report)) = signed {
         // Found out before the rename, while both versions exist: signing
         // again with the same key and no timestamp gives the same bytes,
-        // and a `.minisig` beside them then still matches.
+        // and a `.minisig` beside them then still matches. A Minisign step
+        // that skipped this file (its `.minisig` was there) makes no new
+        // signature, so it's checked the same way.
         let stale = signature.is_none()
             && minisig_path(artifact).exists()
             && !same_bytes(staged.path(), artifact);
@@ -1176,7 +1411,7 @@ fn sign_one(
     if let Some((staged, key_id)) = signature {
         let output = staged.destination().to_path_buf();
         staged.commit().map_err(|e| {
-            if plan.authenticode.is_some() {
+            if authenticode.is_some() {
                 format!(
                     "{} is signed, but its Minisign signature wasn't written ({e}); run the same \
                      command again to sign it again and write both",

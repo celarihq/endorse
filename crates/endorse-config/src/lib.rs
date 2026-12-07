@@ -596,11 +596,65 @@ impl fmt::Display for Format {
     }
 }
 
+/// What a step does with a file that already has a signature of its
+/// format (`if_signed`). Only presence counts: whether that signature is
+/// valid, or whose it is, isn't checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IfSigned {
+    /// Sign it anyway, replacing the signature (the default).
+    #[default]
+    Replace,
+    /// Fail the run before anything is signed.
+    Refuse,
+    /// Leave it alone for this step and carry on.
+    Skip,
+}
+
+const REPLACE: &str = "replace";
+const REFUSE: &str = "refuse";
+const SKIP: &str = "skip";
+/// Known, but not supported yet.
+const APPEND: &str = "append";
+
+impl IfSigned {
+    /// Parses `replace`, `refuse` or `skip`. The error says what to use
+    /// instead, and that `append` isn't supported yet.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        let use_one = format!("use \"{REPLACE}\" (the default), \"{REFUSE}\" or \"{SKIP}\"");
+        match name {
+            REPLACE => Ok(Self::Replace),
+            REFUSE => Ok(Self::Refuse),
+            SKIP => Ok(Self::Skip),
+            APPEND => Err(format!(
+                "adding a signature beside an existing one (\"{APPEND}\") isn't supported yet; \
+                 {use_one}"
+            )),
+            other => Err(format!("unknown mode \"{other}\"; {use_one}")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Replace => REPLACE,
+            Self::Refuse => REFUSE,
+            Self::Skip => SKIP,
+        }
+    }
+}
+
+impl fmt::Display for IfSigned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// A profile with every value resolved.
 #[derive(Debug)]
 pub struct Resolved {
     pub name: String,
     pub format: Format,
+    /// What to do with a file already signed in `format`.
+    pub if_signed: IfSigned,
     pub provider: Provider,
     pub digest: Option<DigestAlgorithm>,
     pub description: Option<String>,
@@ -867,6 +921,9 @@ impl<'a> Profile<'a> {
                 ))
             })?,
         };
+        if let Some(name) = m.if_signed.as_deref() {
+            IfSigned::parse(name).map_err(|e| self.error(format!("`if_signed`: {e}")))?;
+        }
         if format == Format::Minisign && provider != "file" {
             return Err(self.error(format!(
                 "`format = \"{MINISIGN}\"` works only with the file provider for now (a minisign \
@@ -1053,6 +1110,16 @@ impl<'a> Profile<'a> {
             .unwrap_or_default()
     }
 
+    /// What the profile does with a file that already has a signature of its
+    /// format (checked when loaded).
+    pub fn if_signed(&self) -> IfSigned {
+        self.model
+            .if_signed
+            .as_deref()
+            .and_then(|name| IfSigned::parse(name).ok())
+            .unwrap_or_default()
+    }
+
     /// Whether the profile's key is held by an agent (`session = "agent"`).
     pub fn uses_agent(&self) -> bool {
         session_of(self.model) == "agent"
@@ -1231,6 +1298,7 @@ impl<'a> Profile<'a> {
         Ok(Resolved {
             name: self.name.to_string(),
             format: self.format(),
+            if_signed: self.if_signed(),
             provider,
             digest: m.digest.as_deref().and_then(DigestAlgorithm::from_name),
             description: text("description", &m.description)?,

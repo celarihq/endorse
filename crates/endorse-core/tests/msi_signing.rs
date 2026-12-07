@@ -234,6 +234,19 @@ fn timestamp_later() {
 }
 
 #[test]
+fn is_signed_sees_the_signature_stream() {
+    let dir = Scratch::new("msi-is-signed");
+    assert!(!endorse_core::is_signed(&fixture("test.msi")).unwrap());
+    assert!(!msi::is_signed(&fixture("test.msi")).unwrap());
+    let out = signed_copy(&dir);
+    assert!(endorse_core::is_signed(&out).unwrap());
+    assert!(msi::is_signed(&out).unwrap());
+    // Presence is all that counts, even when the file changed since.
+    tamper_content(&out);
+    assert!(endorse_core::is_signed(&out).unwrap());
+}
+
+#[test]
 fn signed_with_a_timestamp() {
     let dir = Scratch::new("msi-signts");
     let out = dir.path("signed.msi");

@@ -1246,6 +1246,84 @@ fn a_user_file_can_switch_a_profile_to_minisign_settings() {
 }
 
 #[test]
+fn if_signed_modes_parse_and_resolve() {
+    // The default is to replace, as signing always did.
+    let cfg = config(SAMPLE).unwrap();
+    assert_eq!(
+        cfg.profile(Some("dev")).unwrap().if_signed(),
+        IfSigned::Replace
+    );
+    let r = resolve_plain(&cfg, "dev", &[("DEV_KEY", "k.pem")]).unwrap();
+    assert_eq!(r.if_signed, IfSigned::Replace);
+
+    for (name, mode) in [
+        ("replace", IfSigned::Replace),
+        ("refuse", IfSigned::Refuse),
+        ("skip", IfSigned::Skip),
+    ] {
+        assert_eq!(IfSigned::parse(name), Ok(mode));
+        assert_eq!(mode.name(), name);
+        // Both formats take it.
+        for profile in [
+            format!("[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nif_signed = \"{name}\"\n"),
+            format!(
+                "[profiles.p]\nformat = \"minisign\"\nprovider = \"file\"\nkey = \"k\"\n\
+                 if_signed = \"{name}\"\n"
+            ),
+        ] {
+            let cfg = config(&profile).unwrap();
+            assert_eq!(cfg.profile(None).unwrap().if_signed(), mode, "{profile}");
+            let r = resolve_plain(&cfg, "p", &[]).unwrap();
+            assert_eq!(r.if_signed, mode, "{profile}");
+        }
+    }
+}
+
+#[test]
+fn if_signed_mistakes() {
+    let base = "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n";
+    let cases = [
+        (
+            "append",
+            "profile \"p\": `if_signed`: adding a signature beside an existing one (\"append\") \
+             isn't supported yet; use \"replace\" (the default), \"refuse\" or \"skip\"",
+        ),
+        (
+            "overwrite",
+            "profile \"p\": `if_signed`: unknown mode \"overwrite\"; use \"replace\" (the \
+             default), \"refuse\" or \"skip\"",
+        ),
+    ];
+    for (name, expected) in cases {
+        let err = config(&format!("{base}if_signed = \"{name}\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+        // The same for a Minisign profile.
+        let err = config(&format!(
+            "{base}format = \"minisign\"\nif_signed = \"{name}\"\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    }
+    assert!(IfSigned::parse("Skip").is_err(), "names are lower case");
+}
+
+#[test]
+fn a_user_file_can_set_if_signed() {
+    let project = "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nif_signed = \"refuse\"\n";
+    let cfg = with_user(project, "[profiles.p]\nif_signed = \"skip\"\n").unwrap();
+    assert_eq!(cfg.profile(None).unwrap().if_signed(), IfSigned::Skip);
+    let err = with_user(project, "[profiles.p]\nif_signed = \"append\"\n").unwrap_err();
+    assert!(
+        err.to_string().contains("with settings from")
+            && err.to_string().contains("(\"append\") isn't supported yet"),
+        "{err}"
+    );
+}
+
+#[test]
 fn formats_say_what_their_signatures_do_to_the_file() {
     assert!(Format::Authenticode.changes_file());
     assert!(!Format::Authenticode.covers_whole_file());

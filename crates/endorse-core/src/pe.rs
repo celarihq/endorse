@@ -126,6 +126,14 @@ pub fn read_layout(file: &mut File) -> Result<Layout, Error> {
     })
 }
 
+/// Whether the PE file at `path` has a certificate table, valid or not.
+/// Only the headers are read.
+pub fn is_signed(path: &Path) -> Result<bool, Error> {
+    let mut file =
+        File::open(path).map_err(|e| Error::io(format!("opening {}", path.display()), e))?;
+    Ok(read_layout(&mut file)?.cert_table.is_some())
+}
+
 fn read_up_to(file: &mut File, buf: &mut [u8]) -> Result<usize, Error> {
     let mut n = 0;
     while n < buf.len() {

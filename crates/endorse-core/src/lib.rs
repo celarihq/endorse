@@ -82,6 +82,19 @@ impl FileFormat {
     }
 }
 
+/// Whether `path` already has an Authenticode signature: a certificate
+/// table in a PE file, or the signature stream in an MSI. Only presence is
+/// checked; the signature may be invalid, or anyone's. Reads the headers
+/// (PE) or the directory (MSI), not the content. A file that is neither is
+/// an error. See [`pe::is_signed`] and [`msi::is_signed`].
+pub fn is_signed(path: &Path) -> Result<bool, Error> {
+    match FileFormat::detect(path)? {
+        FileFormat::Pe => pe::is_signed(path),
+        #[cfg(feature = "msi")]
+        FileFormat::Msi => msi::is_signed(path),
+    }
+}
+
 /// Signs `input` in whichever format it is, writing to `output` (which may
 /// be the same path). See [`pe::sign_file`] and [`msi::sign_file`].
 pub fn sign_file<B: backend::CryptoBackend>(

@@ -16,7 +16,7 @@ ENDORSE_KEY_PASSWORD=... endorse sign --key signer.pfx --digest sha384 -o signed
 - PFX files: modern (AES) or legacy (3DES, RC2).
 - A key's password (PFX or encrypted PEM) comes from `ENDORSE_KEY_PASSWORD`, or the variable `--password-env` names.
 - `--description` and `--url` set what Windows shows for the program, as signtool's `/d` and `/du` do.
-- Files are signed in place unless `-o` is given. An existing signature is replaced.
+- Files are signed in place unless `-o` is given. What happens to a file that's already signed is up to `--if-signed` ([below](#files-that-are-already-signed)); by default its signature is replaced.
 - The format comes from the file's content, not its name, so one command can sign a mix: `endorse sign Setup.exe Setup.msi`.
 - Signatures are timestamped. Without `--timestamp-url` the servers are Certum's, DigiCert's and Sectigo's, tried in that order; with it (repeatable), only those named. `--timestamp-digest` picks the request's digest (signtool's `/td`); `--no-timestamp` leaves the timestamp out.
 - Missing intermediates are fetched (below); `--no-aia` turns that off.
@@ -76,6 +76,26 @@ With `session = "agent"` (below) the password is given once: the agent decrypts 
 
 Before anything is written, both signatures in the file (over the hash, and over the signature and trusted comment) are checked against the public key, so a signer that returns the wrong key's signature fails here. The signature file is written beside its target and renamed into place. Key files are read in both forms minisign writes, encrypted (scrypt, as minisign sets it) or not; settings in a key file that ask scrypt for more memory or time than minisign's own are refused.
 
+## Files that are already signed
+
+`--if-signed`, or `if_signed` in a profile, says what to do with a file that already has a signature of the kind being made:
+
+- `replace` (the default): sign it anyway. An Authenticode signature in the file is replaced; an existing `.minisig` is overwritten.
+- `refuse`: fail.
+- `skip`: leave that file alone and carry on. The run still succeeds; `-v` names each file left alone.
+
+```sh
+endorse sign --if-signed skip dist/*.exe dist/*.dll
+```
+
+"Already signed" means a signature is there, nothing more. For Authenticode, that's a PE file with a certificate table, or an MSI with a `DigitalSignature` stream. For Minisign, it's the signature file the run would write (`FILE.minisig`, or the `-o` file) already existing. endorse doesn't check whether that signature is valid, matches the file, or whose it is.
+
+Every file is looked at before any input is asked for, agent started or key opened. With `refuse`, one signed file stops the whole run: the error names every signed file, and nothing is signed. With `skip`, a key that has nothing to sign isn't opened at all, so a run over files that are all signed asks for no PIN, password or login.
+
+`-o` can't be used with `skip` for Authenticode: the signed copy at `-o` is the point of the run, and a skipped file would leave nothing there. A Minisign-only run with `-o` and `skip` is fine; if the `-o` file exists, there's nothing to do.
+
+`append`, adding a signature beside an existing one, isn't supported yet.
+
 ## Profiles
 
 A project can keep its signing setup in an `endorse.toml`, committed with the code. It never holds secrets: values come from environment variables or, at a terminal, a prompt.
@@ -88,6 +108,7 @@ provider = "file"
 key = "keys/signer.pfx"              # relative to this file
 password = "${input.pfx_password}"
 description = "My App"
+if_signed = "skip"                   # or "refuse"; default "replace" (see above)
 
 [profiles.release.inputs.pfx_password]
 env = "SIGN_PFX_PASSWORD"            # checked first
@@ -112,6 +133,7 @@ endorse sign -p dev app.exe       # another profile
 - Prompts happen only when standard input is a terminal and `CI` isn't set, so a CI job fails at once, naming the variable to set, instead of waiting. Every input is resolved before the key is used, and all missing ones are reported together.
 - Unknown settings are errors with their line number, so a typo can't be silently ignored.
 - Flags override the profile for one run. `--key` still works without any `endorse.toml`.
+- `if_signed` ([above](#files-that-are-already-signed)) works for both formats. An unknown value, or `append`, is an error when the file is read.
 - `endorse timestamp` uses a profile's timestamp settings without needing its key inputs.
 
 Settings that belong to one machine go in your own file, outside the project: `%APPDATA%\endorse\config.toml` on Windows, `~/Library/Application Support/endorse/config.toml` on macOS, `~/.config/endorse/config.toml` elsewhere, or the path in `ENDORSE_USER_CONFIG`. Its profiles change single settings of the profile with the same name in any project; tables such as `timestamp`, `env` and `module` merge key by key, and profiles a project doesn't have are ignored. Paths are still taken relative to the project's `endorse.toml`, so give absolute ones.
@@ -140,6 +162,7 @@ Order matters because Authenticode writes its signature into the file, and a Min
 - The flags for one format apply to that profile's step: `--digest`, `--description`, `--url`, the timestamp flags and `--no-aia` to the Authenticode step, `--public-key` and `--trusted-comment` to the Minisign step. `--input name=value` goes to every profile with an input of that name.
 - Every profile's inputs are resolved before any key is opened, and the missing ones from all of them are reported together.
 - `-o out.exe` names the signed file, as with Authenticode alone; the Minisign step then writes `out.exe.minisig`, over `out.exe`'s bytes.
+- Each step follows its own profile's `if_signed`, or `--if-signed` for both. If the Authenticode step skips a signed file, the Minisign step signs it as it is. If the Minisign step skips a file because its `.minisig` is there and the Authenticode step changed the file, endorse warns that the `.minisig` no longer matches. A step with nothing to do on any file is dropped: its inputs aren't asked for and its key isn't opened.
 - `endorse timestamp`, `logout` and the `agent` commands take one profile.
 
 It's all or nothing. Both keys are opened and checked, then for each file the signed copy is built beside it and the Minisign signature made over that copy, and both signatures are checked. Only then is the signed file renamed over the original, then the `.minisig` into place. A failure before the renames leaves the folder as it was. The one gap is between the two renames: if the second fails, the file is signed but its `.minisig` wasn't written, and endorse says so; running the same command again makes both.

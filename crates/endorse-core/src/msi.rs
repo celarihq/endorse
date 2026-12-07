@@ -403,6 +403,14 @@ pub fn verify_digest<B: CryptoBackend>(path: &Path) -> Result<Vec<u8>, Error> {
     Ok(authenticode::read(&found.pkcs7)?.file_digest)
 }
 
+/// Whether the MSI at `path` has a `\u{5}DigitalSignature` stream, valid or
+/// not. Only the compound file's directory is read.
+pub fn is_signed(path: &Path) -> Result<bool, Error> {
+    let file = File::open(path).map_err(|e| Error::io(format!("opening {}", path.display()), e))?;
+    let cf = open(file)?;
+    Ok(cf.is_stream(root_path(SIGNATURE)))
+}
+
 /// The digest a new signature with `algorithm` would hold for the file.
 pub fn file_digest<B: CryptoBackend>(
     path: &Path,
