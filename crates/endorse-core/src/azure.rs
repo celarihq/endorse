@@ -429,43 +429,11 @@ fn github_actions_token(
     request_url: &str,
     request_token: &str,
 ) -> Result<(Zeroizing<String>, u64), Error> {
-    let github_err = |msg: String| provider_err(format!("GitHub Actions' ID token: {msg}"));
-    if !request_url.starts_with("https://") || request_token.is_empty() {
-        return Err(github_err(
-            "ACTIONS_ID_TOKEN_REQUEST_URL or ACTIONS_ID_TOKEN_REQUEST_TOKEN isn't usable".into(),
-        ));
-    }
-    let separator = if request_url.contains('?') { '&' } else { '?' };
-    let url = format!(
-        "{request_url}{separator}{}",
-        form_encode(&[("audience", GITHUB_AUDIENCE)]).as_str()
-    );
-    let request = Request {
-        method: Method::Get,
-        url: Zeroizing::new(url),
-        headers: vec![
-            (
-                "Authorization",
-                Zeroizing::new(format!("bearer {request_token}")),
-            ),
-            ("Accept", Zeroizing::new("application/json".into())),
-        ],
-        body: Zeroizing::new(Vec::new()),
-    };
-    let response = web
-        .send(&request)
-        .map_err(|e| github_err(format!("can't reach GitHub: {e}")))?;
-    if response.status != 200 {
-        return Err(github_err(format!("HTTP {}", response.status)));
-    }
-    let json: Value = serde_json::from_slice(&response.body)
-        .map_err(|_| github_err("the reply isn't JSON".into()))?;
-    let jwt = json
-        .get("value")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .map(|v| Zeroizing::new(v.to_string()))
-        .ok_or_else(|| github_err("the reply has no token".into()))?;
+    let jwt = crate::oidc::github_actions_token(web, request_url, request_token, GITHUB_AUDIENCE)
+        .map_err(|e| match e {
+        Error::Provider(msg) => provider_err(msg),
+        e => e,
+    })?;
     entra_token(
         web,
         authority,

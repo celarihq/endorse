@@ -29,6 +29,8 @@ pub enum Error {
     Malformed(String),
     /// Getting or checking a timestamp failed.
     Timestamp(String),
+    /// An identity token (OIDC) was refused.
+    Token(String),
 }
 
 impl Error {
@@ -56,6 +58,7 @@ impl fmt::Display for Error {
             Self::Encoding(msg) => write!(f, "encoding the signature failed: {msg}"),
             Self::Malformed(msg) => write!(f, "malformed data: {msg}"),
             Self::Timestamp(msg) => write!(f, "timestamping failed: {msg}"),
+            Self::Token(msg) => write!(f, "token refused: {msg}"),
         }
     }
 }

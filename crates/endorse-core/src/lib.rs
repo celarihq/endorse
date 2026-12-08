@@ -25,6 +25,8 @@ pub mod file_key;
 pub mod minisign;
 #[cfg(feature = "msi")]
 pub mod msi;
+#[cfg(feature = "oidc")]
+pub mod oidc;
 mod output;
 pub mod pe;
 #[cfg(feature = "pkcs11")]
@@ -33,7 +35,7 @@ pub mod request;
 pub mod timestamp;
 #[cfg(feature = "certum")]
 pub mod totp;
-#[cfg(any(feature = "azure", feature = "certum"))]
+#[cfg(any(feature = "azure", feature = "certum", feature = "oidc"))]
 pub mod web;
 
 use std::io::Read;

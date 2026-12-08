@@ -15,7 +15,9 @@ pkcs11 = ["dep:cryptoki", "rustcrypto"]
 # Certum SimplySign cloud certificates, over an HTTP client the caller gives.
 certum = ["dep:hmac", "dep:serde_json", "dep:sha1", "rustcrypto"]
 # Azure Artifact Signing, over an HTTP client the caller gives.
-azure = ["dep:base64ct", "dep:serde_json", "rustcrypto"]
+azure = ["dep:base64ct", "dep:serde_json", "oidc", "rustcrypto"]
+# Checking OpenID Connect ID tokens, and getting GitHub Actions' ID token.
+oidc = ["dep:base64ct", "dep:serde_json", "rustcrypto"]
 # Windows Installer files (MSI, MSP, MST), which are OLE compound files.
 msi = ["dep:cfb"]
 # Minisign signatures (Ed25519 over BLAKE2b-512) and minisign key files.

@@ -4,6 +4,7 @@
 # and sign nothing real.
 #   sh make.sh            everything
 #   sh make.sh minisign   only the Minisign fixtures (needs only mise's minisign)
+#   sh make.sh oidc       only the OIDC fixtures (needs only OpenSSL)
 set -eu
 # Git Bash would otherwise rewrite "/CN=..." and linker options as paths.
 export MSYS_NO_PATHCONV=1
@@ -43,6 +44,80 @@ minisign_fixtures() {
 }
 if [ "${1:-}" = minisign ]; then
     minisign_fixtures
+    exit 0
+fi
+
+# --- OIDC: an RSA 2048 key and a P-256 key, the key set an issuer would
+# publish for them (oidc-jwks.json), and one token signed by each, as a
+# GitHub Actions job's ID token looks. OpenSSL signs; the shell only joins
+# base64url parts, so the tokens come from a tool endorse didn't write.
+# Made at the end of a full run, or alone with `sh make.sh oidc`. ---
+b64url() {
+    openssl base64 -A | tr '+/' '-_' | tr -d '='
+}
+# Bytes `skip` to `skip + count` of a file.
+bytes() {
+    dd if="$1" bs=1 skip="$2" count="$3" 2> /dev/null
+}
+# The unsigned byte at `offset` in a file, in decimal.
+byte_at() {
+    bytes "$1" "$2" 1 | od -An -tu1 | tr -d ' \n'
+}
+# One INTEGER of an ECDSA signature as exactly 32 bytes: DER drops leading
+# zero bytes and adds one before a high bit, JWS wants a fixed width.
+ec_scalar() {
+    len=$(byte_at "$1" $(($2 + 1)))
+    start=$(($2 + 2))
+    while [ "$len" -gt 32 ]; do
+        [ "$(byte_at "$1" "$start")" = 0 ] || { echo "bad ECDSA signature" >&2; exit 1; }
+        start=$((start + 1))
+        len=$((len - 1))
+    done
+    if [ "$len" -lt 32 ]; then
+        dd if=/dev/zero bs=1 count=$((32 - len)) 2> /dev/null
+    fi
+    bytes "$1" "$start" "$len"
+}
+oidc_fixtures() {
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out oidc-rsa.key 2> /dev/null
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out oidc-ec.key 2> /dev/null
+    openssl pkey -in oidc-rsa.key -pubout -outform DER -out "$tmpw/rsa.der"
+    openssl pkey -in oidc-ec.key -pubout -outform DER -out "$tmpw/ec.der"
+    # Both SubjectPublicKeyInfos have a fixed layout at these sizes: a
+    # 2048-bit modulus (with its leading zero byte) and exponent 65537, and
+    # an uncompressed P-256 point.
+    [ "$(wc -c < "$tmp/rsa.der" | tr -d ' ')" = 294 ] || { echo "unexpected RSA key layout" >&2; exit 1; }
+    [ "$(bytes "$tmp/rsa.der" 291 3 | b64url)" = AQAB ] || { echo "unexpected RSA exponent" >&2; exit 1; }
+    [ "$(wc -c < "$tmp/ec.der" | tr -d ' ')" = 91 ] || { echo "unexpected EC key layout" >&2; exit 1; }
+    n=$(bytes "$tmp/rsa.der" 33 256 | b64url)
+    x=$(bytes "$tmp/ec.der" 27 32 | b64url)
+    y=$(bytes "$tmp/ec.der" 59 32 | b64url)
+    printf '{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"oidc-rsa","n":"%s","e":"AQAB"},{"kty":"EC","use":"sig","alg":"ES256","kid":"oidc-ec","crv":"P-256","x":"%s","y":"%s"}]}\n' \
+        "$n" "$x" "$y" > oidc-jwks.json
+    payload=$(printf '%s' '{"iss":"https://issuer.example","aud":"https://sign.example.com","sub":"repo:example/app:ref:refs/tags/v1.0.0","repository_id":"812345678","repository_owner_id":"1234567","ref":"refs/tags/v1.0.0","environment":"release","iat":1700000000,"nbf":1700000000,"exp":4102444800}' | b64url)
+
+    header=$(printf '%s' '{"alg":"RS256","kid":"oidc-rsa","typ":"JWT"}' | b64url)
+    printf '%s' "$header.$payload" > "$tmp/input"
+    openssl dgst -sha256 -sign oidc-rsa.key -out "$tmpw/rsa.sig" "$tmpw/input"
+    openssl dgst -sha256 -verify "$tmpw/rsa.der" -keyform DER -signature "$tmpw/rsa.sig" "$tmpw/input"
+    printf '%s.%s\n' "$header.$payload" "$(b64url < "$tmp/rsa.sig")" > oidc-rs256.jwt
+
+    header=$(printf '%s' '{"alg":"ES256","kid":"oidc-ec","typ":"JWT"}' | b64url)
+    printf '%s' "$header.$payload" > "$tmp/input"
+    openssl dgst -sha256 -sign oidc-ec.key -out "$tmpw/ec.sig" "$tmpw/input"
+    openssl dgst -sha256 -verify "$tmpw/ec.der" -keyform DER -signature "$tmpw/ec.sig" "$tmpw/input"
+    # OpenSSL writes ECDSA-Sig-Value { r INTEGER, s INTEGER } in DER, short
+    # form lengths at this size; JWS wants r and s side by side.
+    [ "$(byte_at "$tmp/ec.sig" 0)" = 48 ] && [ "$(byte_at "$tmp/ec.sig" 2)" = 2 ] ||
+        { echo "bad ECDSA signature" >&2; exit 1; }
+    s_at=$((4 + $(byte_at "$tmp/ec.sig" 3)))
+    [ "$(byte_at "$tmp/ec.sig" "$s_at")" = 2 ] || { echo "bad ECDSA signature" >&2; exit 1; }
+    { ec_scalar "$tmp/ec.sig" 2; ec_scalar "$tmp/ec.sig" "$s_at"; } > "$tmp/ec.raw"
+    [ "$(wc -c < "$tmp/ec.raw" | tr -d ' ')" = 64 ] || { echo "bad ECDSA signature" >&2; exit 1; }
+    printf '%s.%s\n' "$header.$payload" "$(b64url < "$tmp/ec.raw")" > oidc-es256.jwt
+}
+if [ "${1:-}" = oidc ]; then
+    oidc_fixtures
     exit 0
 fi
 
@@ -257,3 +332,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$tmpw/make-msi.ps1" -Ou
 
 # Last, so a full run makes them too.
 minisign_fixtures
+oidc_fixtures
