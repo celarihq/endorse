@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use base64ct::{Base64, Encoding};
-use common::test_key;
+use common::{Locked, LockedCell, test_key};
 use der::Encode;
 use endorse_core::authenticode::{self, SignOptions, Signature, Subject};
 use endorse_core::backend::RustCrypto;
@@ -82,14 +82,14 @@ impl Logged {
 
 struct Fake {
     keys: Vec<&'static str>,
-    answers: RefCell<VecDeque<Answer>>,
+    answers: Locked<VecDeque<Answer>>,
     /// Once the answers run out: wait for ever, rather than finish.
     never_finishes: bool,
-    log: RefCell<Vec<Logged>>,
+    log: Locked<Vec<Logged>>,
     /// GitHub tokens handed out.
-    github_tokens: Cell<usize>,
+    github_tokens: LockedCell<usize>,
     /// The request last sent for signing, to sign once it is "finished".
-    pending: RefCell<Option<Value>>,
+    pending: Locked<Option<Value>>,
     /// An audit log whose proofs come with each signature, if any.
     audit: Option<FakeLog>,
 }
@@ -126,8 +126,8 @@ fn ml_dsa_signer() -> Signer {
 struct FakeLog {
     signer: Signer,
     ml_signer: Signer,
-    tree: RefCell<Tree>,
-    spoil: Cell<Spoil>,
+    tree: Locked<Tree>,
+    spoil: LockedCell<Spoil>,
 }
 
 impl FakeLog {
@@ -142,8 +142,8 @@ impl FakeLog {
         Self {
             signer: Signer::from_seed(ORIGIN, Algorithm::Ed25519, &[5; 32]).unwrap(),
             ml_signer: ml_dsa_signer(),
-            tree: RefCell::new(tree),
-            spoil: Cell::new(Spoil::Nothing),
+            tree: Locked::new(tree),
+            spoil: LockedCell::new(Spoil::Nothing),
         }
     }
 
@@ -228,11 +228,11 @@ impl Fake {
     fn new(answers: &[Answer]) -> Self {
         Self {
             keys: vec!["codesign", "other"],
-            answers: RefCell::new(answers.iter().cloned().collect()),
+            answers: Locked::new(answers.iter().cloned().collect()),
             never_finishes: false,
-            log: RefCell::new(Vec::new()),
-            github_tokens: Cell::new(0),
-            pending: RefCell::new(None),
+            log: Locked::new(Vec::new()),
+            github_tokens: LockedCell::new(0),
+            pending: Locked::new(None),
             audit: None,
         }
     }
@@ -997,11 +997,11 @@ struct LogServer {
     tree: Tree,
     lie: Lie,
     /// How many requests are refused with 401 before any is answered.
-    refusals: Cell<usize>,
+    refusals: LockedCell<usize>,
     /// When given, every question about consistency is refused with it.
     refuse_with: Option<String>,
-    log: RefCell<Vec<Logged>>,
-    github_tokens: Cell<usize>,
+    log: Locked<Vec<Logged>>,
+    github_tokens: LockedCell<usize>,
 }
 
 impl LogServer {
@@ -1012,10 +1012,10 @@ impl LogServer {
             stated: None,
             tree,
             lie: Lie::Nothing,
-            refusals: Cell::new(0),
+            refusals: LockedCell::new(0),
             refuse_with: None,
-            log: RefCell::new(Vec::new()),
-            github_tokens: Cell::new(0),
+            log: Locked::new(Vec::new()),
+            github_tokens: LockedCell::new(0),
         }
     }
 

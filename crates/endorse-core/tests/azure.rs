@@ -7,11 +7,12 @@
 mod common;
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fs;
 use std::time::Duration;
 
 use base64ct::{Base64, Encoding};
-use common::{Scratch, fixture, sign_digest_with_test_key, test_key};
+use common::{Locked, LockedCell, Scratch, fixture, sign_digest_with_test_key, test_key};
 use der::Encode;
 use endorse_core::asn1::{self, constructed, context, sequence, small_integer};
 use endorse_core::authenticode::SignOptions;
@@ -61,10 +62,27 @@ struct Logged {
 
 struct Fake {
     fault: Fault,
-    log: RefCell<Vec<Logged>>,
-    polls: Cell<usize>,
+    log: Locked<Vec<Logged>>,
+    polls: LockedCell<usize>,
     /// Finished signatures by operation number.
-    operations: RefCell<Vec<Vec<u8>>>,
+    operations: Locked<Vec<Vec<u8>>>,
+    /// Answers to requests that start a signature before one is taken: a
+    /// status, and `Retry-After` if given.
+    refuse_starts: Locked<VecDeque<(u16, Option<&'static str>)>>,
+    /// The same for polls.
+    refuse_polls: Locked<VecDeque<(u16, Option<&'static str>)>>,
+    signing: Locked<Signing>,
+    /// A request to start a signature is held until this many are in
+    /// progress, or for a second.
+    meet: usize,
+}
+
+/// Operations started and not yet finished.
+#[derive(Default)]
+struct Signing {
+    operations: Vec<usize>,
+    /// The most in progress at once.
+    most: usize,
 }
 
 fn pem_certs(name: &str) -> Vec<Certificate> {
@@ -157,9 +175,46 @@ impl Fake {
     fn with(fault: Fault) -> Self {
         Self {
             fault,
-            log: RefCell::new(Vec::new()),
-            polls: Cell::new(0),
-            operations: RefCell::new(Vec::new()),
+            log: Locked::new(Vec::new()),
+            polls: LockedCell::new(0),
+            operations: Locked::new(Vec::new()),
+            refuse_starts: Locked::new(VecDeque::new()),
+            refuse_polls: Locked::new(VecDeque::new()),
+            signing: Locked::new(Signing::default()),
+            meet: 1,
+        }
+    }
+
+    /// Requests to start a signature, whatever the answer.
+    fn starts(&self) -> usize {
+        self.log
+            .borrow()
+            .iter()
+            .filter(|l| l.method == Method::Post && l.url.contains(":sign?"))
+            .count()
+    }
+
+    fn refusal(status: u16, retry_after: Option<&str>) -> Response {
+        let mut headers = vec![("Content-Type", "application/json")];
+        headers.extend(retry_after.map(|r| ("Retry-After", r)));
+        let body = json!({"error": {"code": "TooManyRequests", "message": "slow down"}});
+        response(status, &headers, body.to_string().into_bytes())
+    }
+
+    /// Counts operation `n` as in progress, then holds the request until
+    /// `meet` are, or for a second, long enough for another thread to
+    /// start one if it may.
+    fn taken(&self, n: usize) {
+        {
+            let mut signing = self.signing.borrow_mut();
+            signing.operations.push(n);
+            signing.most = signing.most.max(signing.operations.len());
+        }
+        for _ in 0..200 {
+            if self.signing.borrow().operations.len() >= self.meet {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -238,6 +293,9 @@ impl Fake {
                 json!({"error": {"code": "Forbidden", "message": "The client does not have authorization"}}),
             );
         }
+        if let Some((status, retry_after)) = self.refuse_starts.borrow_mut().pop_front() {
+            return Self::refusal(status, retry_after);
+        }
         assert_eq!(header(request, "Content-Type"), Some("application/json"));
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         let alg = match body["signatureAlgorithm"].as_str().unwrap() {
@@ -248,15 +306,22 @@ impl Fake {
         };
         let digest = Base64::decode_vec(body["digest"].as_str().unwrap()).unwrap();
         let signature = sign_digest_with_test_key(alg, &digest);
-        let mut ops = self.operations.borrow_mut();
-        ops.push(signature);
+        let n = {
+            let mut ops = self.operations.borrow_mut();
+            ops.push(signature);
+            ops.len()
+        };
+        self.taken(n);
         json_response(
             202,
-            json!({"id": format!("op-{}", ops.len()), "status": "InProgress"}),
+            json!({"id": format!("op-{n}"), "status": "InProgress"}),
         )
     }
 
     fn poll(&self, id: &str) -> Response {
+        if let Some((status, retry_after)) = self.refuse_polls.borrow_mut().pop_front() {
+            return Self::refusal(status, retry_after);
+        }
         let n: usize = id.strip_prefix("op-").unwrap().parse().unwrap();
         let polls = self.polls.get() + 1;
         self.polls.set(polls);
@@ -283,6 +348,7 @@ impl Fake {
             pem_certs("leaf.pem").remove(0)
         };
         let signature = self.operations.borrow()[n - 1].clone();
+        self.signing.borrow_mut().operations.retain(|op| *op != n);
         json_response(
             200,
             json!({"id": id, "status": "Succeeded", "result": {
@@ -353,6 +419,7 @@ fn options() -> AzureOptions {
             secret: Zeroizing::new(SECRET.into()),
         },
         authority: AUTHORITY.into(),
+        limits: endorse_core::azure::LIMITS,
     }
 }
 
@@ -647,4 +714,135 @@ fn bad_settings_are_refused_before_any_request() {
     };
     assert!(open(&fake, &bad).is_err());
     assert!(fake.log.borrow().is_empty());
+}
+
+thread_local! {
+    /// The waits a key made on this thread, in order.
+    static WAITS: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+}
+
+fn record_wait(wait: Duration) {
+    WAITS.with_borrow_mut(|w| w.push(wait));
+}
+
+/// The waits since the last call.
+fn waits() -> Vec<Duration> {
+    WAITS.with_borrow_mut(std::mem::take)
+}
+
+fn millis(list: &[u64]) -> Vec<Duration> {
+    list.iter().map(|m| Duration::from_millis(*m)).collect()
+}
+
+/// A key on `fake` that records its waits, opened with none recorded.
+fn recording(fake: &Fake) -> AzureKey<&Fake> {
+    let key = AzureKey::open_with_sleep(fake, &options(), record_wait).unwrap();
+    waits();
+    key
+}
+
+/// Signs once and checks the signature.
+fn sign_once(key: &AzureKey<&Fake>) -> Result<(), Error> {
+    let scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+    let message = [3u8; 32];
+    assert_eq!(
+        key.sign(scheme, &message)?,
+        test_key().sign(scheme, &message).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_signature_waits_while_the_service_says_to_slow_down() {
+    // As long as the service asks; the poll then waits the usual 500 ms.
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_starts.borrow_mut().push_back((429, Some("2")));
+    sign_once(&key).unwrap();
+    assert_eq!(fake.starts(), 2);
+    assert_eq!(waits(), millis(&[2000, 500]));
+
+    // Without a figure, 1 s and then 2 s.
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_starts
+        .borrow_mut()
+        .extend([(429, None), (429, None)]);
+    sign_once(&key).unwrap();
+    assert_eq!(fake.starts(), 3);
+    assert_eq!(waits(), millis(&[1000, 2000, 500]));
+}
+
+#[test]
+fn slowing_down_too_often_or_for_too_long_is_an_error() {
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_starts
+        .borrow_mut()
+        .extend([(429, None), (429, None), (429, None)]);
+    let err = sign_once(&key).unwrap_err().to_string();
+    assert!(
+        err.contains("signing failed (HTTP 429): TooManyRequests: slow down (after 3 attempts)"),
+        "{err}"
+    );
+    assert_eq!(fake.starts(), 3);
+
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_starts
+        .borrow_mut()
+        .push_back((429, Some("120")));
+    let err = sign_once(&key).unwrap_err().to_string();
+    assert!(
+        err.contains("signing failed (HTTP 429): TooManyRequests: slow down (asked to wait 120 s)"),
+        "{err}"
+    );
+    assert_eq!(fake.starts(), 1);
+    assert!(waits().is_empty());
+}
+
+#[test]
+fn a_signature_is_never_started_twice_after_a_503() {
+    // The service may have started it: a second could spend a second
+    // signature.
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_starts.borrow_mut().push_back((503, Some("1")));
+    let err = sign_once(&key).unwrap_err().to_string();
+    assert!(err.contains("signing failed (HTTP 503)"), "{err}");
+    assert!(!err.contains("attempts"), "{err}");
+    assert_eq!(fake.starts(), 1);
+    assert!(waits().is_empty());
+}
+
+#[test]
+fn polls_are_tried_again_after_429_or_503() {
+    for (refusal, wait) in [((429, Some("3")), 3000), ((503, None), 1000)] {
+        let fake = Fake::new();
+        let key = recording(&fake);
+        fake.refuse_polls.borrow_mut().push_back(refusal);
+        sign_once(&key).unwrap();
+        assert_eq!(fake.starts(), 1, "{refusal:?}");
+        assert_eq!(waits(), millis(&[500, wait]), "{refusal:?}");
+    }
+}
+
+#[test]
+fn signatures_through_one_key_take_turns_up_to_its_limit() {
+    for concurrent in [1, 2] {
+        let mut fake = Fake::new();
+        // Each signature waits a moment for the other.
+        fake.meet = 2;
+        let mut opts = options();
+        opts.limits.concurrent = concurrent;
+        let key = AzureKey::open_with_sleep(&fake, &opts, |_| {}).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| sign_once(&key).unwrap());
+            }
+        });
+        let signing = fake.signing.borrow();
+        assert!(signing.operations.is_empty());
+        assert_eq!(signing.most, concurrent);
+    }
 }

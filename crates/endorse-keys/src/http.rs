@@ -209,6 +209,15 @@ fn retry_after(value: &str) -> Option<Duration> {
 mod tests {
     use super::*;
 
+    fn assert_shareable<T: Send + Sync>() {}
+
+    /// One client can serve every thread that signs or timestamps.
+    #[test]
+    fn clients_are_shareable() {
+        assert_shareable::<ServiceWeb>();
+        assert_shareable::<Http>();
+    }
+
     #[test]
     fn retry_after_takes_whole_seconds_only() {
         assert_eq!(retry_after("3"), Some(Duration::from_secs(3)));

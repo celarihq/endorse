@@ -103,7 +103,7 @@ pub fn check<B: CryptoBackend>(
 
 #[cfg(all(test, feature = "rustcrypto"))]
 mod tests {
-    use std::cell::RefCell;
+    use std::sync::Mutex;
 
     use x509_cert::Certificate;
 
@@ -123,14 +123,14 @@ mod tests {
     /// keeps what passed.
     struct Checking<K> {
         key: K,
-        checked: RefCell<Vec<Checked>>,
+        checked: Mutex<Vec<Checked>>,
     }
 
     impl<K: KeySource> Checking<K> {
         fn new(key: K) -> Self {
             Self {
                 key,
-                checked: RefCell::new(Vec::new()),
+                checked: Mutex::new(Vec::new()),
             }
         }
     }
@@ -150,7 +150,7 @@ mod tests {
         }
         fn sign_request(&self, scheme: Scheme, request: &Request<'_>) -> Result<Vec<u8>, Error> {
             let checked = check::<RustCrypto>(request, scheme, &self.key)?;
-            self.checked.borrow_mut().push(checked);
+            self.checked.lock().unwrap().push(checked);
             self.key.sign(scheme, &request.message())
         }
     }
@@ -210,7 +210,7 @@ mod tests {
                             None,
                         )
                         .unwrap();
-                        let checked = key.checked.borrow_mut().pop().unwrap();
+                        let checked = key.checked.lock().unwrap().pop().unwrap();
                         assert_eq!(
                             checked,
                             Checked::Authenticode {
@@ -262,7 +262,7 @@ mod tests {
         drop(staged);
         let _ = std::fs::remove_dir_all(&dir);
 
-        let checked = key.checked.borrow();
+        let checked = key.checked.lock().unwrap();
         let [first, second] = checked.as_slice() else {
             panic!("two requests, not {}", checked.len())
         };

@@ -1,9 +1,9 @@
 //! Shared test helpers: fixtures and a fake RFC 3161 timestamp server.
 #![allow(dead_code)]
 
-use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use der::{Decode, Encode};
 use endorse_core::asn1::{
@@ -20,6 +20,41 @@ use sha2::Digest as _;
 use x509_cert::Certificate;
 
 pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+
+/// A `RefCell` for fakes that must be shared between threads, as keys,
+/// web clients and transports must: `borrow` and `borrow_mut` lock it.
+pub struct Locked<T>(Mutex<T>);
+
+impl<T> Locked<T> {
+    pub fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    pub fn borrow(&self) -> MutexGuard<'_, T> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn borrow_mut(&self) -> MutexGuard<'_, T> {
+        self.borrow()
+    }
+}
+
+/// A `Cell` for fakes that must be shared between threads.
+pub struct LockedCell<T: Copy>(Mutex<T>);
+
+impl<T: Copy> LockedCell<T> {
+    pub fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    pub fn get(&self) -> T {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set(&self, value: T) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = value;
+    }
+}
 
 pub fn fixture(name: &str) -> PathBuf {
     Path::new(FIXTURES).join(name)
@@ -114,7 +149,7 @@ pub enum Fault {
 /// An RFC 3161 server in memory, signing with the test TSA key.
 pub struct FakeTsa {
     pub fault: Fault,
-    pub requests: Cell<usize>,
+    pub requests: LockedCell<usize>,
     key: rsa::PrivateKey,
     cert: Certificate,
 }
@@ -128,7 +163,7 @@ impl FakeTsa {
                 .unwrap();
         Self {
             fault,
-            requests: Cell::new(0),
+            requests: LockedCell::new(0),
             key,
             cert,
         }

@@ -28,6 +28,7 @@ pub mod msi;
 #[cfg(feature = "oidc")]
 pub mod oidc;
 mod output;
+pub mod pace;
 pub mod pe;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
@@ -379,8 +380,9 @@ impl std::fmt::Display for DigestAlgorithm {
 }
 
 /// A signing key: its public key, the certificates that go with it (if
-/// any), and signatures over small messages.
-pub trait KeySource {
+/// any), and signatures over small messages. Shared between threads, so
+/// several files can be signed with one key at once.
+pub trait KeySource: Send + Sync {
     /// The key's DER-encoded SubjectPublicKeyInfo.
     fn public_key(&self) -> &[u8];
 
@@ -454,6 +456,37 @@ pub(crate) mod oids {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_shareable<T: Send + Sync>() {}
+
+    /// Keys and clients can be shared between threads, so that several
+    /// files can be signed at once.
+    #[test]
+    fn keys_and_clients_are_shareable() {
+        assert_shareable::<Box<dyn KeySource>>();
+        assert_shareable::<aia::WithChain>();
+        assert_shareable::<pace::Pacer>();
+        #[cfg(feature = "rustcrypto")]
+        {
+            assert_shareable::<file_key::FileKey>();
+            assert_shareable::<
+                timestamp::Rfc3161<backend::RustCrypto, Box<dyn timestamp::Transport>>,
+            >();
+        }
+        #[cfg(feature = "pkcs11")]
+        assert_shareable::<pkcs11::Pkcs11Key>();
+        #[cfg(feature = "minisign")]
+        assert_shareable::<minisign::SecretKey>();
+        #[cfg(feature = "certum")]
+        assert_shareable::<certum::CertumKey<&'static dyn web::Web>>();
+        #[cfg(feature = "azure")]
+        assert_shareable::<azure::AzureKey<&'static dyn web::Web>>();
+        #[cfg(feature = "remote")]
+        {
+            assert_shareable::<remote::RemoteKey<&'static dyn web::Web>>();
+            assert_shareable::<remote::RemoteLog<&'static dyn web::Web>>();
+        }
+    }
 
     #[test]
     fn digest_lengths() {

@@ -25,11 +25,10 @@
 //! is refused. So a process that can reach the socket can't have the key
 //! sign arbitrary bytes.
 
-use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -587,7 +586,7 @@ pub fn stop(path: &Path, profile: &str) -> Result<bool, String> {
 
 /// A key held by an agent, signing over its socket.
 pub struct AgentKey {
-    stream: RefCell<UnixStream>,
+    stream: Mutex<UnixStream>,
     algorithm: KeyAlgorithm,
     public: Vec<u8>,
     chain: Vec<Certificate>,
@@ -603,7 +602,7 @@ impl AgentKey {
         };
         let info = parse_info(&reply).ok_or("the agent's reply isn't understood")?;
         Ok(Some(Self {
-            stream: RefCell::new(stream),
+            stream: Mutex::new(stream),
             algorithm: info.algorithm,
             public: info.public_key,
             chain: info.chain,
@@ -640,7 +639,13 @@ impl KeySource for AgentKey {
         if frame.len() > MAX_FRAME {
             return Err(too_long());
         }
-        match call(&mut self.stream.borrow_mut(), &frame) {
+        // One connection carries one request at a time.
+        let Ok(mut stream) = self.stream.lock() else {
+            return Err(Error::Provider(
+                "the connection to the agent broke during an earlier request; run again".into(),
+            ));
+        };
+        match call(&mut stream, &frame) {
             Ok(Reply::Ok(signature)) => Ok(signature),
             Ok(Reply::Empty) => Err(Error::Provider(
                 "the agent's login ended while signing; run again to log in".into(),
@@ -917,7 +922,7 @@ mod tests {
     /// A key that keeps the frame for each request it signs.
     struct Recording {
         key: endorse_core::file_key::FileKey,
-        frames: RefCell<Vec<Vec<u8>>>,
+        frames: Mutex<Vec<Vec<u8>>>,
     }
 
     impl KeySource for Recording {
@@ -935,7 +940,8 @@ mod tests {
         }
         fn sign_request(&self, scheme: Scheme, request: &Request<'_>) -> Result<Vec<u8>, Error> {
             self.frames
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push(encode_request(scheme, request).unwrap());
             self.key.sign_request(scheme, request)
         }
@@ -975,7 +981,7 @@ mod tests {
         // The frame a client sends for a real signature.
         let recording = Recording {
             key: fixture_key(),
-            frames: RefCell::new(Vec::new()),
+            frames: Mutex::new(Vec::new()),
         };
         let options = SignOptions {
             description: Some("My App".into()),
@@ -990,7 +996,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let frame = recording.frames.borrow_mut().pop().unwrap();
+        let frame = recording.frames.lock().unwrap().pop().unwrap();
 
         let mut held = Some(Held {
             key: Box::new(fixture_key()),

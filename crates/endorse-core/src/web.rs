@@ -2,6 +2,7 @@
 //! endorse-core itself makes no network connections.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use zeroize::Zeroizing;
 
@@ -36,6 +37,16 @@ impl Response {
         self.headers_named(name).next()
     }
 
+    /// The wait asked for in `Retry-After`, when it is a whole number of
+    /// seconds. The HTTP-date form, and anything else, gives `None`.
+    pub fn retry_after(&self) -> Option<Duration> {
+        let value = self.header("Retry-After")?.trim();
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok().map(Duration::from_secs)
+    }
+
     pub(crate) fn headers_named<'a, 'n>(
         &'a self,
         name: &'n str,
@@ -47,8 +58,8 @@ impl Response {
     }
 }
 
-/// Sends HTTP requests for the cloud key sources.
-pub trait Web {
+/// Sends HTTP requests for the cloud key sources, from any thread.
+pub trait Web: Send + Sync {
     /// Sends `request` exactly as given and returns the response, whatever
     /// its status. Must not follow redirects or keep cookies.
     fn send(&self, request: &Request) -> Result<Response, String>;

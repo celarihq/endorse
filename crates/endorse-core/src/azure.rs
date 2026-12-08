@@ -15,6 +15,7 @@
 //! to the configured endpoint, the Entra authority, or (for GitHub Actions)
 //! the runner's ID token URL, nowhere else.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64ct::{Base64, Encoding};
@@ -25,6 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::asn1::{self, Reader};
 use crate::backend::{CryptoBackend, RustCrypto};
+use crate::pace::{Attempt, Limits, Pacer, Stopped};
 use crate::web::{Method, Request, Response, Web, form_encode};
 use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 
@@ -50,6 +52,17 @@ const DEFAULT_LIFETIME_SECS: u64 = 3000;
 /// A token counts as ended this long before it does, so a signing run
 /// never starts on one about to lapse.
 const EXPIRY_MARGIN_SECS: u64 = 120;
+
+/// How endorse paces one certificate profile: four signatures at once,
+/// and up to three tries when the service says to slow down, waiting as
+/// long as it asks up to 30 s. Four is a cautious choice, not a published
+/// limit: Microsoft publishes none for signing.
+pub const LIMITS: Limits = Limits {
+    concurrent: 4,
+    attempts: 3,
+    backoff: Duration::from_secs(1),
+    max_wait: Duration::from_secs(30),
+};
 
 /// How endorse logs in to Entra ID.
 #[non_exhaustive]
@@ -89,6 +102,8 @@ pub struct AzureOptions {
     pub credential: Credential,
     /// Normally [`AUTHORITY`].
     pub authority: String,
+    /// Normally [`LIMITS`].
+    pub limits: Limits,
 }
 
 fn provider_err(msg: impl Into<String>) -> Error {
@@ -107,6 +122,8 @@ pub struct AzureKey<W> {
     public: Vec<u8>,
     chain: Vec<Certificate>,
     sleep: fn(Duration),
+    /// Paces the signatures.
+    pacer: Pacer,
 }
 
 impl<W: Web> AzureKey<W> {
@@ -172,6 +189,7 @@ impl<W: Web> AzureKey<W> {
             public: Vec::new(),
             chain: Vec::new(),
             sleep,
+            pacer: Pacer::new(options.limits).with_sleep(Arc::new(sleep)),
         };
         (key.chain, key.public) = key.fetch_chain()?;
         Ok(key)
@@ -243,6 +261,24 @@ impl<W: Web> AzureKey<W> {
         Ok((chain, spki))
     }
 
+    /// Sends a signing request, trying it again when the service says to
+    /// slow down (HTTP 429), and a poll also after HTTP 503. A 429 means
+    /// the request was refused, so sending it again is safe; after a 503
+    /// the request that starts a signature may still have started one, and
+    /// a second would spend another.
+    fn send_paced(&self, request: &Request, poll: bool) -> Result<Response, Error> {
+        self.pacer
+            .attempt(|_| match self.send(request) {
+                Err(e) => Attempt::Failed(e),
+                Ok(r) if r.status == 429 || (poll && r.status == 503) => {
+                    // The header's own figure, not the bounded poll interval.
+                    Attempt::Wait(api_error(&r, "signing"), r.retry_after())
+                }
+                Ok(r) => Attempt::Done(r),
+            })
+            .map_err(Stopped::into_noted)
+    }
+
     /// Polls the operation until it ends; its `result` on success.
     fn finish(&self, first: Response) -> Result<Value, Error> {
         let mut response = first;
@@ -283,7 +319,8 @@ impl<W: Web> AzureKey<W> {
                 .ok_or_else(|| provider_err("the signing reply has no usable operation id"))?;
             (self.sleep)(retry_after(&response));
             let url = format!("{}/sign/{id}?api-version={API_VERSION}", self.profile_url);
-            response = self.send(&self.api(Method::Get, url, "application/json", None))?;
+            response =
+                self.send_paced(&self.api(Method::Get, url, "application/json", None), true)?;
         }
         Err(provider_err("signing didn't finish"))
     }
@@ -308,6 +345,7 @@ impl<W: Web> KeySource for AzureKey<W> {
         let Scheme::RsaPkcs1v15(algorithm) = scheme else {
             return Err(scheme.unfit(KeyAlgorithm::Rsa));
         };
+        let _slot = self.pacer.enter();
         let digest = RustCrypto::digest(algorithm, message);
         let digest = digest.as_bytes();
         let name = match algorithm {
@@ -320,12 +358,15 @@ impl<W: Web> KeySource for AzureKey<W> {
             "digest": Base64::encode_string(digest),
         });
         let url = format!("{}:sign?api-version={API_VERSION}", self.profile_url);
-        let first = self.send(&self.api(
-            Method::Post,
-            url,
-            "application/json",
-            Some(body.to_string().into_bytes()),
-        ))?;
+        let first = self.send_paced(
+            &self.api(
+                Method::Post,
+                url,
+                "application/json",
+                Some(body.to_string().into_bytes()),
+            ),
+            false,
+        )?;
         let result = self.finish(first)?;
         if let Some(cert) = result.get("signingCertificate").and_then(Value::as_str) {
             let used =

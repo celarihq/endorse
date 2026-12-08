@@ -5,12 +5,11 @@
 
 mod common;
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 
 use base64ct::{Base64UrlUnpadded, Encoding};
-use common::fixture;
+use common::{Locked, fixture};
 use endorse_core::Error;
 use endorse_core::oidc::{Claims, Issuer, github_actions_token, issuer_of, key_id};
 use endorse_core::web::{Method, Request, Response, Web};
@@ -31,14 +30,14 @@ const NOW: u64 = 1_800_000_000;
 /// Serves fixed replies by URL, and logs what was asked.
 struct Fake {
     replies: HashMap<String, (u16, Vec<u8>)>,
-    log: RefCell<Vec<(String, Option<String>)>>,
+    log: Locked<Vec<(String, Option<String>)>>,
 }
 
 impl Fake {
     fn new() -> Self {
         Self {
             replies: HashMap::new(),
-            log: RefCell::new(Vec::new()),
+            log: Locked::new(Vec::new()),
         }
     }
 

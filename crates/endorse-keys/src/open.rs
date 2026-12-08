@@ -224,6 +224,7 @@ pub fn open_provider(
                     Some(path) => load_certificates(path)?,
                     None => Vec::new(),
                 },
+                limits: endorse_core::certum::LIMITS,
             };
             let cache = (*session == SessionMode::Cache)
                 .then(|| session_cache::entry_name(&options.endpoint, email, client_id));
@@ -314,6 +315,7 @@ pub fn open_provider(
                 profile: certificate_profile.clone(),
                 credential,
                 authority: endorse_core::azure::AUTHORITY.to_string(),
+                limits: endorse_core::azure::LIMITS,
             };
             let key = AzureKey::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
             let expires_at = key.expires_at();

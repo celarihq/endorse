@@ -18,7 +18,9 @@
 //! module follows redirects itself and only within the endpoint's origin,
 //! so the login form, cookies and token never go anywhere else.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use der::{Decode, DecodePem, Encode};
@@ -27,6 +29,7 @@ use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use crate::backend::{CryptoBackend, RustCrypto};
+use crate::pace::{Attempt, Limits, Pacer, Stopped};
 use crate::totp::Totp;
 use crate::web::form_encode;
 pub use crate::web::{Method, Request, Response, Web};
@@ -41,6 +44,16 @@ const MAX_REDIRECTS: usize = 20;
 const MAX_POLLS: usize = 120;
 /// A saved session is only resumed with at least this long left.
 const RESUME_MARGIN_SECS: u64 = 60;
+
+/// How endorse paces one Certum key: one signature at a time, and up to
+/// three tries when Certum says to slow down, waiting as long as it asks
+/// up to 30 s.
+pub const LIMITS: Limits = Limits {
+    concurrent: 1,
+    attempts: 3,
+    backoff: Duration::from_secs(1),
+    max_wait: Duration::from_secs(30),
+};
 
 /// Where the one-time code for the login comes from.
 pub enum Otp<'a> {
@@ -81,6 +94,8 @@ pub struct CertumOptions<'a> {
     pub card: Option<String>,
     /// Intermediate certificates to send with signatures.
     pub extra_certificates: Vec<Certificate>,
+    /// Normally [`LIMITS`].
+    pub limits: Limits,
 }
 
 fn provider_err(msg: impl Into<String>) -> Error {
@@ -129,8 +144,9 @@ impl<W: Web> CertumKey<W> {
             origin,
             token: Zeroizing::new(String::new()),
             expires_at: 0,
-            refused: Cell::new(false),
+            refused: AtomicBool::new(false),
             sleep,
+            pacer: Pacer::new(options.limits).with_sleep(Arc::new(sleep)),
         };
         let usable = saved.filter(|s| {
             s.expires_at > now() + RESUME_MARGIN_SECS
@@ -143,7 +159,9 @@ impl<W: Web> CertumKey<W> {
             match session.certificate(&saved.card) {
                 Ok(certificate) => resumed = Some((saved.card, certificate)),
                 // Revoked or ended early at Certum's end: log in instead.
-                Err(_) if session.refused.get() => session.refused.set(false),
+                Err(_) if session.refused.load(Ordering::Relaxed) => {
+                    session.refused.store(false, Ordering::Relaxed);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -240,6 +258,7 @@ impl<W: Web> KeySource for CertumKey<W> {
         let Scheme::RsaPkcs1v15(algorithm) = scheme else {
             return Err(scheme.unfit(KeyAlgorithm::Rsa));
         };
+        let _slot = self.session.pacer.enter();
         let digest = RustCrypto::digest(algorithm, message);
         let digest_hex = hex(digest.as_bytes());
         let digest_type = match algorithm {
@@ -271,6 +290,7 @@ impl<W: Web> KeySource for CertumKey<W> {
             .run_task(
                 self.session
                     .api(Method::Post, url, Some(&content_type), body),
+                Some(&self.session.pacer),
             )
             .map_err(|e| match e {
                 Error::Provider(m) => Error::Provider(format!("{m} (while signing)")),
@@ -287,8 +307,10 @@ struct Session<W> {
     /// Seconds since 1970.
     expires_at: u64,
     /// Set when Certum refused the token (HTTP 401).
-    refused: Cell<bool>,
+    refused: AtomicBool,
     sleep: fn(Duration),
+    /// Paces the signatures.
+    pacer: Pacer,
 }
 
 /// Where a run of redirects ended.
@@ -506,25 +528,49 @@ impl<W: Web> Session<W> {
         Err(provider_err("the login redirected too many times"))
     }
 
+    /// Sends a request of a task through `pacer`, trying it again when
+    /// Certum says to slow down (HTTP 429), and a poll also after HTTP 503.
+    /// A 429 means the request was refused, so sending it again is safe;
+    /// after a 503 the first request may still have started a signature,
+    /// and a second would spend another. Without a pacer, sends it once.
+    fn send_paced(
+        &self,
+        request: &Request,
+        pacer: Option<&Pacer>,
+        poll: bool,
+    ) -> Result<Response, Error> {
+        let Some(pacer) = pacer else {
+            return self.send(request);
+        };
+        pacer
+            .attempt(|_| match self.send(request) {
+                Err(e) => Attempt::Failed(e),
+                Ok(r) if r.status == 429 || (poll && r.status == 503) => {
+                    Attempt::Wait(status_error(&r), r.retry_after())
+                }
+                Ok(r) => Attempt::Done(r),
+            })
+            .map_err(Stopped::into_noted)
+    }
+
     /// Runs an asynchronous task to its result: the content type and body.
-    fn run_task(&self, first: Request) -> Result<(String, Zeroizing<Vec<u8>>), Error> {
+    /// With a `pacer` (when signing), its requests are paced.
+    fn run_task(
+        &self,
+        first: Request,
+        pacer: Option<&Pacer>,
+    ) -> Result<(String, Zeroizing<Vec<u8>>), Error> {
         let mut url = first.url.clone();
-        let mut response = self.send(&first)?;
+        let mut response = self.send_paced(&first, pacer, false)?;
         for _ in 0..MAX_POLLS {
             if response.status == 401 {
-                self.refused.set(true);
+                self.refused.store(true, Ordering::Relaxed);
                 return Err(provider_err(
                     "the session was refused (HTTP 401); it may have expired",
                 ));
             }
             if response.status >= 400 {
-                return Err(provider_err(format!(
-                    "HTTP {}{}",
-                    response.status,
-                    message_of(&response.body)
-                        .map(|m| format!(": {m}"))
-                        .unwrap_or_default()
-                )));
+                return Err(status_error(&response));
             }
             let content_type = response.header("Content-Type").unwrap_or("").to_string();
             let mut next = None;
@@ -559,7 +605,7 @@ impl<W: Web> Session<W> {
             }
             let poll = self.api(Method::Get, resolved, None, Vec::new());
             url = poll.url.clone();
-            response = self.send(&poll)?;
+            response = self.send_paced(&poll, pacer, true)?;
         }
         Err(provider_err("a task didn't finish"))
     }
@@ -568,7 +614,10 @@ impl<W: Web> Session<W> {
     fn choose_card(&self, wanted: Option<&str>) -> Result<String, Error> {
         let url = format!("{}/card/v1/cards/tasks", self.origin.text);
         let (_, body) = self
-            .run_task(self.api(Method::Post, url, Some("application/json"), Vec::new()))
+            .run_task(
+                self.api(Method::Post, url, Some("application/json"), Vec::new()),
+                None,
+            )
             .map_err(|e| match e {
                 Error::Provider(m) => Error::Provider(format!("{m} (listing cards)")),
                 other => other,
@@ -632,7 +681,10 @@ impl<W: Web> Session<W> {
             self.origin.text
         );
         let (content_type, body) = self
-            .run_task(self.api(Method::Post, url, Some("application/json"), Vec::new()))
+            .run_task(
+                self.api(Method::Post, url, Some("application/json"), Vec::new()),
+                None,
+            )
             .map_err(|e| match e {
                 Error::Provider(m) => Error::Provider(format!("{m} (fetching the certificate)")),
                 other => other,
@@ -678,6 +730,17 @@ fn signature_for(result: &[u8], digest_hex: &str) -> Result<Vec<u8>, Error> {
         .and_then(|(_, sig)| sig.as_str())
         .ok_or_else(|| provider_err("the signature reply has no signature for our digest"))?;
     unhex(sig).ok_or_else(|| provider_err("the signature isn't hex"))
+}
+
+/// The error for a task request Certum answered with an HTTP error.
+fn status_error(response: &Response) -> Error {
+    provider_err(format!(
+        "HTTP {}{}",
+        response.status,
+        message_of(&response.body)
+            .map(|m| format!(": {m}"))
+            .unwrap_or_default()
+    ))
 }
 
 /// A short message from an error body: its JSON `message`, if any.

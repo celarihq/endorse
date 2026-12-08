@@ -5,12 +5,14 @@
 mod common;
 
 use std::fs;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use common::{FakeTsa, Fault, Scratch, Servers, embedded_token, fixture, test_key};
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
-use endorse_core::timestamp::{Rfc3161, Timestamper, TransportError, inspect_token};
+use endorse_core::timestamp::{Rfc3161, Timestamper, Transport, TransportError, inspect_token};
 use endorse_core::{DigestAlgorithm, Error, pe};
 
 /// A client that doesn't wait between attempts, so tests run fast.
@@ -469,4 +471,145 @@ fn timestamping_refuses_changed_and_unsigned_files() {
         [0],
         "no server asked for files that can't be stamped"
     );
+}
+
+/// What the threads of [`a_wait_asked_of_one_thread_holds_off_the_others`]
+/// did, in order: the thread's name, and the wait it made or `None` for a
+/// request it sent.
+static EVENTS: Mutex<Vec<(String, Option<Duration>)>> = Mutex::new(Vec::new());
+
+fn note(wait: Option<Duration>) {
+    let name = std::thread::current().name().unwrap_or("?").to_string();
+    EVENTS.lock().unwrap().push((name, wait));
+}
+
+/// A server that asks the thread called "first" to wait 3 s, then holds
+/// its second request until the test lets it through.
+struct Ordered {
+    tsa: FakeTsa,
+    asked_first: AtomicBool,
+    /// Told when "first" tries again.
+    trying_again: Mutex<mpsc::Sender<()>>,
+    /// Lets the held request through.
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Transport for Ordered {
+    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, TransportError> {
+        note(None);
+        if std::thread::current().name() == Some("first") {
+            if !self.asked_first.swap(true, Ordering::SeqCst) {
+                return Err(TransportError::retryable("HTTP 429 Too Many Requests")
+                    .with_retry_after(Some(Duration::from_secs(3))));
+            }
+            self.trying_again.lock().unwrap().send(()).unwrap();
+            let held = self.release.lock().unwrap();
+            held.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        self.tsa.post(url, request)
+    }
+}
+
+#[test]
+fn a_wait_asked_of_one_thread_holds_off_the_others() {
+    EVENTS.lock().unwrap().clear();
+    let (trying_again, first_is_trying_again) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let tsa = Rfc3161::<RustCrypto, _>::new(
+        vec!["fake://0".into()],
+        Ordered {
+            tsa: FakeTsa::new(Fault::None),
+            asked_first: AtomicBool::new(false),
+            trying_again: Mutex::new(trying_again),
+            release: Mutex::new(released),
+        },
+    )
+    .with_sleep(|d| note(Some(d)));
+    let stamp = || {
+        tsa.timestamp(DigestAlgorithm::Sha256, b"x")
+            .map(|s| s.server)
+    };
+    std::thread::scope(|s| {
+        let first = std::thread::Builder::new()
+            .name("first".into())
+            .spawn_scoped(s, stamp)
+            .unwrap();
+        first_is_trying_again
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        // The second thread arrives while the server's wait is in force.
+        let second = std::thread::Builder::new()
+            .name("second".into())
+            .spawn_scoped(s, stamp)
+            .unwrap();
+        assert_eq!(second.join().unwrap().unwrap(), "fake://0");
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), "fake://0");
+    });
+
+    let events = EVENTS.lock().unwrap().clone();
+    let named = |name: &str| -> Vec<Option<Duration>> {
+        events
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, w)| *w)
+            .collect()
+    };
+    assert_eq!(
+        named("first"),
+        [None, Some(Duration::from_secs(3)), None],
+        "asked, waited what the server said, asked again"
+    );
+    let second = named("second");
+    let [Some(wait), None] = second.as_slice() else {
+        panic!("the second thread waits before it asks: {events:?}");
+    };
+    assert!(
+        *wait > Duration::from_secs(2) && *wait <= Duration::from_secs(3),
+        "what was left of the 3 s: {wait:?}"
+    );
+}
+
+/// Counts the requests in progress at once.
+struct Crowded {
+    tsa: FakeTsa,
+    inside: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl Transport for Crowded {
+    fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        // Long enough for another thread to arrive.
+        std::thread::sleep(Duration::from_millis(5));
+        let reply = self.tsa.post(url, request);
+        self.inside.fetch_sub(1, Ordering::SeqCst);
+        reply
+    }
+}
+
+#[test]
+fn requests_to_one_server_keep_to_the_limit() {
+    let tsa = quick_client(
+        vec!["fake://0".into()],
+        Crowded {
+            tsa: FakeTsa::new(Fault::None),
+            inside: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+        },
+    )
+    .with_concurrent(1);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..3 {
+                    tsa.timestamp(DigestAlgorithm::Sha256, b"x").unwrap();
+                }
+            });
+        }
+    });
+    let crowded = tsa.transport();
+    assert_eq!(crowded.tsa.requests.get(), 12);
+    assert_eq!(crowded.most.load(Ordering::SeqCst), 1);
 }

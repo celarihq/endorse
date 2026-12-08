@@ -8,10 +8,11 @@
 mod common;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs;
 use std::time::Duration;
 
-use common::{Scratch, fixture, sign_digest_with_test_key, test_key};
+use common::{Locked, Scratch, fixture, sign_digest_with_test_key, test_key};
 use der::DecodePem;
 use endorse_core::authenticode::SignOptions;
 use endorse_core::backend::RustCrypto;
@@ -58,9 +59,25 @@ struct Logged {
 struct Fake {
     cards: Value,
     fault: Fault,
-    log: RefCell<Vec<Logged>>,
+    log: Locked<Vec<Logged>>,
     /// Task results by number: content type and body.
-    tasks: RefCell<Vec<(String, Vec<u8>)>>,
+    tasks: Locked<Vec<(String, Vec<u8>)>>,
+    /// Answers to signature requests before one is taken: a status, and
+    /// `Retry-After` if given.
+    refuse_signing: Locked<VecDeque<(u16, Option<&'static str>)>>,
+    /// The same for polls of a task.
+    refuse_polls: Locked<VecDeque<(u16, Option<&'static str>)>>,
+    signing: Locked<Signing>,
+    /// A signature request is held until this many are in progress.
+    meet: usize,
+}
+
+/// Signatures taken whose result hasn't been fetched.
+#[derive(Default)]
+struct Signing {
+    tasks: Vec<usize>,
+    /// The most in progress at once.
+    most: usize,
 }
 
 impl Fake {
@@ -72,9 +89,32 @@ impl Fake {
         Self {
             cards: json!([{"cardno": "1001", "label": "Code Signing", "profile": "C", "pinrequired": false}]),
             fault,
-            log: RefCell::new(Vec::new()),
-            tasks: RefCell::new(Vec::new()),
+            log: Locked::new(Vec::new()),
+            tasks: Locked::new(Vec::new()),
+            refuse_signing: Locked::new(VecDeque::new()),
+            refuse_polls: Locked::new(VecDeque::new()),
+            signing: Locked::new(Signing::default()),
+            meet: 1,
         }
+    }
+
+    /// Signature requests made, whatever the answer.
+    fn signature_requests(&self) -> usize {
+        self.log
+            .borrow()
+            .iter()
+            .filter(|l| l.url.ends_with("/certificates/signature"))
+            .count()
+    }
+
+    fn refusal(status: u16, retry_after: Option<&str>) -> Response {
+        let mut headers = vec![("Content-Type", "application/json")];
+        headers.extend(retry_after.map(|r| ("Retry-After", r)));
+        response(
+            status,
+            &headers,
+            json!({"message": "slow down"}).to_string().into_bytes(),
+        )
     }
 
     fn cards(mut self, cards: Value) -> Self {
@@ -93,6 +133,11 @@ impl Fake {
     }
 
     fn task(&self, content_type: &str, body: Vec<u8>) -> Response {
+        self.numbered_task(content_type, body).0
+    }
+
+    /// A task, and its number.
+    fn numbered_task(&self, content_type: &str, body: Vec<u8>) -> (Response, usize) {
         let mut tasks = self.tasks.borrow_mut();
         tasks.push((content_type.to_string(), body));
         let n = tasks.len();
@@ -101,10 +146,11 @@ impl Fake {
         } else {
             format!("/scs1/card/v1/task/{n}")
         };
-        json_response(
+        let response = json_response(
             202,
             json!({"state": "pending", "atom:link": link, "ping-after": 100}),
-        )
+        );
+        (response, n)
     }
 
     fn login_page() -> Response {
@@ -295,6 +341,23 @@ impl Web for Fake {
 }
 
 impl Fake {
+    /// Counts signature task `n` as in progress, then holds the request
+    /// until `meet` are, or for a second, long enough for another thread
+    /// to send one if it may.
+    fn taken(&self, n: usize) {
+        {
+            let mut signing = self.signing.borrow_mut();
+            signing.tasks.push(n);
+            signing.most = signing.most.max(signing.tasks.len());
+        }
+        for _ in 0..200 {
+            if self.signing.borrow().tasks.len() >= self.meet {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn card_service(&self, request: &Request, path: &str) -> Response {
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (request.method, segments.as_slice()) {
@@ -313,6 +376,9 @@ impl Fake {
                 assert_eq!(*card, "1001");
                 if self.fault == Fault::ExpiredForSigning {
                     return json_response(401, json!({"message": "expired"}));
+                }
+                if let Some((status, retry_after)) = self.refuse_signing.borrow_mut().pop_front() {
+                    return Self::refusal(status, retry_after);
                 }
                 let body = String::from_utf8_lossy(&request.body).into_owned();
                 let pem = fs::read_to_string(fixture("leaf.pem")).unwrap();
@@ -335,9 +401,15 @@ impl Fake {
                     signature[10] ^= 1;
                 }
                 let result = json!([{ digest_hex.to_uppercase(): hex(&signature) }]);
-                self.task("application/json", result.to_string().into_bytes())
+                let (task, n) =
+                    self.numbered_task("application/json", result.to_string().into_bytes());
+                self.taken(n);
+                task
             }
             (Method::Get, ["scs1", "card", "v1", "task", n]) => {
+                if let Some((status, retry_after)) = self.refuse_polls.borrow_mut().pop_front() {
+                    return Self::refusal(status, retry_after);
+                }
                 if self.fault == Fault::TaskFails {
                     return json_response(
                         200,
@@ -350,7 +422,9 @@ impl Fake {
                 )
             }
             (Method::Get, ["scs1", "card", "v1", "result", n]) => {
-                let (ct, body) = self.tasks.borrow()[n.parse::<usize>().unwrap() - 1].clone();
+                let n = n.parse::<usize>().unwrap();
+                self.signing.borrow_mut().tasks.retain(|t| *t != n);
+                let (ct, body) = self.tasks.borrow()[n - 1].clone();
                 response(200, &[("Content-Type", &ct)], body)
             }
             _ => response(404, &[], Vec::new()),
@@ -369,6 +443,7 @@ fn options(otp: Otp<'_>) -> CertumOptions<'_> {
         extra_certificates: vec![
             Certificate::from_pem(fs::read(fixture("intermediate.pem")).unwrap()).unwrap(),
         ],
+        limits: endorse_core::certum::LIMITS,
     }
 }
 
@@ -645,5 +720,136 @@ fn an_unusable_saved_session_means_a_login() {
         assert_eq!(asked.get(), 1, "{name}: one code for one login");
         assert!(logins(&fake) > 0, "{name}");
         assert_eq!(key.session().token.as_str(), TOKEN, "{name}: the new token");
+    }
+}
+
+thread_local! {
+    /// The waits a key made on this thread, in order.
+    static WAITS: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+}
+
+fn record_wait(wait: Duration) {
+    WAITS.with_borrow_mut(|w| w.push(wait));
+}
+
+/// The waits since the last call.
+fn waits() -> Vec<Duration> {
+    WAITS.with_borrow_mut(std::mem::take)
+}
+
+fn millis(list: &[u64]) -> Vec<Duration> {
+    list.iter().map(|m| Duration::from_millis(*m)).collect()
+}
+
+/// A key on `fake` that records its waits, opened with none recorded.
+fn recording(fake: &Fake) -> CertumKey<&Fake> {
+    let key = CertumKey::open_with_sleep(fake, &options(code()), record_wait).unwrap();
+    waits();
+    key
+}
+
+/// Signs once and checks the signature.
+fn sign_once(key: &CertumKey<&Fake>) -> Result<(), Error> {
+    let scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+    let message = [3u8; 32];
+    assert_eq!(
+        key.sign(scheme, &message)?,
+        test_key().sign(scheme, &message).unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_signature_waits_while_certum_says_to_slow_down() {
+    // As long as Certum asks; each poll of the task then waits 200 ms.
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_signing.borrow_mut().push_back((429, Some("2")));
+    sign_once(&key).unwrap();
+    assert_eq!(fake.signature_requests(), 2);
+    assert_eq!(waits(), millis(&[2000, 200, 200]));
+
+    // Without a figure, 1 s and then 2 s.
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_signing
+        .borrow_mut()
+        .extend([(429, None), (429, None)]);
+    sign_once(&key).unwrap();
+    assert_eq!(fake.signature_requests(), 3);
+    assert_eq!(waits(), millis(&[1000, 2000, 200, 200]));
+}
+
+#[test]
+fn slowing_down_too_often_or_for_too_long_is_an_error() {
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_signing
+        .borrow_mut()
+        .extend([(429, None), (429, None), (429, None)]);
+    let err = sign_once(&key).unwrap_err().to_string();
+    assert!(
+        err.contains("Certum: HTTP 429: slow down (after 3 attempts)")
+            && err.contains("while signing"),
+        "{err}"
+    );
+    assert_eq!(fake.signature_requests(), 3);
+
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_signing
+        .borrow_mut()
+        .push_back((429, Some("120")));
+    let err = sign_once(&key).unwrap_err().to_string();
+    assert!(
+        err.contains("Certum: HTTP 429: slow down (asked to wait 120 s)"),
+        "{err}"
+    );
+    assert_eq!(fake.signature_requests(), 1);
+    assert!(waits().is_empty());
+}
+
+#[test]
+fn a_signature_request_is_never_sent_twice_after_a_503() {
+    // Certum may have taken it: a second could spend a second signature.
+    let fake = Fake::new();
+    let key = recording(&fake);
+    fake.refuse_signing.borrow_mut().push_back((503, Some("1")));
+    let err = sign_once(&key).unwrap_err().to_string();
+    assert!(err.contains("Certum: HTTP 503: slow down"), "{err}");
+    assert!(!err.contains("attempts"), "{err}");
+    assert_eq!(fake.signature_requests(), 1);
+    assert!(waits().is_empty());
+}
+
+#[test]
+fn polls_are_tried_again_after_429_or_503() {
+    for (refusal, wait) in [((429, Some("3")), 3000), ((503, None), 1000)] {
+        let fake = Fake::new();
+        let key = recording(&fake);
+        fake.refuse_polls.borrow_mut().push_back(refusal);
+        sign_once(&key).unwrap();
+        assert_eq!(fake.signature_requests(), 1, "{refusal:?}");
+        assert_eq!(waits(), millis(&[200, wait, 200]), "{refusal:?}");
+    }
+}
+
+#[test]
+fn signatures_through_one_key_take_turns_up_to_its_limit() {
+    for concurrent in [1, 2] {
+        let mut fake = Fake::new();
+        // Each signature waits a moment for the other.
+        fake.meet = 2;
+        let mut opts = options(code());
+        opts.limits.concurrent = concurrent;
+        let key = CertumKey::open_with_sleep(&fake, &opts, no_sleep).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| sign_once(&key).unwrap());
+            }
+        });
+        let signing = fake.signing.borrow();
+        assert!(signing.tasks.is_empty());
+        assert_eq!(signing.most, concurrent);
     }
 }

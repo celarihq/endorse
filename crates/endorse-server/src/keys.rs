@@ -1,6 +1,6 @@
 //! The keys: one thread for each, which opens it, keeps it, and signs the
-//! items of each ticket sent to it in turn. A key source isn't `Send`, so
-//! it never leaves its thread.
+//! items of each ticket sent to it in turn. The key never leaves its
+//! thread, so its signatures are made one at a time.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};

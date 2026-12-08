@@ -9,8 +9,9 @@
 //!
 //! HTTP lives behind [`Transport`], so this module has no network code.
 
-use std::cell::Cell;
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use der::{Decode, Encode};
@@ -21,6 +22,7 @@ use crate::asn1::{
     context, context_primitive, oid, parse_oid, read_single, sequence, tlv,
 };
 use crate::backend::CryptoBackend;
+use crate::pace::{Attempt, Limits, Pacer};
 use crate::{DigestAlgorithm, Error, oids};
 
 /// The built-in timestamp server: a public RFC 3161 server whose
@@ -44,8 +46,8 @@ pub struct Stamp {
     pub server: String,
 }
 
-/// Something that can timestamp data.
-pub trait Timestamper {
+/// Something that can timestamp data, from any thread.
+pub trait Timestamper: Send + Sync {
     /// Returns a timestamp token over the `algorithm` hash of `data`.
     fn timestamp(&self, algorithm: DigestAlgorithm, data: &[u8]) -> Result<Stamp, Error>;
 }
@@ -87,8 +89,9 @@ impl TransportError {
     }
 }
 
-/// Sends an RFC 3161 request and returns the server's reply body.
-pub trait Transport {
+/// Sends an RFC 3161 request and returns the server's reply body, from
+/// any thread.
+pub trait Transport: Send + Sync {
     fn post(&self, url: &str, request: &[u8]) -> Result<Vec<u8>, TransportError>;
 }
 
@@ -101,19 +104,28 @@ pub trait Transport {
 /// timestamped (a signature value) stays the same throughout, so retries
 /// never need the signing key. After a server fails, later requests start
 /// from the one that last worked.
+///
+/// The client can be shared between threads. Each server has its own
+/// [`Pacer`]: a few requests to it at once, and when it asks one caller
+/// to wait, every caller of that server waits.
 pub struct Rfc3161<B, T> {
     urls: Vec<String>,
     transport: T,
-    attempts: u32,
-    backoff: Duration,
+    limits: Limits,
     sleep: fn(Duration),
-    start: Cell<usize>,
+    /// One per URL, in the same order.
+    pacers: Vec<Pacer>,
+    start: AtomicUsize,
     backend: PhantomData<fn() -> B>,
 }
 
+/// Requests in progress at once to one timestamp server.
+pub const CONCURRENT_PER_SERVER: usize = 2;
+
 impl<B, T> Rfc3161<B, T> {
     /// A client for `urls`, or for [`DEFAULT_SERVERS`] when `urls` is empty.
-    /// Three attempts per server, waiting 1 s then 2 s between them.
+    /// Three attempts per server, waiting 1 s then 2 s between them, and
+    /// [`CONCURRENT_PER_SERVER`] requests to a server at once.
     pub fn new(urls: Vec<String>, transport: T) -> Self {
         let urls = if urls.is_empty() {
             DEFAULT_SERVERS.iter().map(|s| (*s).to_string()).collect()
@@ -123,29 +135,53 @@ impl<B, T> Rfc3161<B, T> {
         Self {
             urls,
             transport,
-            attempts: 3,
-            backoff: Duration::from_secs(1),
+            limits: Limits {
+                concurrent: CONCURRENT_PER_SERVER,
+                attempts: 3,
+                backoff: Duration::from_secs(1),
+                max_wait: MAX_RETRY_AFTER,
+            },
             sleep: std::thread::sleep,
-            start: Cell::new(0),
+            pacers: Vec::new(),
+            start: AtomicUsize::new(0),
             backend: PhantomData,
         }
+        .repaced()
     }
 
     /// Attempts per server (at least 1).
     pub fn with_attempts(mut self, attempts: u32) -> Self {
-        self.attempts = attempts.max(1);
-        self
+        self.limits.attempts = attempts.max(1);
+        self.repaced()
     }
 
     /// The first wait between attempts; it doubles after each.
     pub fn with_backoff(mut self, backoff: Duration) -> Self {
-        self.backoff = backoff;
-        self
+        self.limits.backoff = backoff;
+        self.repaced()
+    }
+
+    /// Requests in progress at once to one server (at least 1).
+    pub fn with_concurrent(mut self, concurrent: usize) -> Self {
+        self.limits.concurrent = concurrent.max(1);
+        self.repaced()
     }
 
     /// Replaces the sleep between attempts (tests use a no-op).
     pub fn with_sleep(mut self, sleep: fn(Duration)) -> Self {
         self.sleep = sleep;
+        self.repaced()
+    }
+
+    /// Fresh pacers for the current limits and sleep. Only used while the
+    /// client is being built, before any request shares their state.
+    fn repaced(mut self) -> Self {
+        let sleep = self.sleep;
+        self.pacers = self
+            .urls
+            .iter()
+            .map(|_| Pacer::new(self.limits).with_sleep(Arc::new(sleep)))
+            .collect();
         self
     }
 
@@ -171,46 +207,45 @@ impl<B: CryptoBackend, T: Transport> Rfc3161<B, T> {
     fn try_server(
         &self,
         url: &str,
+        pacer: &Pacer,
         algorithm: DigestAlgorithm,
         imprint: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let mut wait = self.backoff;
-        let mut attempt = 1;
-        loop {
+        let tried = pacer.attempt(|n| {
             // A fresh nonce per attempt, so a reply can only answer this request.
-            let nonce = new_nonce().map_err(|e| e.to_string())?;
-            let request = encode_request(algorithm, imprint, &nonce).map_err(|e| e.to_string())?;
-            match self.transport.post(url, &request) {
-                Ok(reply) => {
-                    return check_reply::<B>(&reply, algorithm, imprint, &nonce).map_err(|e| {
-                        match e {
-                            // The outer error already says "timestamping failed".
-                            Error::Timestamp(msg) => msg,
-                            other => other.to_string(),
-                        }
-                    });
+            let nonce = match new_nonce() {
+                Ok(nonce) => nonce,
+                Err(e) => return Attempt::Failed(e.to_string()),
+            };
+            let request = match encode_request(algorithm, imprint, &nonce) {
+                Ok(request) => request,
+                Err(e) => return Attempt::Failed(e.to_string()),
+            };
+            let posted = {
+                let _slot = pacer.enter();
+                self.transport.post(url, &request)
+            };
+            match posted {
+                Ok(reply) => match check_reply::<B>(&reply, algorithm, imprint, &nonce) {
+                    Ok(token) => Attempt::Done(token),
+                    // The outer error already says "timestamping failed".
+                    Err(Error::Timestamp(msg)) => Attempt::Failed(msg),
+                    Err(other) => Attempt::Failed(other.to_string()),
+                },
+                // A wait the server asked for replaces the usual one, and
+                // holds off this server's other callers too.
+                Err(e) if e.retryable && e.retry_after.is_some() => {
+                    Attempt::Wait(e.message, e.retry_after)
                 }
-                Err(e) if e.retryable && e.retry_after.is_some_and(|w| w > MAX_RETRY_AFTER) => {
-                    let asked = e.retry_after.unwrap_or_default().as_secs();
-                    let after = if attempt > 1 {
-                        format!(", after {attempt} attempts")
-                    } else {
-                        String::new()
-                    };
-                    return Err(format!("{} (asked to wait {asked} s{after})", e.message));
-                }
-                Err(e) if e.retryable && attempt < self.attempts => {
-                    // A wait the server asked for replaces the usual one.
-                    (self.sleep)(e.retry_after.unwrap_or(wait));
-                    wait = wait.saturating_mul(2);
-                    attempt += 1;
-                }
-                Err(e) if attempt > 1 => {
-                    return Err(format!("{} (after {attempt} attempts)", e.message));
-                }
-                Err(e) => return Err(e.message),
+                Err(e) if e.retryable => Attempt::Retry(e.message),
+                Err(e) if n > 1 => Attempt::Failed(format!("{} (after {n} attempts)", e.message)),
+                Err(e) => Attempt::Failed(e.message),
             }
-        }
+        });
+        tried.map_err(|stopped| match stopped.note() {
+            Some(note) => format!("{} ({note})", stopped.into_error()),
+            None => stopped.into_error(),
+        })
     }
 }
 
@@ -220,14 +255,14 @@ impl<B: CryptoBackend, T: Transport> Timestamper for Rfc3161<B, T> {
             return Err(Error::Timestamp("no timestamp server given".into()));
         }
         let imprint = B::digest(algorithm, data);
-        let first = self.start.get();
+        let first = self.start.load(Ordering::Relaxed);
         let mut failures = Vec::new();
         for i in 0..self.urls.len() {
             let index = (first + i) % self.urls.len();
             let url = &self.urls[index];
-            match self.try_server(url, algorithm, imprint.as_bytes()) {
+            match self.try_server(url, &self.pacers[index], algorithm, imprint.as_bytes()) {
                 Ok(token) => {
-                    self.start.set(index);
+                    self.start.store(index, Ordering::Relaxed);
                     return Ok(Stamp {
                         token,
                         server: url.clone(),

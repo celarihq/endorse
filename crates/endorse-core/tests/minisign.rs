@@ -5,12 +5,11 @@
 
 mod common;
 
-use std::cell::Cell;
 use std::fs;
 use std::sync::OnceLock;
 
 use base64ct::{Base64, Encoding};
-use common::{Scratch, fixture, test_key};
+use common::{LockedCell, Scratch, fixture, test_key};
 use endorse_core::minisign::{self, PublicKey, SecretKey, SignOptions};
 use endorse_core::{Error, KeyAlgorithm, KeySource, Scheme};
 use x509_cert::Certificate;
@@ -231,7 +230,7 @@ fn only_ed25519_is_signed() {
 /// A key source that counts what it's asked to sign, and can lie.
 struct Counting<'a> {
     inner: &'a dyn KeySource,
-    calls: Cell<u32>,
+    calls: LockedCell<u32>,
     corrupt: bool,
 }
 
@@ -239,7 +238,7 @@ impl<'a> Counting<'a> {
     fn new(inner: &'a dyn KeySource, corrupt: bool) -> Self {
         Self {
             inner,
-            calls: Cell::new(0),
+            calls: LockedCell::new(0),
             corrupt,
         }
     }
