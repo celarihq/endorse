@@ -3195,8 +3195,9 @@ mod through_a_server {
         start_server_with_key(p, audience).0
     }
 
-    /// As [`start_server`], with the server's audit log key.
-    fn start_server_with_key(p: &Project, audience: &str) -> (SocketAddr, String) {
+    /// As [`start_server`], with the server's audit log keys, Ed25519
+    /// first.
+    fn start_server_with_key(p: &Project, audience: &str) -> (SocketAddr, Vec<String>) {
         let dir = p.0.join("server");
         fs::create_dir_all(&dir).unwrap();
         let keys = p.0.join("keys");
@@ -3252,7 +3253,7 @@ keys = ["codesign", "other"]
             notes: Arc::new(|_| {}),
         };
         let server = Arc::new(Server::start(&config, deps).unwrap());
-        let log_key = server.log_key();
+        let log_key = server.log_keys();
         let (bound, address) = mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -3385,34 +3386,45 @@ keys = ["codesign", "other"]
                                    checkpoint to check the log against later:\n";
 
     /// The checkpoint printed after `CHECKPOINT_SAID`: its lines up to and
-    /// including the first signature line.
+    /// including the last of its signature lines.
     fn printed_checkpoint(err: &str) -> &str {
         let (_, rest) = err.split_once(CHECKPOINT_SAID).unwrap();
         let mut end = 0;
+        let mut signed = false;
         for line in rest.split_inclusive('\n') {
-            end += line.len();
-            if line.starts_with('\u{2014}') {
+            let signature = line.starts_with('\u{2014}');
+            if signed && !signature {
                 break;
             }
+            signed |= signature;
+            end += line.len();
         }
         &rest[..end]
     }
 
-    /// A project like [`project`]'s, whose profile names `log_key`.
-    fn pinned_project(name: &str, address: SocketAddr, log_key: &str) -> Project {
+    /// A project like [`project`]'s, whose profile's `log_key` holds
+    /// `setting`, as TOML.
+    fn project_with_log_key(name: &str, address: SocketAddr, setting: &str) -> Project {
         let p = project(name, address, None);
         let toml = fs::read_to_string(p.0.join("endorse.toml")).unwrap();
-        fs::write(
-            p.0.join("endorse.toml"),
-            format!("{toml}log_key = \"{log_key}\"\n"),
-        )
-        .unwrap();
+        fs::write(p.0.join("endorse.toml"), format!("{toml}{setting}")).unwrap();
         p
+    }
+
+    /// A project like [`project`]'s, whose profile's `log_key` pins
+    /// `log_keys`.
+    fn pinned_project(name: &str, address: SocketAddr, log_keys: &[String]) -> Project {
+        let quoted: Vec<String> = log_keys.iter().map(|k| format!("\"{k}\"")).collect();
+        project_with_log_key(
+            name,
+            address,
+            &format!("log_key = [{}]\n", quoted.join(", ")),
+        )
     }
 
     #[test]
     fn the_logs_checkpoint_is_shown_once_after_signing() {
-        use endorse_core::tlog::{Checkpoint, Verifier, open_note};
+        use endorse_core::tlog::{Checkpoint, Verifier, open_note_by_all};
 
         let p = Project::new("remote-checkpoint-server", "");
         let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
@@ -3433,12 +3445,17 @@ keys = ["codesign", "other"]
         );
         assert!(!err.contains("log_key"), "{err}");
         let note = printed_checkpoint(&err);
-        let key = Verifier::parse(&log_key).unwrap();
-        let checkpoint = Checkpoint::parse(open_note(note, &[&key]).unwrap()).unwrap();
+        let keys: Vec<Verifier> = log_key
+            .iter()
+            .map(|k| Verifier::parse(k).unwrap())
+            .collect();
+        let keys: Vec<&Verifier> = keys.iter().collect();
+        let checkpoint = Checkpoint::parse(open_note_by_all(note, &keys).unwrap()).unwrap();
         assert_eq!(checkpoint.origin, "sign.example.com");
         assert_eq!(checkpoint.size, 2);
 
-        // Under -v, that its signature wasn't checked, and where the key is.
+        // Under -v, that its signatures weren't checked, and where the keys
+        // are.
         fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), p.app()).unwrap();
         let out = p.run(
             &["-v", "sign", "--no-timestamp", "app.exe"],
@@ -3448,38 +3465,51 @@ keys = ["codesign", "other"]
         let err = stderr(&out);
         assert!(
             err.contains(&format!(
-                "the checkpoint's signature wasn't checked, since profile \"codesign\" has no \
-                 `log_key`; GET http://{address}/v1/log gives the log's key\n"
+                "the checkpoint's signatures weren't checked, since profile \"codesign\" has no \
+                 `log_key`; `endorse log show` prints it, from GET http://{address}/v1/log\n"
             )),
             "{err}"
         );
         let note = printed_checkpoint(&err);
-        let checkpoint = Checkpoint::parse(open_note(note, &[&key]).unwrap()).unwrap();
+        let checkpoint = Checkpoint::parse(open_note_by_all(note, &keys).unwrap()).unwrap();
         assert_eq!(checkpoint.size, 3);
     }
 
     #[test]
-    fn a_profile_with_the_logs_key_checks_it() {
+    fn a_profile_with_the_logs_keys_checks_them() {
+        use endorse_core::tlog::{Algorithm, Signer};
+
         let p = Project::new("remote-log-key-server", "");
         let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
 
-        let p = pinned_project("remote-log-key", address, &log_key);
-        let out = p.run(
-            &["-v", "sign", "--no-timestamp", "app.exe"],
-            &[("TEST_SIGN_TOKEN", &token())],
-        );
-        assert!(out.status.success(), "{}", stderr(&out));
-        assert!(p.is_signed());
-        let err = stderr(&out);
-        assert_eq!(err.matches(CHECKPOINT_SAID).count(), 1, "{err}");
-        assert!(!err.contains("wasn't checked"), "{err}");
+        // Both keys, and the Ed25519 key alone, as a profile from before
+        // the second key has it.
+        for (name, pinned) in [
+            ("remote-log-key", &log_key[..]),
+            ("remote-log-key-ed25519", &log_key[..1]),
+        ] {
+            let p = pinned_project(name, address, pinned);
+            let out = p.run(
+                &["-v", "sign", "--no-timestamp", "app.exe"],
+                &[("TEST_SIGN_TOKEN", &token())],
+            );
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert!(p.is_signed());
+            let err = stderr(&out);
+            assert_eq!(err.matches(CHECKPOINT_SAID).count(), 1, "{err}");
+            assert!(!err.contains("weren't checked"), "{err}");
+        }
 
-        // Another log's key: nothing is signed or shown.
-        let other = endorse_core::tlog::Signer::from_seed("sign.example.com", &[3; 32])
+        // Another log's ML-DSA-44 key beside this log's Ed25519 key: nothing
+        // is signed or shown.
+        let other = Signer::from_seed("sign.example.com", Algorithm::MlDsa44, &[3; 32])
             .unwrap()
-            .verifier()
-            .to_text();
-        let p = pinned_project("remote-wrong-log-key", address, &other);
+            .verifier();
+        let p = pinned_project(
+            "remote-wrong-log-key",
+            address,
+            &[log_key[0].clone(), other.to_text()],
+        );
         let out = p.run(
             &["sign", "--no-timestamp", "app.exe"],
             &[("TEST_SIGN_TOKEN", &token())],
@@ -3487,10 +3517,11 @@ keys = ["codesign", "other"]
         assert!(!out.status.success());
         let err = stderr(&out);
         assert!(
-            err.contains(
+            err.contains(&format!(
                 "the signing server's answer doesn't prove the signature was recorded in its \
-                 audit log: its checkpoint: the note isn't signed by the key"
-            ),
+                 audit log: its checkpoint: the note isn't signed by the key {}",
+                other.describe()
+            )),
             "{err}"
         );
         assert!(!err.contains(CHECKPOINT_SAID), "{err}");
@@ -3536,11 +3567,15 @@ keys = ["codesign", "other"]
         String::from_utf8_lossy(&o.stdout).into_owned()
     }
 
-    /// The checkpoint `note` holds, once it opens with `log_key`.
-    fn opened(note: &str, log_key: &str) -> endorse_core::tlog::Checkpoint {
-        use endorse_core::tlog::{Checkpoint, Verifier, open_note};
-        let key = Verifier::parse(log_key).unwrap();
-        Checkpoint::parse(open_note(note, &[&key]).unwrap()).unwrap()
+    /// The checkpoint `note` holds, once every one of `log_keys` opens it.
+    fn opened(note: &str, log_keys: &[String]) -> endorse_core::tlog::Checkpoint {
+        use endorse_core::tlog::{Checkpoint, Verifier, open_note_by_all};
+        let keys: Vec<Verifier> = log_keys
+            .iter()
+            .map(|k| Verifier::parse(k).unwrap())
+            .collect();
+        let keys: Vec<&Verifier> = keys.iter().collect();
+        Checkpoint::parse(open_note_by_all(note, &keys).unwrap()).unwrap()
     }
 
     /// Signs a fresh copy of the test executable through the server.
@@ -3557,29 +3592,47 @@ keys = ["codesign", "other"]
     /// A checkpoint of a log by the server's name, signed by another key,
     /// of `size` lines whose root is made up.
     fn foreign_checkpoint(size: u64) -> String {
-        use endorse_core::tlog::{Checkpoint, Signer, sign_note};
-        let signer = Signer::from_seed("sign.example.com", &[3; 32]).unwrap();
+        use endorse_core::tlog::{Algorithm, Checkpoint, Signer, sign_note};
+        let signer = Signer::from_seed("sign.example.com", Algorithm::Ed25519, &[3; 32]).unwrap();
         let checkpoint = Checkpoint {
             origin: "sign.example.com".into(),
             size,
             root: [9; 32],
         };
-        sign_note(&checkpoint.to_text(), &[&signer]).unwrap()
+        sign_note(&checkpoint.to_text(), &[&signer], 1_765_000_000).unwrap()
     }
 
     #[test]
-    fn log_show_prints_the_line_to_add_and_the_checkpoint() {
+    fn log_show_prints_the_setting_to_add_and_the_checkpoint() {
         let p = Project::new("log-show-server", "");
         let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
         let token = token();
+        let env = [("TEST_SIGN_TOKEN", token.as_str())];
 
         let p = project("log-show", address, None);
-        let out = p.run(&["-v", "log", "show"], &[("TEST_SIGN_TOKEN", &token)]);
+        let out = p.run(&["-v", "log", "show"], &env);
         assert!(out.status.success(), "{}", stderr(&out));
         let shown = stdout(&out);
-        let (line, note) = shown.split_once("\n\n").unwrap();
-        assert_eq!(line, format!("log_key = \"{log_key}\""));
+        let (block, note) = shown.split_once("\n\n").unwrap();
         assert_eq!(opened(note, &log_key).size, 0);
+        // The Ed25519 key on a line of its own; the ML-DSA-44 key, some
+        // 1,800 characters, wrapped as a TOML string whose lines end with
+        // a backslash.
+        let lines: Vec<&str> = block.lines().collect();
+        assert_eq!(lines[0], "log_key = [");
+        assert_eq!(lines[1], format!("  \"{}\",", log_key[0]));
+        assert_eq!(lines[2], "  \"\"\"\\");
+        let (closing, wrapped) = lines[3..].split_last().unwrap();
+        let (end, wrapped) = wrapped.split_last().unwrap();
+        assert_eq!(*closing, "]");
+        assert_eq!(*end, "    \"\"\",");
+        assert!(wrapped.len() > 20, "{block}");
+        for line in wrapped {
+            assert!(line.starts_with("    ") && line.ends_with('\\'), "{line}");
+            assert!(line.len() <= 4 + 72 + 1, "{line}");
+        }
+        let joined: String = wrapped.iter().map(|l| &l[4..l.len() - 1]).collect();
+        assert_eq!(joined, log_key[1]);
         let err = stderr(&out);
         assert!(
             err.starts_with(&format!("http://{address}'s audit log\n")),
@@ -3587,19 +3640,47 @@ keys = ["codesign", "other"]
         );
         assert!(
             err.contains(
-                "the key is as the server states it; add the `log_key` line below to profile \
-                 \"codesign\" and endorse holds the server to it"
+                "the keys are as the server states them; add the `log_key` setting below to \
+                 profile \"codesign\" and endorse holds the server to them"
             ),
             "{err}"
         );
         assert!(!printed(&out).contains(&token), "{}", printed(&out));
 
-        // With the line added, nothing more to say.
-        let p = pinned_project("log-show-pinned", address, &log_key);
-        let out = p.run(&["log", "show"], &[("TEST_SIGN_TOKEN", &token)]);
+        // The block pasted under the profile is read back as the same keys,
+        // or the server's wouldn't match them: nothing more to say, it signs,
+        // and the checkpoint it printed checks out.
+        let pasted = project_with_log_key("log-show-pinned", address, &format!("{block}\n"));
+        let out = pasted.run(&["log", "show"], &env);
         assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(stderr(&out), format!("http://{address}'s audit log\n"));
-        assert!(stdout(&out).starts_with(&format!("log_key = \"{log_key}\"\n\n")));
+        assert!(stdout(&out).starts_with(&format!("{block}\n\n")));
+        let out = pasted.run(&["-v", "sign", "--no-timestamp", "app.exe"], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(pasted.is_signed());
+        let err = stderr(&out);
+        assert!(!err.contains("weren't checked"), "{err}");
+        let saved = pasted.0.join("log.checkpoint");
+        fs::write(&saved, printed_checkpoint(&err)).unwrap();
+        let out = pasted.run(&["log", "check", saved.to_str().unwrap()], &env);
+        let err = stderr(&out);
+        assert!(out.status.success(), "{err}");
+        assert!(!err.contains("weren't checked"), "{err}");
+
+        // A profile that pins the Ed25519 key alone still works, and is
+        // told of the other key.
+        let older = pinned_project("log-show-ed25519", address, &log_key[..1]);
+        let out = older.run(&["log", "show"], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            stderr(&out),
+            format!(
+                "http://{address}'s audit log\nthe log also signs with an ML-DSA-44 key that \
+                 profile \"codesign\" doesn't pin; the `log_key` setting below pins all of them\n"
+            )
+        );
+        assert!(stdout(&out).starts_with(&format!("{block}\n\n")));
+        sign_fresh(&older, &token);
     }
 
     #[test]
@@ -3725,7 +3806,7 @@ keys = ["codesign", "other"]
         assert!(
             stderr(&out).contains(
                 "the checkpoints' signatures weren't checked, since profile \"codesign\" has no \
-                 `log_key`; `endorse log show` prints the line to add"
+                 `log_key`; `endorse log show` prints the setting to add"
             ),
             "{}",
             stderr(&out)

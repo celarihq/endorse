@@ -353,6 +353,7 @@ impl Server {
             &anchors,
             queue,
             hooks.fail_log_writes.clone(),
+            deps.now.clone(),
             &*deps.notes,
         )?);
         let anchoring = Anchoring::start(
@@ -363,7 +364,10 @@ impl Server {
             deps.now.clone(),
             deps.notes.clone(),
         )?;
-        (deps.notes)(&format!("the audit log's public key: {}", log.public_key()));
+        (deps.notes)(&format!(
+            "the audit log's public keys:\n{}",
+            log.public_keys().join("\n")
+        ));
         let tickets = Arc::new(Tickets::new());
         let keys = Keys::start(&settings, &tickets, &log, &deps, &hooks)?;
         Ok(Server {
@@ -377,10 +381,10 @@ impl Server {
         })
     }
 
-    /// The audit log's public key, which opens its checkpoints, as Go's
-    /// `sumdb/note` writes it.
-    pub fn log_key(&self) -> String {
-        self.log.public_key()
+    /// The audit log's public keys, which open its checkpoints, as C2SP
+    /// signed-note writes them: Ed25519, then ML-DSA-44.
+    pub fn log_keys(&self) -> Vec<String> {
+        self.log.public_keys()
     }
 
     /// The audit log's latest checkpoint, as a signed note.

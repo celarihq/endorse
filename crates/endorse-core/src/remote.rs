@@ -11,9 +11,9 @@
 //! Before a signature is used, the proof that comes with it is checked: the
 //! server's audit log line for it, the line's place in the log's Merkle
 //! tree, and the checkpoint the tree's root is signed in ([`crate::tlog`]),
-//! with the profile's `log_key` when it has one.
+//! with every key the profile's `log_key` pins when it has any.
 //!
-//! [`RemoteLog`] asks about the log itself, with no key needed: its key and
+//! [`RemoteLog`] asks about the log itself, with no key needed: its keys and
 //! latest checkpoint (`GET /v1/log`), and the proof that it still starts
 //! with the lines a checkpoint kept from earlier covers
 //! (`GET /v1/log/consistency?from=N`).
@@ -93,9 +93,10 @@ pub struct RemoteOptions {
     pub token: TokenSource,
     /// Sent with every request to the server, for a proxy in front of it.
     pub headers: Vec<(String, Zeroizing<String>)>,
-    /// The server's audit log key. With it, every signature must come with
-    /// a proof that it is in the log, under a checkpoint signed by this key.
-    pub log_key: Option<Verifier>,
+    /// The server's audit log keys, all with the log's name; empty when the
+    /// profile pins none. With them, every signature must come with a proof
+    /// that it is in the log, under a checkpoint signed by every one.
+    pub log_keys: Vec<Verifier>,
 }
 
 /// Where the bearer token comes from.
@@ -138,7 +139,7 @@ pub struct RemoteKey<W> {
     algorithm: KeyAlgorithm,
     public: Vec<u8>,
     chain: Vec<Certificate>,
-    log_key: Option<Verifier>,
+    log_keys: Vec<Verifier>,
     /// The checkpoint, with its size, of the largest log a signature was
     /// proved to be in.
     checkpoint: Mutex<Option<(u64, String)>>,
@@ -164,7 +165,7 @@ impl<W: Web> RemoteKey<W> {
             algorithm: KeyAlgorithm::Rsa,
             public: Vec::new(),
             chain: Vec::new(),
-            log_key: options.log_key.clone(),
+            log_keys: options.log_keys.clone(),
             checkpoint: Mutex::new(None),
         };
         key.find_key()?;
@@ -495,9 +496,10 @@ impl<W: Web> RemoteKey<W> {
     /// Checks the proof in a done item's `log` that `signature` was written
     /// to the server's audit log: its line records this signature, and the
     /// line is in the tree whose root the checkpoint signs. Then keeps the
-    /// checkpoint, if it covers more of the log than the one held. With no
-    /// `log_key`, the checkpoint's signature can't be checked, and an item
-    /// with no proof is taken as servers before the log had proofs sent it.
+    /// checkpoint, if it covers more of the log than the one held. With
+    /// `log_key`, the checkpoint must be signed by every key it pins. With
+    /// none, the checkpoint's signatures can't be checked, and an item with
+    /// no proof is taken as servers before the log had proofs sent it.
     fn check_recorded(&self, item: &Value, signature: &[u8]) -> Result<(), Error> {
         let not_proved = |why: &str| {
             Error::Provider(self.client.hide_secrets(&format!(
@@ -506,11 +508,12 @@ impl<W: Web> RemoteKey<W> {
             )))
         };
         let Some(log) = item.get("log") else {
-            return match self.log_key {
-                Some(_) => Err(not_proved(
+            return if self.log_keys.is_empty() {
+                Ok(())
+            } else {
+                Err(not_proved(
                     "the server gave no proof, and the profile's `log_key` asks for one",
-                )),
-                None => Ok(()),
+                ))
             };
         };
         let field = |name: &str| {
@@ -549,18 +552,17 @@ impl<W: Web> RemoteKey<W> {
             return Err(not_proved("its log line records another signature"));
         }
 
-        let text = match &self.log_key {
-            Some(key) => tlog::open_note(note, &[key])
-                .map_err(|e| not_proved(&format!("its checkpoint: {e}")))?,
-            None => {
-                tlog::split_note(note)
-                    .map_err(|e| not_proved(&format!("its checkpoint: {e}")))?
-                    .0
-            }
+        let text = if self.log_keys.is_empty() {
+            tlog::split_note(note)
+                .map_err(|e| not_proved(&format!("its checkpoint: {e}")))?
+                .0
+        } else {
+            tlog::open_note_by_all(note, &self.log_keys.iter().collect::<Vec<_>>())
+                .map_err(|e| not_proved(&format!("its checkpoint: {e}")))?
         };
         let checkpoint =
             Checkpoint::parse(text).map_err(|e| not_proved(&format!("its checkpoint: {e}")))?;
-        if let Some(key) = &self.log_key
+        if let Some(key) = self.log_keys.first()
             && checkpoint.origin != key.name()
         {
             return Err(not_proved(&format!(
@@ -671,13 +673,17 @@ impl<W: Web> KeySource for RemoteKey<W> {
 /// What a signing server says of its audit log now.
 #[derive(Debug, Clone)]
 pub struct LogState {
-    /// The log's public key, as the server gave it.
-    pub key: Verifier,
+    /// The log's public keys, as the server gave them: Ed25519 first from
+    /// an endorse-server.
+    pub keys: Vec<Verifier>,
+    /// Those of `keys` the profile's `log_key` doesn't pin: all of them
+    /// when it pins none.
+    pub unpinned: Vec<Verifier>,
     pub checkpoint: Checkpoint,
     /// The checkpoint as the signed note it came in.
     pub note: String,
-    /// Whether the server's key is the profile's `log_key`. Without one,
-    /// the key the server stated is all there is to go by.
+    /// Whether the profile's `log_key` pins any of the server's keys.
+    /// Without, the keys the server stated are all there is to go by.
     pub signature_checked: bool,
 }
 
@@ -710,7 +716,7 @@ pub struct LogCheck {
 /// headers and tries again as a [`RemoteKey`]; no key need be granted.
 pub struct RemoteLog<W> {
     client: Client<W>,
-    log_key: Option<Verifier>,
+    log_keys: Vec<Verifier>,
 }
 
 impl<W: Web> RemoteLog<W> {
@@ -729,12 +735,13 @@ impl<W: Web> RemoteLog<W> {
     ) -> Result<Self, Error> {
         Ok(Self {
             client: Client::new(web, options, sleep, now)?,
-            log_key: options.log_key.clone(),
+            log_keys: options.log_keys.clone(),
         })
     }
 
-    /// The log's key and latest checkpoint, from `GET /v1/log`. With
-    /// `log_key`, the server's key must be that one.
+    /// The log's keys and latest checkpoint, from `GET /v1/log`, which must
+    /// be signed by every key the server states. With `log_key`, each key
+    /// it pins must be among them.
     pub fn show(&self) -> Result<LogState, Error> {
         self.read_state().map_err(|e| self.client.hide_error(e))
     }
@@ -744,31 +751,52 @@ impl<W: Web> RemoteLog<W> {
         let url = format!("{}/v1/log", client.server);
         let response = client.call(Method::Get, &url, None, None)?;
         let reply = client.expect(&response, 200)?;
-        let key = reply
-            .get("key")
-            .and_then(Value::as_str)
-            .ok_or_else(|| client.unexpected("its audit log's key"))?;
+        let keys = reply
+            .get("keys")
+            .and_then(Value::as_array)
+            .filter(|keys| !keys.is_empty())
+            .ok_or_else(|| client.unexpected("its audit log's keys"))?;
         let note = reply
             .get("checkpoint")
             .and_then(Value::as_str)
             .ok_or_else(|| client.unexpected("its audit log's checkpoint"))?;
-        let key = Verifier::parse(key).map_err(|e| {
-            Error::Provider(format!(
-                "the signing server at {} gave a key for its audit log that endorse can't read: \
-                 {e}",
-                client.server
-            ))
-        })?;
-        if let Some(pinned) = &self.log_key
-            && pinned.to_text() != key.to_text()
-        {
+        let keys = keys
+            .iter()
+            .map(|key| {
+                let text = key
+                    .as_str()
+                    .ok_or_else(|| client.unexpected("its audit log's keys"))?;
+                Verifier::parse(text).map_err(|e| {
+                    Error::Provider(format!(
+                        "the signing server at {} gave a key for its audit log that endorse \
+                         can't read: {e}",
+                        client.server
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let name = keys[0].name();
+        if let Some(other) = keys.iter().find(|k| k.name() != name) {
             return Err(Error::Provider(format!(
-                "the signing server at {} gives {} as its audit log's key, but the profile's \
-                 `log_key` is {}: the server's log isn't the one the profile's `log_key` names",
+                "the signing server at {} gave keys for its audit log with different names, {:?} \
+                 and {:?}, where a log has one",
                 client.server,
-                key.to_text(),
-                pinned.to_text()
+                name,
+                other.name()
             )));
+        }
+        for pinned in &self.log_keys {
+            if !keys.contains(pinned) {
+                let stated: Vec<String> = keys.iter().map(Verifier::describe).collect();
+                return Err(Error::Provider(format!(
+                    "the signing server at {} gives {} as its audit log's keys, but the profile's \
+                     `log_key` pins {}, which isn't among them: the server's log isn't the one \
+                     the profile's `log_key` names",
+                    client.server,
+                    stated.join(" and "),
+                    pinned.describe()
+                )));
+            }
         }
         let bad = |why: String| {
             Error::Provider(format!(
@@ -776,30 +804,37 @@ impl<W: Web> RemoteLog<W> {
                 client.server
             ))
         };
-        let text = tlog::open_note(note, &[&key])
-            .map_err(|e| bad(format!("doesn't open with the key it gave: {e}")))?;
+        // Every pinned key is among these, so the note is signed by each.
+        let text = tlog::open_note_by_all(note, &keys.iter().collect::<Vec<_>>())
+            .map_err(|e| bad(format!("doesn't open with the keys it gave: {e}")))?;
         let checkpoint =
             Checkpoint::parse(text).map_err(|e| bad(format!("endorse can't read: {e}")))?;
-        if checkpoint.origin != key.name() {
+        if checkpoint.origin != name {
             return Err(bad(format!(
-                "is for the log {:?}, though its key is named {:?}",
+                "is for the log {:?}, though its keys are named {name:?}",
                 checkpoint.origin,
-                key.name()
             )));
         }
+        let unpinned = keys
+            .iter()
+            .filter(|key| !self.log_keys.contains(key))
+            .cloned()
+            .collect();
         Ok(LogState {
-            key,
+            keys,
+            unpinned,
             checkpoint,
             note: note.to_string(),
-            signature_checked: self.log_key.is_some(),
+            signature_checked: !self.log_keys.is_empty(),
         })
     }
 
     /// Asks the server to prove that its log still starts with the lines
     /// `saved_note`, a checkpoint kept from earlier, covers. With
-    /// `log_key`, both checkpoints must be signed with it; without, their
-    /// signatures aren't checked. A proof that doesn't hold is the outcome
-    /// [`Outcome::Changed`], not an error.
+    /// `log_key`, the saved checkpoint must be signed by one of its keys,
+    /// since it may be from before the log had them all, and the server's
+    /// by every one; without, their signatures aren't checked. A proof
+    /// that doesn't hold is the outcome [`Outcome::Changed`], not an error.
     pub fn check(&self, saved_note: &str) -> Result<LogCheck, Error> {
         self.compare(saved_note)
             .map_err(|e| self.client.hide_error(e))
@@ -820,7 +855,7 @@ impl<W: Web> RemoteLog<W> {
             saved: saved.clone(),
             current,
             current_note: note.to_string(),
-            signatures_checked: self.log_key.is_some(),
+            signatures_checked: !self.log_keys.is_empty(),
             outcome,
         };
 
@@ -901,7 +936,9 @@ impl<W: Web> RemoteLog<W> {
         Ok(check(current, note, outcome))
     }
 
-    /// The checkpoint in a saved note; with `log_key`, one it signed.
+    /// The checkpoint in a saved note; with `log_key`, one signed by one of
+    /// its keys at least: a checkpoint saved before the log had its
+    /// ML-DSA-44 key has only the Ed25519 signature.
     fn read_saved(&self, note: &str) -> Result<Checkpoint, Error> {
         let not_a_checkpoint = |e: tlog::Error| {
             Error::Provider(format!(
@@ -910,13 +947,14 @@ impl<W: Web> RemoteLog<W> {
         };
         let (text, _) = tlog::split_note(note).map_err(not_a_checkpoint)?;
         let checkpoint = Checkpoint::parse(text).map_err(not_a_checkpoint)?;
-        if let Some(key) = &self.log_key {
+        if let Some(key) = self.log_keys.first() {
             let not_ours = |why: String| {
                 Error::Provider(format!(
                     "the saved checkpoint isn't one of this log's: {why}"
                 ))
             };
-            tlog::open_note(note, &[key]).map_err(|e| not_ours(e.to_string()))?;
+            tlog::open_note(note, &self.log_keys.iter().collect::<Vec<_>>())
+                .map_err(|e| not_ours(e.to_string()))?;
             if checkpoint.origin != key.name() {
                 return Err(not_ours(format!(
                     "it is for the log {:?}, and the profile's `log_key` for {:?}",
@@ -928,17 +966,16 @@ impl<W: Web> RemoteLog<W> {
         Ok(checkpoint)
     }
 
-    /// The checkpoint in the server's note; with `log_key`, one it signed.
+    /// The checkpoint in the server's note; with `log_key`, one signed by
+    /// every key it pins.
     fn read_current(&self, note: &str) -> Result<Checkpoint, String> {
-        let text = match &self.log_key {
-            Some(key) => {
-                tlog::open_note(note, &[key]).map_err(|e| format!("its checkpoint: {e}"))?
-            }
-            None => {
-                tlog::split_note(note)
-                    .map_err(|e| format!("its checkpoint: {e}"))?
-                    .0
-            }
+        let text = if self.log_keys.is_empty() {
+            tlog::split_note(note)
+                .map_err(|e| format!("its checkpoint: {e}"))?
+                .0
+        } else {
+            tlog::open_note_by_all(note, &self.log_keys.iter().collect::<Vec<_>>())
+                .map_err(|e| format!("its checkpoint: {e}"))?
         };
         Checkpoint::parse(text).map_err(|e| format!("its checkpoint: {e}"))
     }

@@ -2637,24 +2637,51 @@ fn a_projects_file_may_name_a_server_but_not_say_what_it_is_sent() {
 /// endorse-core's tlog fixture.
 const LOG_KEY: &str = "endorse-test-log+fc218395+AQhciiFegXzFgjJuMQQw80zIbKMZfHU1ua6gUA+t5DgC";
 
-#[test]
-fn a_remote_profiles_log_key_is_checked_as_the_file_is_read() {
-    let text = format!("{REMOTE}log_key = \"{LOG_KEY}\"\n");
+/// An ML-DSA-44 log key by the same name, some 1,800 characters long.
+fn ml_dsa_log_key(seed: u8) -> String {
+    endorse_core::tlog::Signer::from_seed(
+        "endorse-test-log",
+        endorse_core::tlog::Algorithm::MlDsa44,
+        &[seed; 32],
+    )
+    .unwrap()
+    .verifier()
+    .to_text()
+}
+
+/// The keys `log_key` resolves to, as texts.
+fn resolved_log_keys(text: &str) -> Vec<String> {
     // Public, so a project's file may set it.
-    let cfg = Config::parse(&text, Path::new("/project/endorse.toml")).unwrap();
+    let cfg = Config::parse(text, Path::new("/project/endorse.toml")).unwrap();
     let r = resolve_plain(&cfg, "codesign", &[]).unwrap();
-    let Provider::Remote { log_key, .. } = &r.provider else {
+    let Provider::Remote { log_keys, .. } = &r.provider else {
         panic!("{:?}", r.provider);
     };
-    let log_key = log_key.as_ref().unwrap();
-    assert_eq!(log_key.to_text(), LOG_KEY);
-    assert_eq!(log_key.name(), "endorse-test-log");
+    log_keys.iter().map(|k| k.to_text()).collect()
+}
 
-    let r = resolve_plain(&config(REMOTE).unwrap(), "codesign", &[]).unwrap();
-    assert!(matches!(
-        &r.provider,
-        Provider::Remote { log_key: None, .. }
-    ));
+#[test]
+fn a_remote_profiles_log_key_is_checked_as_the_file_is_read() {
+    let ml = ml_dsa_log_key(1);
+    assert!(ml.len() > 1700);
+    assert_eq!(
+        resolved_log_keys(&format!("{REMOTE}log_key = \"{LOG_KEY}\"\n")),
+        [LOG_KEY]
+    );
+    // A list, in the order given, also as `endorse log show` prints it.
+    assert_eq!(
+        resolved_log_keys(&format!("{REMOTE}log_key = [\"{LOG_KEY}\", \"{ml}\"]\n")),
+        [LOG_KEY, ml.as_str()]
+    );
+    assert_eq!(
+        resolved_log_keys(&format!("{REMOTE}log_key = [\"{ml}\", \"{LOG_KEY}\"]\n")),
+        [ml.as_str(), LOG_KEY]
+    );
+    assert_eq!(
+        resolved_log_keys(&format!("{REMOTE}log_key = [\"{ml}\"]\n")),
+        [ml.as_str()]
+    );
+    assert!(resolved_log_keys(REMOTE).is_empty());
 
     for bad in [
         "",
@@ -2668,11 +2695,89 @@ fn a_remote_profiles_log_key_is_checked_as_the_file_is_read() {
             .to_string();
         assert!(
             err.contains(&format!(
-                "`log_key` is {bad:?}, which isn't the server's audit log key"
+                "`log_key` is {bad:?}, which isn't one of the server's audit log keys"
             )),
             "{bad}: {err}"
         );
     }
+
+    // What's wrong is said without quoting an ML-DSA-44 key, which would
+    // run to some 1,800 characters: by its name, ID and kind.
+    let body = &ml[ml.len() - 200..ml.len() - 100];
+    let other_name = ml.replacen("endorse-test-log", "other-log", 1);
+    let other_ml = ml_dsa_log_key(2);
+    let other_ed = endorse_core::tlog::Signer::from_seed(
+        "endorse-test-log",
+        endorse_core::tlog::Algorithm::Ed25519,
+        &[3; 32],
+    )
+    .unwrap()
+    .verifier()
+    .to_text();
+    let ml_id = &ml["endorse-test-log+".len()..][..8];
+    let (ml, other_name, other_ml, other_ed) = (
+        ml.as_str(),
+        other_name.as_str(),
+        other_ml.as_str(),
+        other_ed.as_str(),
+    );
+    for (keys, expected) in [
+        (
+            vec![LOG_KEY, &ml[..ml.len() - 8]],
+            "key 2 of `log_key` is \"endorse-test-log+".to_string(),
+        ),
+        (
+            vec![LOG_KEY, other_name],
+            "key 2 of `log_key` is \"other-log+".to_string(),
+        ),
+        (
+            vec![LOG_KEY, other_ed],
+            "`log_key` holds two Ed25519 keys, endorse-test-log+fc218395 (Ed25519) and \
+             endorse-test-log+"
+                .to_string(),
+        ),
+        (
+            vec![ml, LOG_KEY, other_ml],
+            format!("`log_key` holds two ML-DSA-44 keys, endorse-test-log+{ml_id} (ML-DSA-44) and"),
+        ),
+        (
+            vec![ml, ml],
+            format!("`log_key` holds the key endorse-test-log+{ml_id} (ML-DSA-44) twice"),
+        ),
+        (vec![], "`log_key` is an empty list".to_string()),
+    ] {
+        let list: Vec<String> = keys.iter().map(|k| format!("\"{k}\"")).collect();
+        let err = config(&format!("{REMOTE}log_key = [{}]\n", list.join(", ")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&expected), "{expected:?} in {err}");
+        assert!(!err.contains(body), "{err}");
+        assert!(err.len() < 800, "{err}");
+    }
+
+    // Keys with differing names: one named otherwise, and an Ed25519 key
+    // of another log, which is quoted, being short.
+    let renamed = endorse_core::tlog::Signer::from_seed(
+        "other-log",
+        endorse_core::tlog::Algorithm::MlDsa44,
+        &[1; 32],
+    )
+    .unwrap()
+    .verifier()
+    .to_text();
+    let err = config(&format!(
+        "{REMOTE}log_key = [\"{LOG_KEY}\", \"{renamed}\"]\n"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains(
+            "`log_key` holds keys named \"endorse-test-log\" and \"other-log\", but a log's keys \
+             all have its name"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains(&renamed[renamed.len() - 100..]), "{err}");
     let err = config(&format!(
         "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nlog_key = \"{LOG_KEY}\"\n"
     ))

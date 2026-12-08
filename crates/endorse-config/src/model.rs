@@ -92,9 +92,17 @@ pub(crate) struct ProfileModel {
     // provider = "remote": `key` is the key's name on the server.
     /// The signing server's URL.
     pub server: Option<String>,
-    /// The server's audit log key, which every signature's proof must be
-    /// signed with. Public, so a project's file may set it.
-    pub log_key: Option<String>,
+    /// The server's audit log keys, every one of which must sign each
+    /// signature's proof. Public, so a project's file may set it.
+    pub log_key: Option<LogKeyModel>,
+}
+
+/// `log_key = "…"`, or a list of keys.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum LogKeyModel {
+    One(String),
+    Many(Vec<String>),
 }
 
 /// `key = "…"` (a file path, or for PKCS#11 a label), or `key = { label, id }`.

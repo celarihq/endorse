@@ -6,6 +6,10 @@
 #   sh make.sh minisign   only the Minisign fixtures (needs only mise's minisign)
 #   sh make.sh oidc       only the OIDC fixtures (needs only OpenSSL)
 #   sh make.sh tlog       only tlog.json (needs only Go)
+# tlog-endorse.note is the other way round: endorse signs it and Go checks
+# it. To make it again, run from the repository's root
+#   ENDORSE_WRITE_FIXTURES=1 cargo test -p endorse-core --test tlog
+# then `sh make.sh tlog`, which fails if Go doesn't open it.
 set -eu
 # Git Bash would otherwise rewrite "/CN=..." and linker options as paths.
 export MSYS_NO_PATHCONV=1
@@ -124,11 +128,13 @@ fi
 
 # --- tlog: Merkle tree roots and proofs over 1000 small entries, and a
 # checkpoint signed with a test key, all made by Go's golang.org/x/mod/sumdb
-# (the program and its pinned module are in tlog/), so endorse's tree and
-# notes are checked against code it didn't write. Made at the end of a full
-# run, or alone with `sh make.sh tlog`. ---
+# (the program and its pinned modules are in tlog/), so endorse's tree and
+# notes are checked against code it didn't write. The same checkpoint is
+# also signed with an ML-DSA-44 test key by filippo.io/torchwood, and
+# endorse's own tlog-endorse.note is opened with both keys. Made at the end
+# of a full run, or alone with `sh make.sh tlog`. ---
 tlog_fixtures() {
-    (cd tlog && go run . ../tlog.json)
+    (cd tlog && go run . ../tlog.json ../tlog-endorse.note)
 }
 if [ "${1:-}" = tlog ]; then
     tlog_fixtures

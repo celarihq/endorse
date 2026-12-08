@@ -1,17 +1,24 @@
 //! Transparency logs as Go's `golang.org/x/mod/sumdb` keeps them: a Merkle
 //! tree over a log's entries (RFC 6962), checkpoints that name a tree's size
 //! and root (C2SP tlog-checkpoint), and the signed notes they travel in
-//! (C2SP signed-note, Ed25519 only).
+//! (C2SP signed-note).
 //!
 //! A checkpoint signed by a log's key commits the log to every entry it
 //! covers: an inclusion proof shows an entry is among them, and a
-//! consistency proof that a later tree keeps an earlier one whole. SHA-256
-//! and Ed25519 are the only primitives. Nothing here reads or writes files.
+//! consistency proof that a later tree keeps an earlier one whole. A key is
+//! Ed25519, which signs the note's text, or ML-DSA-44, which signs the
+//! checkpoint as C2SP tlog-cosignature lays it out; a log may sign with
+//! both. SHA-256, Ed25519 and ML-DSA-44 are the only primitives. Nothing
+//! here reads or writes files.
 
 use std::fmt;
 
 use base64ct::{Base64, Encoding};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use ml_dsa::{
+    B32, EncodedVerifyingKey, ExpandedSigningKey, MlDsa44, Signature as MlDsaSignature,
+    VerifyingKey as MlDsaVerifyingKey,
+};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
@@ -20,6 +27,12 @@ pub type Hash = [u8; 32];
 
 /// The signature type of an Ed25519 key in a signed note.
 const ED25519: u8 = 0x01;
+/// The signature type of an ML-DSA-44 key, from C2SP tlog-cosignature.
+const ML_DSA_44: u8 = 0x06;
+const ML_DSA_44_PUBLIC: usize = 1312;
+const ML_DSA_44_SIGNATURE: usize = 2420;
+/// What starts every message an ML-DSA-44 key signs.
+const SUBTREE_LABEL: &[u8] = b"subtree/v1\n\0";
 /// What starts a signature line of a note.
 const SIGNATURE_PREFIX: &str = "\u{2014} ";
 
@@ -335,11 +348,59 @@ impl Checkpoint {
     }
 }
 
+/// The kinds of key a log signs its checkpoints with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Algorithm {
+    /// Signs the note's text, as Go's `sumdb/note` does.
+    Ed25519,
+    /// Post-quantum (FIPS 204): signs the checkpoint as a C2SP
+    /// tlog-cosignature, deterministically and with an empty context.
+    MlDsa44,
+}
+
+impl Algorithm {
+    fn type_byte(self) -> u8 {
+        match self {
+            Self::Ed25519 => ED25519,
+            Self::MlDsa44 => ML_DSA_44,
+        }
+    }
+
+    fn from_type_byte(byte: u8) -> Option<Self> {
+        match byte {
+            ED25519 => Some(Self::Ed25519),
+            ML_DSA_44 => Some(Self::MlDsa44),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Algorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Ed25519 => "Ed25519",
+            Self::MlDsa44 => "ML-DSA-44",
+        })
+    }
+}
+
 /// A key's ID in a note: the first four bytes of SHA-256 over its name, a
 /// line break, its type and its public key.
-fn key_id(name: &str, public: &[u8; 32]) -> u32 {
-    let h = sha256(&[name.as_bytes(), b"\n", &[ED25519], public]);
+fn key_id(name: &str, algorithm: Algorithm, public: &[u8]) -> u32 {
+    let h = sha256(&[name.as_bytes(), b"\n", &[algorithm.type_byte()], public]);
     u32::from_be_bytes([h[0], h[1], h[2], h[3]])
+}
+
+/// The name of an ML-DSA-44 key goes into what it signs, behind a length
+/// byte.
+fn check_ml_dsa_name(name: &str) -> Result<(), Error> {
+    if name.len() > 255 {
+        return Err(Error(format!(
+            "the key's name is {} bytes, but an ML-DSA-44 key's name is at most 255",
+            name.len()
+        )));
+    }
+    Ok(())
 }
 
 /// A key's name: not empty, with no space of any kind and no `+`.
@@ -360,17 +421,59 @@ fn parse_id(text: &str) -> Option<u32> {
         .flatten()
 }
 
+/// A public key as a verifier holds it.
+#[derive(Clone)]
+enum PublicKey {
+    Ed25519(VerifyingKey),
+    MlDsa44(Box<MlDsaVerifyingKey<MlDsa44>>),
+}
+
+impl PublicKey {
+    fn algorithm(&self) -> Algorithm {
+        match self {
+            Self::Ed25519(_) => Algorithm::Ed25519,
+            Self::MlDsa44(_) => Algorithm::MlDsa44,
+        }
+    }
+
+    /// The key's bytes, without its type byte.
+    fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Ed25519(key) => key.as_bytes().to_vec(),
+            Self::MlDsa44(key) => key.encode().to_vec(),
+        }
+    }
+}
+
 /// A log's public key, which opens its notes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Verifier {
     name: String,
     id: u32,
-    key: VerifyingKey,
+    key: PublicKey,
+}
+
+impl PartialEq for Verifier {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.id == other.id
+            && self.key.algorithm() == other.key.algorithm()
+            && self.key.to_bytes() == other.key.to_bytes()
+    }
+}
+
+impl Eq for Verifier {}
+
+impl fmt::Debug for Verifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Verifier({})", self.describe())
+    }
 }
 
 impl Verifier {
-    /// Reads a key as Go's `sumdb/note` writes it: `name+ID+key`, with the
-    /// ID in eight hex digits and the key in base64 after its type byte.
+    /// Reads a key as C2SP signed-note writes it: `name+ID+key`, with the ID
+    /// in eight hex digits and the key in base64 after its type byte, 0x01
+    /// for Ed25519 or 0x06 for ML-DSA-44.
     pub fn parse(text: &str) -> Result<Self, Error> {
         let bad = |what: &str| Error(format!("not a log's public key: {what}"));
         let (name, rest) = text
@@ -382,15 +485,31 @@ impl Verifier {
         check_name(name).map_err(|e| bad(&e.0))?;
         let id = parse_id(id).ok_or_else(|| bad("its key ID isn't eight hex digits"))?;
         let bytes = Base64::decode_vec(key).map_err(|_| bad("its key isn't base64"))?;
-        let public: [u8; 32] = match bytes.split_first() {
-            Some((&ED25519, public)) => public
-                .try_into()
-                .map_err(|_| bad("its key isn't 32 bytes"))?,
-            _ => return Err(bad("its key isn't an Ed25519 key")),
+        let (&kind, public) = bytes.split_first().ok_or_else(|| bad("its key is empty"))?;
+        let algorithm = Algorithm::from_type_byte(kind).ok_or_else(|| {
+            bad(&format!(
+                "its key's type is 0x{kind:02x}, not Ed25519 (0x01) or ML-DSA-44 (0x06)"
+            ))
+        })?;
+        let key = match algorithm {
+            Algorithm::Ed25519 => {
+                let public: [u8; 32] = public
+                    .try_into()
+                    .map_err(|_| bad("its Ed25519 key isn't 32 bytes"))?;
+                PublicKey::Ed25519(
+                    VerifyingKey::from_bytes(&public)
+                        .map_err(|_| bad("its key isn't a valid Ed25519 point"))?,
+                )
+            }
+            Algorithm::MlDsa44 => {
+                check_ml_dsa_name(name).map_err(|e| bad(&e.0))?;
+                let encoded = EncodedVerifyingKey::<MlDsa44>::try_from(public).map_err(|_| {
+                    bad(&format!("its ML-DSA-44 key isn't {ML_DSA_44_PUBLIC} bytes"))
+                })?;
+                PublicKey::MlDsa44(Box::new(MlDsaVerifyingKey::decode(&encoded)))
+            }
         };
-        let key = VerifyingKey::from_bytes(&public)
-            .map_err(|_| bad("its key isn't a valid Ed25519 point"))?;
-        if key_id(name, &public) != id {
+        if key_id(name, algorithm, public) != id {
             return Err(bad("its key ID doesn't match its name and key"));
         }
         Ok(Self {
@@ -402,8 +521,8 @@ impl Verifier {
 
     /// The key as [`parse`](Self::parse) reads it.
     pub fn to_text(&self) -> String {
-        let mut bytes = vec![ED25519];
-        bytes.extend_from_slice(self.key.as_bytes());
+        let mut bytes = vec![self.key.algorithm().type_byte()];
+        bytes.extend_from_slice(&self.key.to_bytes());
         format!(
             "{}+{:08x}+{}",
             self.name,
@@ -420,44 +539,119 @@ impl Verifier {
     pub fn id(&self) -> u32 {
         self.id
     }
+
+    pub fn algorithm(&self) -> Algorithm {
+        self.key.algorithm()
+    }
+
+    /// The key in a few words for a message, `name+ID (algorithm)`: an
+    /// ML-DSA-44 key's text runs to some 1,800 characters.
+    pub fn describe(&self) -> String {
+        format!("{}+{:08x} ({})", self.name, self.id, self.algorithm())
+    }
+
+    /// Whether `signature`, from a line of a note whose text is `text`, is
+    /// this key's.
+    fn verifies(&self, text: &str, signature: &[u8]) -> bool {
+        match &self.key {
+            PublicKey::Ed25519(key) => <[u8; 64]>::try_from(signature).is_ok_and(|bytes| {
+                key.verify_strict(text.as_bytes(), &Signature::from_bytes(&bytes))
+                    .is_ok()
+            }),
+            PublicKey::MlDsa44(key) => {
+                if signature.len() != 8 + ML_DSA_44_SIGNATURE {
+                    return false;
+                }
+                let (time, signature) = signature.split_at(8);
+                let time = u64::from_be_bytes(time.try_into().unwrap_or_default());
+                let Some(checkpoint) = bare_checkpoint(text) else {
+                    return false;
+                };
+                let Ok(message) = cosigned_message(&self.name, time, &checkpoint) else {
+                    return false;
+                };
+                MlDsaSignature::<MlDsa44>::try_from(signature)
+                    .is_ok_and(|signature| key.verify_with_context(&message, &[], &signature))
+            }
+        }
+    }
+}
+
+/// A private key as a signer holds it. An ML-DSA-44 key keeps its seed,
+/// which is how its key file holds it, and its expanded form, which signs.
+enum PrivateKey {
+    Ed25519(SigningKey),
+    MlDsa44 {
+        seed: Zeroizing<[u8; 32]>,
+        key: Box<ExpandedSigningKey<MlDsa44>>,
+        public: Box<MlDsaVerifyingKey<MlDsa44>>,
+    },
 }
 
 /// A log's signing key.
 pub struct Signer {
     name: String,
     id: u32,
-    key: SigningKey,
+    key: PrivateKey,
 }
 
 impl fmt::Debug for Signer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Signer({}+{:08x})", self.name, self.id)
+        write!(
+            f,
+            "Signer({}+{:08x}, {})",
+            self.name,
+            self.id,
+            self.algorithm()
+        )
     }
 }
 
 impl Signer {
     /// A new key named `name`, from the system's random numbers.
-    pub fn generate(name: &str) -> Result<Self, Error> {
+    pub fn generate(name: &str, algorithm: Algorithm) -> Result<Self, Error> {
         let mut seed = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *seed)
             .map_err(|e| Error(format!("no random numbers for a new key: {e}")))?;
-        Self::from_seed(name, &seed)
+        Self::from_seed(name, algorithm, &seed)
     }
 
-    /// The key named `name` whose Ed25519 seed is `seed`.
-    pub fn from_seed(name: &str, seed: &[u8; 32]) -> Result<Self, Error> {
+    /// The key named `name` made from `seed`: Ed25519's seed, or
+    /// ML-DSA-44's (FIPS 204's ξ).
+    pub fn from_seed(name: &str, algorithm: Algorithm, seed: &[u8; 32]) -> Result<Self, Error> {
         check_name(name)?;
-        let key = SigningKey::from_bytes(seed);
+        let (key, public) = match algorithm {
+            Algorithm::Ed25519 => {
+                let key = SigningKey::from_bytes(seed);
+                let public = key.verifying_key().as_bytes().to_vec();
+                (PrivateKey::Ed25519(key), public)
+            }
+            Algorithm::MlDsa44 => {
+                check_ml_dsa_name(name)?;
+                let mut xi = Zeroizing::new(B32::default());
+                xi.copy_from_slice(seed);
+                let key = Box::new(ExpandedSigningKey::<MlDsa44>::from_seed(&xi));
+                let public = Box::new(key.verifying_key());
+                let bytes = public.encode().to_vec();
+                let private = PrivateKey::MlDsa44 {
+                    seed: Zeroizing::new(*seed),
+                    key,
+                    public,
+                };
+                (private, bytes)
+            }
+        };
         Ok(Self {
             name: name.to_string(),
-            id: key_id(name, key.verifying_key().as_bytes()),
+            id: key_id(name, algorithm, &public),
             key,
         })
     }
 
     /// Reads a key as Go's `note.GenerateKey` writes it:
-    /// `PRIVATE+KEY+name+ID+key`, the key being the seed after its type
-    /// byte. No error quotes the key.
+    /// `PRIVATE+KEY+name+ID+key`, the key being the 32-byte seed after its
+    /// type byte. Go writes only Ed25519 keys this way; an ML-DSA-44 key,
+    /// type 0x06, is endorse's own. No error quotes the key.
     pub fn parse(text: &str) -> Result<Self, Error> {
         let bad = |what: &str| Error(format!("not a log's signing key: {what}"));
         let rest = text
@@ -474,11 +668,15 @@ impl Signer {
         let bytes =
             Zeroizing::new(Base64::decode_vec(key).map_err(|_| bad("its key isn't base64"))?);
         let mut seed = Zeroizing::new([0u8; 32]);
-        match bytes.split_first() {
-            Some((&ED25519, rest)) if rest.len() == 32 => seed.copy_from_slice(rest),
-            _ => return Err(bad("its key isn't a 32-byte Ed25519 seed")),
+        let algorithm = match bytes.split_first() {
+            Some((&kind, rest)) if rest.len() == 32 => {
+                seed.copy_from_slice(rest);
+                Algorithm::from_type_byte(kind)
+            }
+            _ => None,
         }
-        let signer = Self::from_seed(name, &seed).map_err(|e| bad(&e.0))?;
+        .ok_or_else(|| bad("its key isn't a 32-byte Ed25519 or ML-DSA-44 seed"))?;
+        let signer = Self::from_seed(name, algorithm, &seed).map_err(|e| bad(&e.0))?;
         if signer.id != id {
             return Err(bad("its key ID doesn't match its name and key"));
         }
@@ -488,8 +686,11 @@ impl Signer {
     /// The key as [`parse`](Self::parse) reads it.
     pub fn to_text(&self) -> Zeroizing<String> {
         let mut bytes = Zeroizing::new([0u8; 33]);
-        bytes[0] = ED25519;
-        bytes[1..].copy_from_slice(self.key.as_bytes());
+        bytes[0] = self.algorithm().type_byte();
+        match &self.key {
+            PrivateKey::Ed25519(key) => bytes[1..].copy_from_slice(key.as_bytes()),
+            PrivateKey::MlDsa44 { seed, .. } => bytes[1..].copy_from_slice(&**seed),
+        }
         let encoded = Zeroizing::new(Base64::encode_string(&*bytes));
         Zeroizing::new(format!(
             "PRIVATE+KEY+{}+{:08x}+{}",
@@ -501,14 +702,90 @@ impl Signer {
         &self.name
     }
 
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn algorithm(&self) -> Algorithm {
+        match self.key {
+            PrivateKey::Ed25519(_) => Algorithm::Ed25519,
+            PrivateKey::MlDsa44 { .. } => Algorithm::MlDsa44,
+        }
+    }
+
     /// The public half.
     pub fn verifier(&self) -> Verifier {
         Verifier {
             name: self.name.clone(),
             id: self.id,
-            key: self.key.verifying_key(),
+            key: match &self.key {
+                PrivateKey::Ed25519(key) => PublicKey::Ed25519(key.verifying_key()),
+                PrivateKey::MlDsa44 { public, .. } => PublicKey::MlDsa44(public.clone()),
+            },
         }
     }
+
+    /// This key's signature over a note's `text`, after its key ID.
+    fn sign(&self, text: &str, time: u64) -> Result<Vec<u8>, Error> {
+        match &self.key {
+            PrivateKey::Ed25519(key) => Ok(key.sign(text.as_bytes()).to_bytes().to_vec()),
+            PrivateKey::MlDsa44 { key, .. } => {
+                let checkpoint = bare_checkpoint(text).ok_or_else(|| {
+                    Error(
+                        "an ML-DSA-44 key signs only a checkpoint with no extension lines, and \
+                         the note's text isn't one"
+                            .into(),
+                    )
+                })?;
+                let message = cosigned_message(&self.name, time, &checkpoint)?;
+                let signature = key
+                    .sign_deterministic(&message, &[])
+                    .map_err(|_| Error("the ML-DSA-44 key couldn't sign the checkpoint".into()))?;
+                let mut bytes = time.to_be_bytes().to_vec();
+                bytes.extend_from_slice(&signature.encode());
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+/// The checkpoint `text` is, if it is one with nothing more: no extension
+/// lines, and written as [`Checkpoint::to_text`] writes it. Only such a
+/// checkpoint can be told from what an ML-DSA-44 key signed.
+fn bare_checkpoint(text: &str) -> Option<Checkpoint> {
+    Checkpoint::parse(text)
+        .ok()
+        .filter(|checkpoint| checkpoint.to_text() == text)
+}
+
+/// What an ML-DSA-44 key named `name` signs for `checkpoint` at `time`:
+/// C2SP tlog-cosignature's message for the subtree from 0 to the
+/// checkpoint's size, which is the whole tree.
+fn cosigned_message(name: &str, time: u64, checkpoint: &Checkpoint) -> Result<Vec<u8>, Error> {
+    check_ml_dsa_name(name)?;
+    let origin = checkpoint.origin.as_bytes();
+    if origin.is_empty() || origin.len() > 255 {
+        return Err(Error(format!(
+            "the checkpoint's log name is {} bytes, but one an ML-DSA-44 key signs is 1 to 255",
+            origin.len()
+        )));
+    }
+    if i64::try_from(time).is_err() {
+        return Err(Error(format!(
+            "the time {time} is past what a signature can hold"
+        )));
+    }
+    let mut message = Vec::with_capacity(SUBTREE_LABEL.len() + name.len() + origin.len() + 58);
+    message.extend_from_slice(SUBTREE_LABEL);
+    message.push(name.len() as u8);
+    message.extend_from_slice(name.as_bytes());
+    message.extend_from_slice(&time.to_be_bytes());
+    message.push(origin.len() as u8);
+    message.extend_from_slice(origin);
+    message.extend_from_slice(&0u64.to_be_bytes());
+    message.extend_from_slice(&checkpoint.size.to_be_bytes());
+    message.extend_from_slice(&checkpoint.root);
+    Ok(message)
 }
 
 /// A note's text may hold line breaks but no other control character.
@@ -522,17 +799,18 @@ fn check_note_text(text: &str) -> Result<(), Error> {
 }
 
 /// Signs `text`, which must end with a line break, with each of `signers`:
-/// the text, an empty line, then a signature line for each.
-pub fn sign_note(text: &str, signers: &[&Signer]) -> Result<String, Error> {
+/// the text, an empty line, then a signature line for each, in the order
+/// of `signers`. An ML-DSA-44 key signs `time`, in seconds since 1970,
+/// with the checkpoint `text` must be; an Ed25519 key signs the text alone.
+pub fn sign_note(text: &str, signers: &[&Signer], time: u64) -> Result<String, Error> {
     if !text.ends_with('\n') {
         return Err(Error("a note's text must end with a line break".into()));
     }
     check_note_text(text)?;
     let mut note = format!("{text}\n");
     for signer in signers {
-        let signature = signer.key.sign(text.as_bytes());
         let mut bytes = signer.id.to_be_bytes().to_vec();
-        bytes.extend_from_slice(&signature.to_bytes());
+        bytes.extend_from_slice(&signer.sign(text, time)?);
         note.push_str(&format!(
             "{SIGNATURE_PREFIX}{} {}\n",
             signer.name,
@@ -588,42 +866,59 @@ pub fn split_note(note: &str) -> Result<(&str, Vec<NoteSignature>), Error> {
     Ok((text, signatures))
 }
 
+/// The text of `note`, and for each of `verifiers` whether a line of its
+/// verifies. A line with a verifier's name and key ID that doesn't verify
+/// is an error; lines for other keys are passed over.
+fn check_note<'a>(note: &'a str, verifiers: &[&Verifier]) -> Result<(&'a str, Vec<bool>), Error> {
+    let (text, signatures) = split_note(note)?;
+    let mut verified = vec![false; verifiers.len()];
+    for signature in &signatures {
+        for (i, verifier) in verifiers.iter().enumerate() {
+            if verifier.name != signature.name || verifier.id != signature.id {
+                continue;
+            }
+            if !verifier.verifies(text, &signature.signature) {
+                return Err(Error(format!(
+                    "the note's {} signature by the key {} doesn't verify",
+                    verifier.algorithm(),
+                    verifier.name
+                )));
+            }
+            verified[i] = true;
+        }
+    }
+    Ok((text, verified))
+}
+
 /// The text of `note` once a signature by one of `verifiers` checks out. A
 /// signature line with a verifier's name and key ID that doesn't verify is
 /// an error; lines for other keys are passed over.
 pub fn open_note<'a>(note: &'a str, verifiers: &[&Verifier]) -> Result<&'a str, Error> {
-    let (text, signatures) = split_note(note)?;
-    let mut verified = false;
-    for signature in &signatures {
-        for verifier in verifiers
-            .iter()
-            .filter(|v| v.name == signature.name && v.id == signature.id)
-        {
-            let good = <[u8; 64]>::try_from(signature.signature.as_slice())
-                .ok()
-                .is_some_and(|bytes| {
-                    verifier
-                        .key
-                        .verify_strict(text.as_bytes(), &Signature::from_bytes(&bytes))
-                        .is_ok()
-                });
-            if !good {
-                return Err(Error(format!(
-                    "the note's signature by the key {} doesn't verify",
-                    verifier.name
-                )));
-            }
-            verified = true;
-        }
-    }
-    if !verified {
-        let names: Vec<String> = verifiers.iter().map(|v| v.to_text()).collect();
+    let (text, verified) = check_note(note, verifiers)?;
+    if !verified.contains(&true) {
+        let names: Vec<String> = verifiers.iter().map(|v| v.describe()).collect();
         return Err(Error(format!(
             "the note isn't signed by {}",
             match names.as_slice() {
                 [one] => format!("the key {one}"),
                 _ => format!("any of the keys {}", names.join(", ")),
             }
+        )));
+    }
+    Ok(text)
+}
+
+/// As [`open_note`], but every one of `verifiers`, of which there must be
+/// at least one, must have a line of the note that checks out.
+pub fn open_note_by_all<'a>(note: &'a str, verifiers: &[&Verifier]) -> Result<&'a str, Error> {
+    if verifiers.is_empty() {
+        return Err(Error("there's no key to open the note with".into()));
+    }
+    let (text, verified) = check_note(note, verifiers)?;
+    if let Some((verifier, _)) = verifiers.iter().zip(&verified).find(|(_, v)| !**v) {
+        return Err(Error(format!(
+            "the note isn't signed by the key {}",
+            verifier.describe()
         )));
     }
     Ok(text)

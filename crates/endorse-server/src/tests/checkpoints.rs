@@ -3,13 +3,27 @@
 
 use std::sync::atomic::Ordering;
 
-use endorse_core::tlog::{self, Checkpoint, Signer, Verifier};
+use endorse_core::tlog::{self, Algorithm, Checkpoint, Signer, Verifier};
 use serde_json::{Map, Value};
 
 use super::*;
 use crate::audit::{beside, hex};
 
 const LONG: Duration = Duration::from_secs(10);
+
+/// The server's log keys, Ed25519 first.
+fn log_verifiers(server: &Server) -> Vec<Verifier> {
+    server
+        .log_keys()
+        .iter()
+        .map(|k| Verifier::parse(k).unwrap())
+        .collect()
+}
+
+/// The text of `note` once every one of `keys` signed it.
+fn opened_by_all<'a>(note: &'a str, keys: &[Verifier]) -> &'a str {
+    tlog::open_note_by_all(note, &keys.iter().collect::<Vec<_>>()).unwrap()
+}
 
 fn hash_item(byte: u8) -> Vec<Item> {
     vec![Item {
@@ -31,10 +45,10 @@ fn sign(server: &Server, byte: u8) -> Receipt {
     }
 }
 
-/// Checks `receipt` as a client would, with the key the server gives.
+/// Checks `receipt` as a client would, with the keys the server gives,
+/// every one of which must have signed its checkpoint.
 fn check_receipt(server: &Server, receipt: &Receipt) -> Checkpoint {
-    let key = Verifier::parse(&server.log_key()).unwrap();
-    let text = tlog::open_note(&receipt.checkpoint, &[&key]).unwrap();
+    let text = opened_by_all(&receipt.checkpoint, &log_verifiers(server));
     let checkpoint = Checkpoint::parse(text).unwrap();
     assert_eq!(checkpoint.origin, "sign.example.com");
     assert_eq!(checkpoint.size, receipt.size);
@@ -94,11 +108,27 @@ fn a_receipt_proves_the_line_is_in_the_log() {
     let setup = Setup::new("tlog-receipt");
     std::fs::create_dir_all(setup.dir.0.join("backup")).unwrap();
     let server = setup.start(&with_anchor()).unwrap();
-    let key = server.log_key();
-    assert!(key.starts_with("sign.example.com+"), "{key}");
+    let keys = server.log_keys();
+    let verifiers = log_verifiers(&server);
+    assert_eq!(keys.len(), 2);
+    assert_eq!(verifiers[0].algorithm(), Algorithm::Ed25519);
+    assert_eq!(verifiers[1].algorithm(), Algorithm::MlDsa44);
+    for key in &keys {
+        assert!(key.starts_with("sign.example.com+"), "{key}");
+    }
     let notes = setup.notes.lock().unwrap().clone();
     assert!(
-        notes.contains(&format!("the audit log's public key: {key}")),
+        notes.contains(&format!(
+            "the audit log's public keys:\n{}\n{}",
+            keys[0], keys[1]
+        )),
+        "{notes:?}"
+    );
+    assert!(
+        notes.contains(&format!(
+            "made new keys for the audit log: {}",
+            key_file(&setup).display()
+        )),
         "{notes:?}"
     );
 
@@ -116,11 +146,9 @@ fn a_receipt_proves_the_line_is_in_the_log() {
     assert_eq!(line["event"], "signed");
 
     // The later checkpoint keeps the earlier one's lines.
-    let first_root = Checkpoint::parse(
-        tlog::open_note(&first.checkpoint, &[&Verifier::parse(&key).unwrap()]).unwrap(),
-    )
-    .unwrap()
-    .root;
+    let first_root = Checkpoint::parse(opened_by_all(&first.checkpoint, &verifiers))
+        .unwrap()
+        .root;
     let mut tree = tlog::Tree::new();
     for line in &lines {
         tree.push(tlog::leaf_hash(line.as_bytes()));
@@ -151,9 +179,16 @@ fn a_receipt_proves_the_line_is_in_the_log() {
         Some(&second.checkpoint)
     );
 
-    // The key file holds the signing key, which opens what it signs.
-    let signer = Signer::parse(std::fs::read_to_string(key_file(&setup)).unwrap().trim()).unwrap();
-    assert_eq!(signer.verifier().to_text(), key);
+    // The key file holds both signing keys, one on each line, Ed25519
+    // first, and the checkpoint is signed with each at the server's time.
+    let text = std::fs::read_to_string(key_file(&setup)).unwrap();
+    let signers: Vec<Signer> = text.lines().map(|l| Signer::parse(l).unwrap()).collect();
+    let public: Vec<String> = signers.iter().map(|s| s.verifier().to_text()).collect();
+    assert_eq!(public, keys);
+    assert!(text.ends_with('\n') && !text.contains("\r"), "{text}");
+    let (_, signatures) = tlog::split_note(&second.checkpoint).unwrap();
+    assert_eq!(signatures.len(), 2);
+    assert_eq!(signatures[1].signature[..8], NOW.to_be_bytes());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -171,13 +206,13 @@ fn a_receipt_proves_the_line_is_in_the_log() {
 fn a_restart_carries_the_tree_on() {
     let setup = Setup::new("tlog-restart");
     let server = setup.start(&config_text()).unwrap();
-    let key = server.log_key();
+    let keys = server.log_keys();
     sign(&server, 1);
     sign(&server, 2);
     drop(server);
 
     let server = setup.start(&config_text()).unwrap();
-    assert_eq!(server.log_key(), key);
+    assert_eq!(server.log_keys(), keys);
     let third = sign(&server, 3);
     assert_eq!(third.index, 2);
     check_receipt(&server, &third);
@@ -297,12 +332,194 @@ fn a_checkpoint_signed_by_another_key_is_refused() {
                 size: 3,
                 root: tree.root(),
             };
-            let other = Signer::from_seed("sign.example.com", &[3; 32]).unwrap();
-            let note = tlog::sign_note(&checkpoint.to_text(), &[&other]).unwrap();
+            let other =
+                Signer::from_seed("sign.example.com", Algorithm::Ed25519, &[3; 32]).unwrap();
+            let note = tlog::sign_note(&checkpoint.to_text(), &[&other], NOW).unwrap();
             std::fs::write(checkpoint_file(setup), note).unwrap();
         },
-        "the checkpoint isn't signed by this log's key",
+        "the checkpoint isn't signed by this log's keys",
     );
+}
+
+/// The log's checkpoint of its lines now, signed by `signers`.
+fn checkpoint_of(setup: &Setup, signers: &[&Signer]) -> String {
+    let mut tree = tlog::Tree::new();
+    for line in lines_of(setup) {
+        tree.push(tlog::leaf_hash(line.as_bytes()));
+    }
+    let checkpoint = Checkpoint {
+        origin: "sign.example.com".into(),
+        size: tree.size(),
+        root: tree.root(),
+    };
+    tlog::sign_note(&checkpoint.to_text(), signers, NOW).unwrap()
+}
+
+/// The signing keys in the log's key file.
+fn key_file_signers(setup: &Setup) -> Vec<Signer> {
+    std::fs::read_to_string(key_file(setup))
+        .unwrap()
+        .lines()
+        .map(|l| Signer::parse(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_log_with_only_its_ed25519_key_gains_an_ml_dsa_key() {
+    let setup = Setup::new("tlog-upgrade");
+    let server = setup.start(&config_text()).unwrap();
+    sign(&server, 1);
+    sign(&server, 2);
+    drop(server);
+
+    // As a log from before the second key: its key file holds the Ed25519
+    // key alone, and its checkpoint that key's signature alone.
+    let ed = key_file_signers(&setup).remove(0);
+    assert_eq!(ed.algorithm(), Algorithm::Ed25519);
+    std::fs::write(key_file(&setup), format!("{}\n", *ed.to_text())).unwrap();
+    let old = checkpoint_of(&setup, &[&ed]);
+    std::fs::write(checkpoint_file(&setup), &old).unwrap();
+    let saved = setup.dir.0.join("saved.checkpoint");
+    std::fs::write(&saved, &old).unwrap();
+
+    setup.notes.lock().unwrap().clear();
+    let server = setup.start(&config_text()).unwrap();
+    let notes = setup.notes.lock().unwrap().join("\n");
+    assert!(
+        notes.contains(&format!(
+            "made a post-quantum (ML-DSA-44) key for the audit log, which signs its checkpoints \
+             beside the Ed25519 key from now on: {}",
+            key_file(&setup).display()
+        )),
+        "{notes}"
+    );
+    assert!(!notes.contains("PRIVATE+KEY"), "{notes}");
+    let signers = key_file_signers(&setup);
+    assert_eq!(signers.len(), 2);
+    assert_eq!(*signers[0].to_text(), *ed.to_text());
+    assert_eq!(signers[1].algorithm(), Algorithm::MlDsa44);
+    assert_eq!(signers[1].name(), "sign.example.com");
+    let keys = server.log_keys();
+    assert_eq!(keys[0], ed.verifier().to_text());
+    assert_eq!(keys[1], signers[1].verifier().to_text());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(key_file(&setup))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let left: Vec<String> = std::fs::read_dir(&setup.dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".new"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // From now on both keys sign, and the old checkpoint still checks out.
+    let third = sign(&server, 3);
+    check_receipt(&server, &third);
+    drop(server);
+    let found = check_log(&setup.log_path(), &[saved], &[]).unwrap();
+    assert_eq!(found.checkpoints.len(), 2);
+    assert_eq!(found.keys.len(), 2);
+
+    // Started again, nothing more is made.
+    setup.notes.lock().unwrap().clear();
+    let server = setup.start(&config_text()).unwrap();
+    assert_eq!(server.log_keys(), keys);
+    let notes = setup.notes.lock().unwrap().join("\n");
+    assert!(!notes.contains("made"), "{notes}");
+}
+
+#[test]
+fn a_checkpoint_whose_ml_dsa_line_doesnt_verify_is_refused_at_start() {
+    refused_after(
+        "tlog-bad-ml-dsa",
+        |setup, _| {
+            // The log's own checkpoint with the time in the ML-DSA-44 line
+            // changed, so that line no longer verifies while the Ed25519
+            // one does.
+            let signers = key_file_signers(setup);
+            let note = checkpoint_of(setup, &[&signers[0], &signers[1]]);
+            let (text, lines) = note.split_once("\n\n").unwrap();
+            let (ed_line, ml_line) = lines.trim_end().split_once('\n').unwrap();
+            let (ml_name, ml_signature) = ml_line.rsplit_once(' ').unwrap();
+            let mut bytes = base64ct::Base64::decode_vec(ml_signature).unwrap();
+            bytes[4 + 7] ^= 1;
+            let spoilt = format!(
+                "{text}\n\n{ed_line}\n{ml_name} {}\n",
+                base64ct::Base64::encode_string(&bytes)
+            );
+            std::fs::write(checkpoint_file(setup), spoilt).unwrap();
+        },
+        "the note's ML-DSA-44 signature by the key sign.example.com doesn't verify",
+    );
+}
+
+#[test]
+fn a_key_file_that_isnt_one_logs_keys_is_refused() {
+    let setup = Setup::new("tlog-key-files");
+    drop(setup.start(&config_text()).unwrap());
+    let signers = key_file_signers(&setup);
+    let (ed, ml) = (&signers[0], &signers[1]);
+    let other = |name: &str, algorithm| Signer::from_seed(name, algorithm, &[4; 32]).unwrap();
+    let ed2 = other("sign.example.com", Algorithm::Ed25519);
+    let ml2 = other("sign.example.com", Algorithm::MlDsa44);
+    let renamed = other("other.example.com", Algorithm::MlDsa44);
+    let path = key_file(&setup);
+    let shown = path.display().to_string();
+    for (lines, expected) in [
+        (
+            vec![ed, &ed2, ml],
+            format!("{shown} holds 2 Ed25519 keys, but an audit log has one"),
+        ),
+        (
+            vec![ed, ml, &ml2],
+            format!("{shown} holds 2 ML-DSA-44 keys, but an audit log has one at most"),
+        ),
+        (
+            vec![ed, &renamed],
+            format!(
+                "{shown} holds keys named \"sign.example.com\" and \"other.example.com\", but an \
+                 audit log's keys all have its name"
+            ),
+        ),
+        (
+            vec![ml],
+            format!("{shown} holds no Ed25519 key, which every audit log has"),
+        ),
+    ] {
+        let text: String = lines
+            .iter()
+            .map(|s| format!("{}\n", *s.to_text()))
+            .collect();
+        std::fs::write(&path, &text).unwrap();
+        let err = setup.start(&config_text()).err().unwrap().to_string();
+        assert!(err.contains(&expected), "expected {expected:?} in: {err}");
+        assert!(!err.contains("PRIVATE+KEY"), "{err}");
+        // Nothing was added to it.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+    std::fs::write(
+        &path,
+        format!("{}\nnot a key\n{}\n", *ed.to_text(), *ml.to_text()),
+    )
+    .unwrap();
+    let err = setup.start(&config_text()).err().unwrap().to_string();
+    assert!(
+        err.contains(&format!(
+            "{shown}: line 2: not a log's signing key: it doesn't start with PRIVATE+KEY+"
+        )),
+        "{err}"
+    );
+
+    // In either order, the file is the log's.
+    std::fs::write(&path, format!("{}\n{}\n", *ml.to_text(), *ed.to_text())).unwrap();
+    let server = setup.start(&config_text()).unwrap();
+    assert_eq!(server.log_keys()[0], ed.verifier().to_text());
 }
 
 #[test]
@@ -369,7 +586,8 @@ fn a_failing_anchor_neither_stops_nor_slows_signing() {
 fn check_log_matches_the_log_with_its_checkpoints() {
     let setup = Setup::new("tlog-check-log");
     let server = setup.start(&config_text()).unwrap();
-    let key = server.log_key();
+    let keys = server.log_keys();
+    let verifiers = log_verifiers(&server);
     let first = sign(&server, 1);
     sign(&server, 2);
     drop(server);
@@ -378,47 +596,88 @@ fn check_log_matches_the_log_with_its_checkpoints() {
     std::fs::write(&saved, &first.checkpoint).unwrap();
 
     // With the key file beside the log.
-    let found = check_log(&path, std::slice::from_ref(&saved), None).unwrap();
+    let found = check_log(&path, std::slice::from_ref(&saved), &[]).unwrap();
     assert_eq!(found.lines, 2);
     assert_eq!(
         found.checkpoints,
         [(checkpoint_file(&setup), 2), (saved.clone(), 1)]
     );
-    assert_eq!(found.key.as_deref(), Some(key.as_str()));
+    assert_eq!(found.keys, verifiers);
     let mut tree = tlog::Tree::new();
     for line in lines_of(&setup) {
         tree.push(tlog::leaf_hash(line.as_bytes()));
     }
     assert_eq!(found.root, tree.root());
 
-    // With the key given, and with none at all.
-    let found = check_log(&path, std::slice::from_ref(&saved), Some(&key)).unwrap();
-    assert_eq!(found.key.as_deref(), Some(key.as_str()));
-    let other = Signer::from_seed("sign.example.com", &[3; 32])
+    // With the keys given, one or both, and with none at all.
+    for given in [&keys[..], &keys[..1], &keys[1..]] {
+        let found = check_log(&path, std::slice::from_ref(&saved), given).unwrap();
+        let texts: Vec<String> = found.keys.iter().map(Verifier::to_text).collect();
+        assert_eq!(texts, given);
+        assert_eq!(found.checkpoints.len(), 2);
+    }
+    let other = Signer::from_seed("sign.example.com", Algorithm::Ed25519, &[3; 32])
         .unwrap()
         .verifier()
         .to_text();
-    let err = check_log(&path, &[], Some(&other)).unwrap_err().to_string();
+    let err = check_log(&path, &[], std::slice::from_ref(&other))
+        .unwrap_err()
+        .to_string();
     assert!(
-        err.contains("the checkpoint isn't signed by this log's key"),
+        err.contains("the checkpoint isn't signed by this log's keys"),
         "{err}"
     );
-    let err = check_log(&path, &[], Some("not a key"))
+    // A wrong ML-DSA-44 key: alone it opens nothing, beside the Ed25519 key
+    // the Ed25519 line is enough.
+    let wrong_ml = Signer::from_seed("sign.example.com", Algorithm::MlDsa44, &[3; 32])
+        .unwrap()
+        .verifier()
+        .to_text();
+    let err = check_log(&path, &[], std::slice::from_ref(&wrong_ml))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("the checkpoint isn't signed by this log's keys"),
+        "{err}"
+    );
+    assert!(!err.contains(&wrong_ml[100..]), "{err}");
+    check_log(&path, &[], &[keys[0].clone(), wrong_ml]).unwrap();
+    let err = check_log(&path, &[], &["not a key".to_string()])
         .unwrap_err()
         .to_string();
     assert!(err.starts_with("--key: not a log's public key"), "{err}");
+    let renamed = Signer::from_seed("other.example.com", Algorithm::MlDsa44, &[3; 32])
+        .unwrap()
+        .verifier()
+        .to_text();
+    let err = check_log(&path, &[], &[keys[0].clone(), renamed])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("--key: the keys are named \"sign.example.com\" and \"other.example.com\""),
+        "{err}"
+    );
+    let key_text = std::fs::read_to_string(key_file(&setup)).unwrap();
     std::fs::remove_file(key_file(&setup)).unwrap();
-    let found = check_log(&path, std::slice::from_ref(&saved), None).unwrap();
-    assert_eq!(found.key, None);
+    let found = check_log(&path, std::slice::from_ref(&saved), &[]).unwrap();
+    assert!(found.keys.is_empty());
     assert_eq!(found.checkpoints.len(), 2);
+    // A key file that isn't a log's is refused here too.
+    std::fs::write(key_file(&setup), "not a key\n").unwrap();
+    let err = check_log(&path, &[], &[]).unwrap_err().to_string();
+    assert!(
+        err.contains("audit.jsonl.key: line 1: not a log's signing key"),
+        "{err}"
+    );
+    std::fs::write(key_file(&setup), key_text).unwrap();
 
-    // A log changed under its checkpoints, with and without the key.
+    // A log changed under its checkpoints, with and without the keys.
     let good = setup.log_text();
     let mut lines = lines_of(&setup);
     lines[0] = lines[0].replace("\"signed\"", "\"failed\"");
     std::fs::write(&path, rechained(&lines)).unwrap();
-    for key in [None, Some(key.as_str())] {
-        let err = check_log(&path, &[], key).unwrap_err().to_string();
+    for given in [&[][..], &keys[..]] {
+        let err = check_log(&path, &[], given).unwrap_err().to_string();
         assert!(
             err.contains(&format!(
                 "doesn't match {}: the log's first 2 lines aren't the ones",
@@ -429,11 +688,11 @@ fn check_log_matches_the_log_with_its_checkpoints() {
     }
     // The first line alone.
     std::fs::write(&path, good.lines().next().unwrap().to_string() + "\n").unwrap();
-    let err = check_log(&path, &[], None).unwrap_err().to_string();
+    let err = check_log(&path, &[], &[]).unwrap_err().to_string();
     assert!(err.contains("lines were removed from the end"), "{err}");
-    let found = check_log(&path, std::slice::from_ref(&saved), None);
+    let found = check_log(&path, std::slice::from_ref(&saved), &[]);
     assert!(found.is_err());
     std::fs::remove_file(checkpoint_file(&setup)).unwrap();
-    let found = check_log(&path, std::slice::from_ref(&saved), None).unwrap();
+    let found = check_log(&path, std::slice::from_ref(&saved), &[]).unwrap();
     assert_eq!(found.checkpoints, [(saved, 1)]);
 }

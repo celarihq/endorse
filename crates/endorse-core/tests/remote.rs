@@ -15,7 +15,7 @@ use der::Encode;
 use endorse_core::authenticode::{self, SignOptions, Signature, Subject};
 use endorse_core::backend::RustCrypto;
 use endorse_core::remote::{Outcome, RemoteKey, RemoteLog, RemoteOptions, TokenSource};
-use endorse_core::tlog::{self, Checkpoint, Signer, Tree, Verifier};
+use endorse_core::tlog::{self, Algorithm, Checkpoint, Signer, Tree, Verifier};
 use endorse_core::web::{Method, Request, Response, Web};
 use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 use serde_json::{Value, json};
@@ -106,15 +106,26 @@ enum Spoil {
     OtherKey,
     OtherOrigin,
     NoProof,
+    /// The checkpoint is signed by the Ed25519 key alone.
+    NoMlDsa,
 }
 
-/// The log's name, and its key's.
+/// The log's name, and its keys'.
 const ORIGIN: &str = "sign.example.test";
 
-/// The server's audit log, as far as proofs go: a tree, and a key that
-/// signs its checkpoints.
+/// When the fake logs sign their checkpoints.
+const SIGNED_AT: u64 = 1_765_000_000;
+
+/// The log's ML-DSA-44 key.
+fn ml_dsa_signer() -> Signer {
+    Signer::from_seed(ORIGIN, Algorithm::MlDsa44, &[5; 32]).unwrap()
+}
+
+/// The server's audit log, as far as proofs go: a tree, and the keys that
+/// sign its checkpoints.
 struct FakeLog {
     signer: Signer,
+    ml_signer: Signer,
     tree: RefCell<Tree>,
     spoil: Cell<Spoil>,
 }
@@ -129,14 +140,21 @@ impl FakeLog {
             ));
         }
         Self {
-            signer: Signer::from_seed(ORIGIN, &[5; 32]).unwrap(),
+            signer: Signer::from_seed(ORIGIN, Algorithm::Ed25519, &[5; 32]).unwrap(),
+            ml_signer: ml_dsa_signer(),
             tree: RefCell::new(tree),
             spoil: Cell::new(Spoil::Nothing),
         }
     }
 
+    /// The Ed25519 key.
     fn key(&self) -> Verifier {
         self.signer.verifier()
+    }
+
+    /// Both keys, Ed25519 first.
+    fn keys(&self) -> Vec<Verifier> {
+        vec![self.signer.verifier(), self.ml_signer.verifier()]
     }
 
     /// Records `signature` and gives the proof of it, spoilt as told.
@@ -178,13 +196,13 @@ impl FakeLog {
             },
             root: tree.root(),
         };
-        let other = Signer::from_seed(ORIGIN, &[6; 32]).unwrap();
-        let signer = if spoil == Spoil::OtherKey {
-            &other
-        } else {
-            &self.signer
+        let other = Signer::from_seed(ORIGIN, Algorithm::Ed25519, &[6; 32]).unwrap();
+        let signers = match spoil {
+            Spoil::OtherKey => vec![&other, &self.ml_signer],
+            Spoil::NoMlDsa => vec![&self.signer],
+            _ => vec![&self.signer, &self.ml_signer],
         };
-        let note = tlog::sign_note(&checkpoint.to_text(), &[signer]).unwrap();
+        let note = tlog::sign_note(&checkpoint.to_text(), &signers, SIGNED_AT).unwrap();
         let proof: Vec<String> = proof.iter().map(|h| Base64::encode_string(h)).collect();
         Some(json!({
             "index": index,
@@ -395,7 +413,7 @@ fn options(token: TokenSource) -> RemoteOptions {
             "CF-Access-Client-Secret".into(),
             Zeroizing::new(HEADER_VALUE.into()),
         )],
-        log_key: None,
+        log_keys: Vec::new(),
     }
 }
 
@@ -710,9 +728,9 @@ fn headers_go_with_every_request_and_secrets_stay_out_of_errors() {
     }
 }
 
-fn open_pinned(fake: &Fake, key: Option<Verifier>) -> RemoteKey<&Fake> {
+fn open_pinned(fake: &Fake, keys: Vec<Verifier>) -> RemoteKey<&Fake> {
     let options = RemoteOptions {
-        log_key: key,
+        log_keys: keys,
         ..options(fixed())
     };
     RemoteKey::open_with(fake, &options, sleep, now).unwrap()
@@ -720,26 +738,72 @@ fn open_pinned(fake: &Fake, key: Option<Verifier>) -> RemoteKey<&Fake> {
 
 #[test]
 fn a_proof_that_the_signature_was_logged_is_checked() {
-    for pinned in [false, true] {
+    for pinned in [0, 1, 2] {
         let fake = Fake::with_log();
         let log = fake.audit.as_ref().unwrap();
-        let key = open_pinned(&fake, pinned.then(|| log.key()));
+        let key = open_pinned(&fake, log.keys()[..pinned].to_vec());
         assert_eq!(key.log_checkpoint(), None);
         sign(&key).unwrap();
         let note = key.log_checkpoint().unwrap();
-        let text = tlog::open_note(&note, &[&log.key()]).unwrap();
+        let keys = log.keys();
+        let text = tlog::open_note_by_all(&note, &[&keys[0], &keys[1]]).unwrap();
         assert_eq!(Checkpoint::parse(text).unwrap().size, 6);
     }
 
     // A server that sends no proof is taken as one from before proofs,
     // unless the profile names the log's key.
     let fake = Fake::new(&[]);
-    sign(&open_pinned(&fake, None)).unwrap();
+    sign(&open_pinned(&fake, Vec::new())).unwrap();
+}
+
+#[test]
+fn a_checkpoint_must_be_signed_by_every_pinned_key() {
+    // With both keys pinned, a checkpoint the ML-DSA-44 key didn't sign is
+    // refused, and the key named.
+    let fake = Fake::with_log();
+    let log = fake.audit.as_ref().unwrap();
+    log.spoil.set(Spoil::NoMlDsa);
+    let key = open_pinned(&fake, log.keys());
+    let err = sign(&key).unwrap_err().to_string();
+    assert!(
+        err.contains(&format!(
+            "its checkpoint: the note isn't signed by the key {}",
+            log.ml_signer.verifier().describe()
+        )),
+        "{err}"
+    );
+    assert!(err.contains("(ML-DSA-44)"), "{err}");
+    assert_eq!(key.log_checkpoint(), None);
+
+    // With the Ed25519 key alone pinned, as a profile from before the
+    // second key has it, the same checkpoint is enough.
+    let key = open_pinned(&fake, vec![log.key()]);
+    sign(&key).unwrap();
+    assert!(key.log_checkpoint().is_some());
+
+    // The ML-DSA-44 key alone pinned, and a line of its that doesn't verify.
+    log.spoil.set(Spoil::Nothing);
+    let key = open_pinned(&fake, vec![log.ml_signer.verifier()]);
+    sign(&key).unwrap();
+    let wrong = Signer::from_seed(ORIGIN, Algorithm::MlDsa44, &[6; 32])
+        .unwrap()
+        .verifier();
+    let key = open_pinned(&fake, vec![log.key(), wrong.clone()]);
+    let err = sign(&key).unwrap_err().to_string();
+    assert!(
+        err.contains(&format!(
+            "the note isn't signed by the key {}",
+            wrong.describe()
+        )),
+        "{err}"
+    );
 }
 
 #[test]
 fn a_proof_that_doesnt_hold_is_refused() {
-    let other_key = Signer::from_seed(ORIGIN, &[6; 32]).unwrap().verifier();
+    let other_key = Signer::from_seed(ORIGIN, Algorithm::Ed25519, &[6; 32])
+        .unwrap()
+        .verifier();
     for (spoil, pinned, expected) in [
         (
             Spoil::OtherSignature,
@@ -781,7 +845,7 @@ fn a_proof_that_doesnt_hold_is_refused() {
         let fake = Fake::with_log();
         let log = fake.audit.as_ref().unwrap();
         log.spoil.set(spoil);
-        let key = open_pinned(&fake, pinned.then(|| log.key()));
+        let key = open_pinned(&fake, if pinned { log.keys() } else { Vec::new() });
         let err = sign(&key).unwrap_err().to_string();
         assert!(
             err.starts_with(
@@ -796,12 +860,12 @@ fn a_proof_that_doesnt_hold_is_refused() {
 
     // The log's own key, when the profile pins another.
     let fake = Fake::with_log();
-    let key = open_pinned(&fake, Some(other_key.clone()));
+    let key = open_pinned(&fake, vec![other_key.clone()]);
     let err = sign(&key).unwrap_err().to_string();
     assert!(
         err.contains(&format!(
             "its checkpoint: the note isn't signed by the key {}",
-            other_key.to_text()
+            other_key.describe()
         )),
         "{err}"
     );
@@ -852,7 +916,7 @@ impl Web for FakeItem {
 fn the_largest_checkpoint_is_kept() {
     let fake = Fake::with_log();
     let log = fake.audit.as_ref().unwrap();
-    let key = open_pinned(&fake, Some(log.key()));
+    let key = open_pinned(&fake, log.keys());
     for _ in 0..3 {
         sign(&key).unwrap();
     }
@@ -889,23 +953,24 @@ fn log_tree(lines: u64, changed: Option<u64>) -> Tree {
     tree
 }
 
+/// The log's Ed25519 key.
 fn log_signer() -> Signer {
-    Signer::from_seed(ORIGIN, &[5; 32]).unwrap()
+    Signer::from_seed(ORIGIN, Algorithm::Ed25519, &[5; 32]).unwrap()
 }
 
-/// Another key by the same name.
+/// Another Ed25519 key by the same name.
 fn other_signer() -> Signer {
-    Signer::from_seed(ORIGIN, &[6; 32]).unwrap()
+    Signer::from_seed(ORIGIN, Algorithm::Ed25519, &[6; 32]).unwrap()
 }
 
-/// The checkpoint of the first `size` lines of `tree`, signed by `signer`.
-fn log_note(signer: &Signer, origin: &str, tree: &Tree, size: u64) -> String {
+/// The checkpoint of the first `size` lines of `tree`, signed by `signers`.
+fn log_note(signers: &[&Signer], origin: &str, tree: &Tree, size: u64) -> String {
     let checkpoint = Checkpoint {
         origin: origin.into(),
         size,
         root: tree.root_at(size).unwrap(),
     };
-    tlog::sign_note(&checkpoint.to_text(), &[signer]).unwrap()
+    tlog::sign_note(&checkpoint.to_text(), signers, SIGNED_AT).unwrap()
 }
 
 /// What a log server gets wrong in its answers.
@@ -917,12 +982,17 @@ enum Lie {
     FromDiffers,
     OtherOrigin,
     OtherKey,
+    /// Its checkpoints are signed by its Ed25519 key alone.
+    NoMlDsa,
 }
 
 /// A signing server's audit log, as `GET /v1/log` and
 /// `GET /v1/log/consistency` show it.
 struct LogServer {
     signer: Signer,
+    ml_signer: Signer,
+    /// What `GET /v1/log` gives as `keys`, when not the two keys' texts.
+    stated: Option<Value>,
     /// The log's lines now.
     tree: Tree,
     lie: Lie,
@@ -938,6 +1008,8 @@ impl LogServer {
     fn new(tree: Tree) -> Self {
         Self {
             signer: log_signer(),
+            ml_signer: ml_dsa_signer(),
+            stated: None,
             tree,
             lie: Lie::Nothing,
             refusals: Cell::new(0),
@@ -965,11 +1037,22 @@ impl LogServer {
     /// The checkpoint of the log now, with the lie told about it.
     fn note(&self) -> String {
         let size = self.tree.size();
+        let both = [&self.signer, &self.ml_signer];
         match self.lie {
-            Lie::OtherOrigin => log_note(&self.signer, "other.example", &self.tree, size),
-            Lie::OtherKey => log_note(&other_signer(), ORIGIN, &self.tree, size),
-            _ => log_note(&self.signer, ORIGIN, &self.tree, size),
+            Lie::OtherOrigin => log_note(&both, "other.example", &self.tree, size),
+            Lie::OtherKey => log_note(
+                &[&other_signer(), &self.ml_signer],
+                ORIGIN,
+                &self.tree,
+                size,
+            ),
+            Lie::NoMlDsa => log_note(&[&self.signer], ORIGIN, &self.tree, size),
+            _ => log_note(&both, ORIGIN, &self.tree, size),
         }
+    }
+
+    fn keys(&self) -> Vec<Verifier> {
+        vec![self.signer.verifier(), self.ml_signer.verifier()]
     }
 
     fn consistency(&self, from: u64) -> Response {
@@ -1040,10 +1123,12 @@ impl Web for LogServer {
             .strip_prefix(SERVER)
             .expect("only the server and GitHub are asked");
         if path == "/v1/log" {
+            let texts: Vec<String> = self.keys().iter().map(Verifier::to_text).collect();
+            let keys = self.stated.clone().unwrap_or_else(|| json!(texts));
             return Ok(json_response(
                 200,
                 &[],
-                json!({ "key": self.signer.verifier().to_text(), "checkpoint": self.note() }),
+                json!({ "keys": keys, "checkpoint": self.note() }),
             ));
         }
         let from = path
@@ -1056,28 +1141,32 @@ impl Web for LogServer {
 fn open_log(
     server: &LogServer,
     token: TokenSource,
-    pinned: Option<Verifier>,
+    pinned: Vec<Verifier>,
 ) -> RemoteLog<&LogServer> {
     let options = RemoteOptions {
-        log_key: pinned,
+        log_keys: pinned,
         ..options(token)
     };
     RemoteLog::open_with(server, &options, sleep, now).unwrap()
 }
 
-/// A checkpoint kept from when the honest log had `size` of its lines.
+/// A checkpoint kept from when the honest log had `size` of its lines,
+/// and only its Ed25519 key.
 fn saved(size: u64) -> String {
-    log_note(&log_signer(), ORIGIN, &log_tree(size, None), size)
+    log_note(&[&log_signer()], ORIGIN, &log_tree(size, None), size)
 }
 
-fn pinned() -> Option<Verifier> {
-    Some(log_signer().verifier())
+/// Both of the log's keys, as a profile pins them.
+fn pinned() -> Vec<Verifier> {
+    vec![log_signer().verifier(), ml_dsa_signer().verifier()]
 }
 
 #[test]
 fn a_log_that_grew_keeps_what_the_checkpoint_covers() {
-    for key in [pinned(), None] {
-        let checked = key.is_some();
+    // The saved checkpoints have only the Ed25519 line, from before the
+    // log's second key; the server's current ones have both.
+    for key in [pinned(), vec![log_signer().verifier()], Vec::new()] {
+        let checked = !key.is_empty();
         for (from, now) in [(5, 8), (1, 8), (0, 8), (8, 8), (0, 0)] {
             let server = LogServer::new(log_tree(now, None));
             let check = open_log(&server, fixed(), key.clone())
@@ -1101,22 +1190,66 @@ fn a_log_that_grew_keeps_what_the_checkpoint_covers() {
 
 #[test]
 fn a_log_with_fewer_lines_lost_some() {
-    for key in [pinned(), None] {
+    for key in [pinned(), Vec::new()] {
         let server = LogServer::new(log_tree(3, None));
         let check = open_log(&server, fixed(), key.clone())
             .check(&saved(5))
             .unwrap();
         assert_eq!(check.outcome, Outcome::Removed);
         assert_eq!(check.current.size, 3);
-        assert_eq!(check.signatures_checked, key.is_some());
+        assert_eq!(check.signatures_checked, !key.is_empty());
     }
+}
+
+#[test]
+fn a_current_checkpoint_must_be_signed_by_every_pinned_key() {
+    // A saved one-signature checkpoint is enough, but the server's current
+    // one must carry a line by each pinned key.
+    let server = LogServer::lying(log_tree(8, None), Lie::NoMlDsa);
+    let err = open_log(&server, fixed(), pinned())
+        .check(&saved(5))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "its checkpoint: the note isn't signed by the key {}",
+            ml_dsa_signer().verifier().describe()
+        )),
+        "{err}"
+    );
+    // The profile that pins the Ed25519 key alone takes it.
+    let check = open_log(&server, fixed(), vec![log_signer().verifier()])
+        .check(&saved(5))
+        .unwrap();
+    assert_eq!(check.outcome, Outcome::Grown);
+
+    // A saved checkpoint signed by neither pinned key is refused.
+    let server = LogServer::new(log_tree(8, None));
+    let theirs = log_note(&[&other_signer()], ORIGIN, &log_tree(5, None), 5);
+    let err = open_log(&server, fixed(), pinned())
+        .check(&theirs)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("the saved checkpoint isn't one of this log's: the note isn't signed by"),
+        "{err}"
+    );
+    // One signed by both is taken too.
+    let both = log_note(
+        &[&log_signer(), &ml_dsa_signer()],
+        ORIGIN,
+        &log_tree(5, None),
+        5,
+    );
+    let check = open_log(&server, fixed(), pinned()).check(&both).unwrap();
+    assert_eq!(check.outcome, Outcome::Grown);
 }
 
 #[test]
 fn a_log_whose_early_lines_differ_was_changed() {
     // The server's proof is honest about its own tree, which differs from
     // the one the checkpoint was made over in its second line.
-    for key in [pinned(), None] {
+    for key in [pinned(), Vec::new()] {
         for now in [8, 5] {
             let server = LogServer::new(log_tree(now, Some(1)));
             let check = open_log(&server, fixed(), key.clone())
@@ -1139,7 +1272,7 @@ fn an_answer_that_doesnt_fit_the_question_is_refused() {
     for (lie, key, expected) in [
         (
             Lie::SizeDiffers,
-            None,
+            Vec::new(),
             "its checkpoint is for 8 lines, but its proof for 9",
         ),
         (
@@ -1149,7 +1282,7 @@ fn an_answer_that_doesnt_fit_the_question_is_refused() {
         ),
         (
             Lie::OtherOrigin,
-            None,
+            Vec::new(),
             "its checkpoint is for the log \"other.example\", and the saved one for \
              \"sign.example.test\"",
         ),
@@ -1176,14 +1309,16 @@ fn an_answer_that_doesnt_fit_the_question_is_refused() {
 
     // Unchecked, another key's checkpoint is taken as the server gives it.
     let server = LogServer::lying(log_tree(8, None), Lie::OtherKey);
-    let check = open_log(&server, fixed(), None).check(&saved(5)).unwrap();
+    let check = open_log(&server, fixed(), Vec::new())
+        .check(&saved(5))
+        .unwrap();
     assert_eq!(check.outcome, Outcome::Grown);
     assert!(!check.signatures_checked);
 
     // A log of the right size under another key's checkpoint, when that
     // other key is the one pinned: the saved checkpoint is refused first.
     let server = LogServer::new(log_tree(8, None));
-    let err = open_log(&server, fixed(), Some(other))
+    let err = open_log(&server, fixed(), vec![other])
         .check(&saved(5))
         .unwrap_err()
         .to_string();
@@ -1199,13 +1334,13 @@ fn an_answer_that_doesnt_fit_the_question_is_refused() {
 #[test]
 fn a_saved_file_must_be_a_checkpoint() {
     let server = LogServer::new(log_tree(8, None));
-    let not_a_checkpoint = tlog::sign_note("hello\n", &[&log_signer()]).unwrap();
+    let not_a_checkpoint = tlog::sign_note("hello\n", &[&log_signer()], SIGNED_AT).unwrap();
     for (text, expected) in [
         ("hello\n", "not a signed note"),
         ("", "not a signed note"),
         (not_a_checkpoint.as_str(), "not a checkpoint"),
     ] {
-        for key in [pinned(), None] {
+        for key in [pinned(), Vec::new()] {
             let err = open_log(&server, fixed(), key)
                 .check(text)
                 .unwrap_err()
@@ -1219,7 +1354,7 @@ fn a_saved_file_must_be_a_checkpoint() {
     }
 
     // A checkpoint of another log, by another key of the same name.
-    let theirs = log_note(&other_signer(), ORIGIN, &log_tree(5, None), 5);
+    let theirs = log_note(&[&other_signer()], ORIGIN, &log_tree(5, None), 5);
     let err = open_log(&server, fixed(), pinned())
         .check(&theirs)
         .unwrap_err()
@@ -1229,7 +1364,7 @@ fn a_saved_file_must_be_a_checkpoint() {
         "{err}"
     );
     // And of a log by another name, signed by this log's key.
-    let renamed = log_note(&log_signer(), "other.example", &log_tree(5, None), 5);
+    let renamed = log_note(&[&log_signer()], "other.example", &log_tree(5, None), 5);
     let err = open_log(&server, fixed(), pinned())
         .check(&renamed)
         .unwrap_err()
@@ -1239,31 +1374,99 @@ fn a_saved_file_must_be_a_checkpoint() {
 }
 
 #[test]
-fn show_gives_the_logs_key_and_checkpoint() {
+fn show_gives_the_logs_keys_and_checkpoint() {
     let server = LogServer::new(log_tree(8, None));
-    for key in [pinned(), None] {
+    let [ed, ml] = <[Verifier; 2]>::try_from(pinned()).unwrap();
+    for (key, unpinned) in [
+        (pinned(), vec![]),
+        (vec![ed.clone()], vec![ml.clone()]),
+        (vec![ml.clone()], vec![ed.clone()]),
+        (Vec::new(), pinned()),
+    ] {
         let state = open_log(&server, fixed(), key.clone()).show().unwrap();
-        assert_eq!(state.key, log_signer().verifier());
+        assert_eq!(state.keys, pinned());
+        assert_eq!(state.unpinned, unpinned, "{key:?}");
         assert_eq!(state.checkpoint.size, 8);
         assert_eq!(state.checkpoint.origin, ORIGIN);
         assert_eq!(state.note, server.note());
-        assert_eq!(state.signature_checked, key.is_some());
+        assert_eq!(state.signature_checked, !key.is_empty());
     }
 
-    let other = other_signer().verifier();
-    let err = open_log(&server, fixed(), Some(other.clone()))
+    // A pinned key the server doesn't state.
+    let other = Signer::from_seed(ORIGIN, Algorithm::MlDsa44, &[6; 32])
+        .unwrap()
+        .verifier();
+    let err = open_log(&server, fixed(), vec![ed.clone(), other.clone()])
         .show()
         .unwrap_err()
         .to_string();
     assert_eq!(
         err,
         format!(
-            "the signing server at {SERVER} gives {} as its audit log's key, but the profile's \
-             `log_key` is {}: the server's log isn't the one the profile's `log_key` names",
-            log_signer().verifier().to_text(),
-            other.to_text()
+            "the signing server at {SERVER} gives {} and {} as its audit log's keys, but the \
+             profile's `log_key` pins {}, which isn't among them: the server's log isn't the \
+             one the profile's `log_key` names",
+            ed.describe(),
+            ml.describe(),
+            other.describe()
         )
     );
+    // No error quotes a whole ML-DSA-44 key.
+    assert!(err.len() < 600, "{err}");
+}
+
+#[test]
+fn show_refuses_keys_or_a_checkpoint_that_dont_fit() {
+    // A checkpoint without a line by one of the keys the server states.
+    let server = LogServer::lying(log_tree(8, None), Lie::NoMlDsa);
+    let err = open_log(&server, fixed(), Vec::new())
+        .show()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "gave a checkpoint of its audit log that doesn't open with the keys it gave: the \
+             note isn't signed by the key {}",
+            ml_dsa_signer().verifier().describe()
+        )),
+        "{err}"
+    );
+
+    let other_name = Signer::from_seed("other.example", Algorithm::MlDsa44, &[5; 32])
+        .unwrap()
+        .verifier();
+    for (stated, expected) in [
+        (
+            json!([log_signer().verifier().to_text(), other_name.to_text()]),
+            "gave keys for its audit log with different names, \"sign.example.test\" and \
+             \"other.example\"",
+        ),
+        (
+            json!(["not a key"]),
+            "gave a key for its audit log that endorse can't read: not a log's public key",
+        ),
+        (json!([]), "its audit log's keys"),
+        (json!("one key"), "its audit log's keys"),
+        (json!([7]), "its audit log's keys"),
+    ] {
+        let mut server = LogServer::new(log_tree(8, None));
+        server.stated = Some(stated.clone());
+        let err = open_log(&server, fixed(), Vec::new())
+            .show()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{stated}: {err}");
+    }
+
+    // A server that states only its Ed25519 key, as one from before the
+    // second key did, is shown as it is.
+    let mut server = LogServer::lying(log_tree(8, None), Lie::NoMlDsa);
+    server.stated = Some(json!([log_signer().verifier().to_text()]));
+    let state = open_log(&server, fixed(), vec![log_signer().verifier()])
+        .show()
+        .unwrap();
+    assert_eq!(state.keys, [log_signer().verifier()]);
+    assert!(state.unpinned.is_empty());
 }
 
 #[test]
@@ -1289,7 +1492,7 @@ fn asking_about_the_log_refreshes_githubs_token_once() {
 
     let server = LogServer::new(log_tree(8, None));
     server.refusals.set(2);
-    let err = open_log(&server, github(), None)
+    let err = open_log(&server, github(), Vec::new())
         .show()
         .unwrap_err()
         .to_string();
@@ -1299,7 +1502,7 @@ fn asking_about_the_log_refreshes_githubs_token_once() {
     // A fixed token isn't fetched again.
     let server = LogServer::new(log_tree(8, None));
     server.refusals.set(1);
-    let err = open_log(&server, fixed(), None)
+    let err = open_log(&server, fixed(), Vec::new())
         .check(&saved(5))
         .unwrap_err()
         .to_string();
@@ -1311,15 +1514,16 @@ fn asking_about_the_log_refreshes_githubs_token_once() {
 fn no_secret_is_quoted_when_asking_about_the_log() {
     let mut server = LogServer::new(log_tree(8, None));
     server.refuse_with = Some(format!("you sent {FIXED_TOKEN} and {HEADER_VALUE}"));
-    let err = open_log(&server, fixed(), None)
+    let err = open_log(&server, fixed(), Vec::new())
         .check(&saved(5))
         .unwrap_err()
         .to_string();
     assert_eq!(err, "the signing server: you sent [hidden] and [hidden]");
 
-    // A key named after the token, quoted when it isn't the one pinned.
+    // Keys named after the token, quoted when they aren't the ones pinned.
     let mut server = LogServer::new(log_tree(8, None));
-    server.signer = Signer::from_seed(FIXED_TOKEN, &[7; 32]).unwrap();
+    server.signer = Signer::from_seed(FIXED_TOKEN, Algorithm::Ed25519, &[7; 32]).unwrap();
+    server.ml_signer = Signer::from_seed(FIXED_TOKEN, Algorithm::MlDsa44, &[7; 32]).unwrap();
     let err = open_log(&server, fixed(), pinned())
         .show()
         .unwrap_err()
@@ -1332,7 +1536,7 @@ fn no_secret_is_quoted_when_asking_about_the_log() {
     // GitHub's tokens, and the runner's.
     let mut server = LogServer::new(log_tree(8, None));
     server.refuse_with = Some("you sent github-token-1 and runner-request-token".into());
-    let err = open_log(&server, github(), None)
+    let err = open_log(&server, github(), Vec::new())
         .check(&saved(5))
         .unwrap_err()
         .to_string();

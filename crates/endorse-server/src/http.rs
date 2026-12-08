@@ -9,7 +9,7 @@
 //! | `POST /v1/keys/{name}/signatures` | a new ticket |
 //! | `GET /v1/tickets/{id}` | the ticket, once finished or after a wait |
 //! | `DELETE /v1/tickets/{id}` | the ticket, its waiting items withdrawn |
-//! | `GET /v1/log` | the audit log's public key and latest checkpoint |
+//! | `GET /v1/log` | the audit log's public keys and latest checkpoint |
 //! | `GET /v1/log/consistency?from=N` | the proof that the log's first N lines are the start of it now, and its latest checkpoint |
 //!
 //! A signed item comes with `log`: its audit log line, the line's place in
@@ -372,12 +372,12 @@ impl Shared {
                 Ok(json(StatusCode::OK, &json!({ "keys": keys })))
             }
             Route::Log => {
-                let (key, checkpoint) = self
-                    .blocking(|server| (server.log_key(), server.log_checkpoint()))
+                let (keys, checkpoint) = self
+                    .blocking(|server| (server.log_keys(), server.log_checkpoint()))
                     .await?;
                 Ok(json(
                     StatusCode::OK,
-                    &json!({ "key": key, "checkpoint": checkpoint }),
+                    &json!({ "keys": keys, "checkpoint": checkpoint }),
                 ))
             }
             Route::Consistency => {

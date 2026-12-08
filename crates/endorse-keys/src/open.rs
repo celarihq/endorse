@@ -338,7 +338,7 @@ pub fn remote_options(provider: &Provider) -> Result<RemoteOptions, String> {
         key,
         token,
         headers,
-        log_key,
+        log_keys,
     } = provider
     else {
         return Err("the profile doesn't sign through a server".into());
@@ -370,7 +370,7 @@ pub fn remote_options(provider: &Provider) -> Result<RemoteOptions, String> {
         key: key.clone(),
         token,
         headers: headers.clone(),
-        log_key: log_key.clone(),
+        log_keys: log_keys.clone(),
     })
 }
 

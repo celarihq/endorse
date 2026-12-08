@@ -423,15 +423,73 @@ fn first_placeholder(value: &str) -> Option<String> {
         })
 }
 
-/// A remote profile's `log_key`: the server's audit log key, as
-/// `endorse-server` says it at start and `GET /v1/log` gives it.
-fn log_key(text: &str) -> Result<endorse_core::tlog::Verifier, String> {
-    endorse_core::tlog::Verifier::parse(text).map_err(|e| {
-        format!(
-            "`log_key` is {text:?}, which isn't the server's audit log key, as endorse-server \
-             says it at start and GET /v1/log gives it ({e})"
-        )
-    })
+/// A remote profile's `log_key`: the server's audit log keys, as
+/// `endorse-server` says them at start and `GET /v1/log` gives them, one
+/// key or a list. They share the log's name, and there is at most one of
+/// each kind. No error quotes more of a key than its name and ID: an
+/// ML-DSA-44 key runs to some 1,800 characters.
+fn log_keys(given: &model::LogKeyModel) -> Result<Vec<endorse_core::tlog::Verifier>, String> {
+    use endorse_core::tlog::Verifier;
+    let texts: Vec<&str> = match given {
+        model::LogKeyModel::One(text) => vec![text],
+        model::LogKeyModel::Many(texts) => texts.iter().map(String::as_str).collect(),
+    };
+    if texts.is_empty() {
+        return Err(
+            "`log_key` is an empty list; give the keys `endorse log show` prints, or leave it out"
+                .into(),
+        );
+    }
+    let mut keys: Vec<Verifier> = Vec::new();
+    for (i, text) in texts.iter().enumerate() {
+        let which = match given {
+            model::LogKeyModel::One(_) => "`log_key`".to_string(),
+            model::LogKeyModel::Many(_) => format!("key {} of `log_key`", i + 1),
+        };
+        let key = Verifier::parse(text).map_err(|e| {
+            format!(
+                "{which} is {}, which isn't one of the server's audit log keys, as endorse-server \
+                 says them at start and GET /v1/log gives them ({e})",
+                shown_key(text)
+            )
+        })?;
+        if let Some(first) = keys.first()
+            && key.name() != first.name()
+        {
+            return Err(format!(
+                "`log_key` holds keys named {:?} and {:?}, but a log's keys all have its name",
+                first.name(),
+                key.name()
+            ));
+        }
+        if keys.contains(&key) {
+            return Err(format!("`log_key` holds the key {} twice", key.describe()));
+        }
+        if let Some(same) = keys.iter().find(|k| k.algorithm() == key.algorithm()) {
+            return Err(format!(
+                "`log_key` holds two {} keys, {} and {}, but a log has at most one of each kind",
+                key.algorithm(),
+                same.describe(),
+                key.describe()
+            ));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+/// A key's text for a message: as it is when short, else only the part
+/// before its key, as `name+ID+…`.
+fn shown_key(text: &str) -> String {
+    if text.chars().count() <= 100 {
+        return format!("{text:?}");
+    }
+    let mut parts = text.splitn(3, '+');
+    let start: String = match (parts.next(), parts.next()) {
+        (Some(name), Some(id)) if name.len() + id.len() <= 80 => format!("{name}+{id}+"),
+        _ => text.chars().take(20).collect(),
+    };
+    format!("{:?}", format!("{start}\u{2026}"))
 }
 
 /// `value` with `$$` made `$`, when it has no placeholders (and parses).
@@ -929,9 +987,10 @@ pub enum Provider {
         token: Option<Zeroizing<String>>,
         /// From the user's `[servers."URL".headers]`.
         headers: Vec<(String, Zeroizing<String>)>,
-        /// The server's audit log key: with it, every signature must come
-        /// with a proof that it is in the log, signed with this key.
-        log_key: Option<endorse_core::tlog::Verifier>,
+        /// The server's audit log keys, from `log_key`; empty without it.
+        /// With them, every signature must come with a proof that it is in
+        /// the log, signed by every one.
+        log_keys: Vec<endorse_core::tlog::Verifier>,
     },
 }
 
@@ -1528,8 +1587,8 @@ impl<'a> Profile<'a> {
                          provider the signing server holds the key; leave `session` out",
                     ));
                 }
-                if let Some(text) = &m.log_key {
-                    log_key(text).map_err(|e| self.error(e))?;
+                if let Some(keys) = &m.log_key {
+                    log_keys(keys).map_err(|e| self.error(e))?;
                 }
             }
             _ => {}
@@ -1999,12 +2058,13 @@ impl<'a> Profile<'a> {
                         })
                         .transpose()?
                         .unwrap_or_default(),
-                    log_key: m
+                    log_keys: m
                         .log_key
-                        .as_deref()
-                        .map(log_key)
+                        .as_ref()
+                        .map(log_keys)
                         .transpose()
-                        .map_err(|e| self.error(e))?,
+                        .map_err(|e| self.error(e))?
+                        .unwrap_or_default(),
                 }
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),

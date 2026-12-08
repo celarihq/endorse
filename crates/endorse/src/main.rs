@@ -75,7 +75,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum LogCommand {
-    /// Print the `log_key` line for the profile, then the log's latest
+    /// Print the `log_key` setting for the profile, then the log's latest
     /// checkpoint.
     Show(LogShowArgs),
     /// Check that the log still holds the lines a saved checkpoint covers.
@@ -434,7 +434,7 @@ struct MinisignPlan {
 struct SigningServer {
     url: String,
     profile: String,
-    /// Whether the profile names the log's key, which every checkpoint is
+    /// Whether the profile names the log's keys, which every checkpoint is
     /// then checked with.
     log_key: bool,
 }
@@ -443,11 +443,11 @@ impl SigningServer {
     fn of(resolved: &Resolved) -> Option<Self> {
         match &resolved.provider {
             Provider::Remote {
-                server, log_key, ..
+                server, log_keys, ..
             } => Some(Self {
                 url: server.clone(),
                 profile: resolved.name.clone(),
-                log_key: log_key.is_some(),
+                log_key: !log_keys.is_empty(),
             }),
             _ => None,
         }
@@ -1285,8 +1285,8 @@ fn show_checkpoints(cli: &Cli, plan: &Plan) {
         eprint!("{note}");
         if cli.verbose && !server.log_key {
             eprintln!(
-                "the checkpoint's signature wasn't checked, since profile \"{}\" has no \
-                 `log_key`; GET {}/v1/log gives the log's key",
+                "the checkpoint's signatures weren't checked, since profile \"{}\" has no \
+                 `log_key`; `endorse log show` prints it, from GET {}/v1/log",
                 server.profile, server.url
             );
         }
@@ -1882,7 +1882,7 @@ fn lines(n: u64) -> String {
     }
 }
 
-/// Prints the `log_key` line for the profile and the log's latest
+/// Prints the `log_key` setting for the profile and the log's latest
 /// checkpoint, both to standard output, as they'd be kept.
 fn log_show(cli: &Cli, args: &LogShowArgs) -> Result<(), String> {
     let server = server_log(cli, "log show", &args.input)?;
@@ -1890,15 +1890,69 @@ fn log_show(cli: &Cli, args: &LogShowArgs) -> Result<(), String> {
     eprintln!("{}'s audit log", server.url);
     if !state.signature_checked {
         eprintln!(
-            "the key is as the server states it; add the `log_key` line below to profile \"{}\" \
-             and endorse holds the server to it",
+            "the keys are as the server states them; add the `log_key` setting below to profile \
+             \"{}\" and endorse holds the server to them",
+            server.profile
+        );
+    } else if !state.unpinned.is_empty() {
+        let kinds: Vec<String> = state
+            .unpinned
+            .iter()
+            .map(|k| k.algorithm().to_string())
+            .collect();
+        eprintln!(
+            "the log also signs with {} {} key that profile \"{}\" doesn't pin; the `log_key` \
+             setting below pins all of them",
+            if state.unpinned.len() == 1 {
+                "an"
+            } else {
+                "the"
+            },
+            kinds.join(" and "),
             server.profile
         );
     }
-    println!("log_key = \"{}\"", state.key.to_text());
+    print!("{}", log_key_setting(&state.keys));
     println!();
     print!("{}", state.note);
     Ok(())
+}
+
+/// The longest key text written as one string; an ML-DSA-44 key, at some
+/// 1,800 characters, is wrapped.
+const LOG_KEY_ONE_LINE: usize = 100;
+/// The width a long key is wrapped at.
+const LOG_KEY_WRAP: usize = 72;
+
+/// `log_key = [...]` for a profile, holding `keys`. A long key is a TOML
+/// multi-line string whose lines end with a backslash, which TOML joins
+/// with nothing between, so the file stays readable and the key whole.
+fn log_key_setting(keys: &[endorse_core::tlog::Verifier]) -> String {
+    let mut out = String::from("log_key = [\n");
+    for key in keys {
+        // A key's name may hold anything but spaces and +, so each
+        // character is escaped as TOML needs, and never split from its
+        // escape.
+        let units: Vec<String> = key
+            .to_text()
+            .chars()
+            .map(|c| match c {
+                '"' | '\\' => format!("\\{c}"),
+                c => c.to_string(),
+            })
+            .collect();
+        if units.len() <= LOG_KEY_ONE_LINE {
+            out.push_str(&format!("  \"{}\",\n", units.concat()));
+            continue;
+        }
+        out.push_str("  \"\"\"\\\n");
+        for line in units.chunks(LOG_KEY_WRAP) {
+            out.push_str(&format!("    {}\\\n", line.concat()));
+        }
+        out.push_str("    \"\"\",\n");
+    }
+    out.push_str("]\n");
+    out
 }
 
 /// Checks the log against a saved checkpoint: `false` when it no longer
@@ -1938,9 +1992,9 @@ fn log_check(cli: &Cli, args: &LogCheckArgs) -> Result<bool, String> {
                 );
                 if !state.signature_checked {
                     eprintln!(
-                        "the checkpoint's signature was checked only with the key the server \
+                        "the checkpoint's signatures were checked only with the keys the server \
                          states, since profile \"{}\" has no `log_key`; `endorse log show` prints \
-                         the line to add",
+                         the setting to add",
                         server.profile
                     );
                 }
@@ -1986,7 +2040,7 @@ fn log_check(cli: &Cli, args: &LogCheckArgs) -> Result<bool, String> {
         }
         Outcome::Removed => {
             let why = if check.signatures_checked {
-                "; both checkpoints are signed by the log's key, so lines were removed"
+                "; both checkpoints are signed by the log's keys, so lines were removed"
             } else {
                 ", so lines were removed or this checkpoint isn't this log's"
             };
@@ -2012,7 +2066,7 @@ fn log_check(cli: &Cli, args: &LogCheckArgs) -> Result<bool, String> {
     if !check.signatures_checked {
         eprintln!(
             "the checkpoints' signatures weren't checked, since profile \"{}\" has no `log_key`; \
-             `endorse log show` prints the line to add",
+             `endorse log show` prints the setting to add",
             server.profile
         );
     }

@@ -811,11 +811,22 @@ fn a_signature_comes_with_the_proof_that_it_is_logged() {
     assert_eq!(log["index"], 2);
     assert_eq!(log["size"], 3);
 
-    // The log's key, for anyone the server knows.
+    // The log's keys, Ed25519 then ML-DSA-44, for anyone the server knows.
     let answer = running.get("/v1/log", Some(&token));
     assert_eq!(answer.status, 200, "{}", answer.said());
-    let key = Verifier::parse(answer.body["key"].as_str().unwrap()).unwrap();
-    assert_eq!(key.name(), "sign.example.com");
+    assert!(answer.body.get("key").is_none());
+    let keys: Vec<Verifier> = answer.body["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| Verifier::parse(k.as_str().unwrap()).unwrap())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].algorithm(), tlog::Algorithm::Ed25519);
+    assert_eq!(keys[1].algorithm(), tlog::Algorithm::MlDsa44);
+    for key in &keys {
+        assert_eq!(key.name(), "sign.example.com");
+    }
     let latest = answer.body["checkpoint"].as_str().unwrap();
     assert_eq!(latest, log["checkpoint"]);
 
@@ -823,7 +834,9 @@ fn a_signature_comes_with_the_proof_that_it_is_logged() {
     let logged: Value = serde_json::from_str(line).unwrap();
     assert_eq!(logged["event"], "signed");
     assert_eq!(logged["signature"], item["signature"]);
-    let text = tlog::open_note(log["checkpoint"].as_str().unwrap(), &[&key]).unwrap();
+    // The receipt in a signing answer is signed by both.
+    let receipt = log["checkpoint"].as_str().unwrap();
+    let text = tlog::open_note_by_all(receipt, &[&keys[0], &keys[1]]).unwrap();
     let checkpoint = Checkpoint::parse(text).unwrap();
     assert_eq!(checkpoint.size, 3);
     let proof: Vec<[u8; 32]> = log["proof"]
@@ -844,7 +857,7 @@ fn a_signature_comes_with_the_proof_that_it_is_logged() {
     // It needs a token, and takes only GET.
     let answer = running.get("/v1/log", None);
     assert_eq!(answer.status, 401, "{}", answer.said());
-    assert!(answer.body.get("key").is_none());
+    assert!(answer.body.get("keys").is_none());
     let answer = running.send("POST", "/v1/log", Some(&token), &[], None);
     assert_eq!(answer.status, 405, "{}", answer.said());
     assert_eq!(answer.header("allow"), Some("GET"));
@@ -859,8 +872,15 @@ fn the_log_proves_it_kept_what_an_older_checkpoint_covers() {
     let token = rs256();
     let answer = running.get("/v1/log", Some(&token));
     assert_eq!(answer.status, 200, "{}", answer.said());
-    let key = Verifier::parse(answer.body["key"].as_str().unwrap()).unwrap();
-    let open = |note: &str| Checkpoint::parse(tlog::open_note(note, &[&key]).unwrap()).unwrap();
+    let keys: Vec<Verifier> = answer.body["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| Verifier::parse(k.as_str().unwrap()).unwrap())
+        .collect();
+    let keys: Vec<&Verifier> = keys.iter().collect();
+    let open =
+        |note: &str| Checkpoint::parse(tlog::open_note_by_all(note, &keys).unwrap()).unwrap();
 
     // The checkpoints a caller kept along the way: from `GET /v1/log`
     // before anything was signed, then from each signing answer.

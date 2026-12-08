@@ -33,11 +33,11 @@ enum Command {
         /// signing. May be given more than once.
         #[arg(long = "checkpoint", value_name = "FILE")]
         checkpoints: Vec<PathBuf>,
-        /// The log's public key, as `GET /v1/log` gives it, to check the
-        /// checkpoints' signatures with. Default: the public half of
-        /// LOG.key, if it is there.
-        #[arg(long, value_name = "KEY")]
-        key: Option<String>,
+        /// One of the log's public keys, as `GET /v1/log` gives them, to
+        /// check the checkpoints' signatures with; may be given more than
+        /// once. Default: the public halves of LOG.key, if it is there.
+        #[arg(long = "key", value_name = "KEY")]
+        keys: Vec<String>,
     },
 }
 
@@ -47,14 +47,14 @@ fn main() -> ExitCode {
         Some(Command::CheckLog {
             path,
             checkpoints,
-            key,
-        }) => run_check_log(&path, &checkpoints, key.as_deref()),
+            keys,
+        }) => run_check_log(&path, &checkpoints, &keys),
         None => run(&cli.config),
     }
 }
 
-fn run_check_log(path: &std::path::Path, checkpoints: &[PathBuf], key: Option<&str>) -> ExitCode {
-    match check_log(path, checkpoints, key) {
+fn run_check_log(path: &std::path::Path, checkpoints: &[PathBuf], keys: &[String]) -> ExitCode {
+    match check_log(path, checkpoints, keys) {
         Ok(found) => {
             println!(
                 "{}: {} lines, chained; the root of their tree is {}",
@@ -69,13 +69,19 @@ fn run_check_log(path: &std::path::Path, checkpoints: &[PathBuf], key: Option<&s
                 );
             }
             if !found.checkpoints.is_empty() {
-                match &found.key {
-                    Some(key) => println!("their signatures were checked with {key}"),
-                    None => println!(
-                        "their signatures weren't checked: pass --key with the log's public key, \
-                         or keep {}.key beside the log",
+                if found.keys.is_empty() {
+                    println!(
+                        "their signatures weren't checked: pass --key with each of the log's \
+                         public keys, or keep {}.key beside the log",
                         path.display()
-                    ),
+                    );
+                } else {
+                    let keys: Vec<String> = found.keys.iter().map(|k| k.describe()).collect();
+                    println!(
+                        "their signatures were checked with {}, each signed by one of them at \
+                         least",
+                        keys.join(" and ")
+                    );
                 }
             }
             ExitCode::SUCCESS
