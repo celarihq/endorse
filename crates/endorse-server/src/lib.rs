@@ -125,8 +125,8 @@ pub(crate) struct Hooks {
     /// to use instead, or makes the opening fail.
     #[allow(clippy::type_complexity)]
     pub opened: Option<Arc<dyn Fn(Option<u64>) -> Result<Option<u64>, String> + Send + Sync>>,
-    /// Makes the audit log's writes fail while it says so.
-    pub fail_log_writes: Option<audit::FailWrites>,
+    /// Makes the audit log's disk fail or slow down.
+    pub log: audit::LogHooks,
     /// An anchor after the configured ones.
     pub anchor: Option<Arc<dyn Anchor + Sync>>,
     /// Told when the keys' queues have closed, as the server stops.
@@ -281,12 +281,13 @@ pub enum ItemState {
 
 /// The proof that a signature was written to the audit log: its line, and
 /// the line's place in the log's tree under a checkpoint signed when it
-/// was written.
+/// was written. Lines written together share one checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     /// The line's place in the log, from 0.
     pub index: u64,
-    /// The number of lines the checkpoint covers: `index + 1`.
+    /// The number of lines the checkpoint covers: at least `index + 1`,
+    /// more when lines after this one were written with it.
     pub size: u64,
     /// The line, without its line break.
     pub line: String,
@@ -354,7 +355,7 @@ impl Server {
             &settings.url,
             &anchors,
             queue,
-            hooks.fail_log_writes.clone(),
+            hooks.log.clone(),
             deps.now.clone(),
             &*deps.notes,
         )?);

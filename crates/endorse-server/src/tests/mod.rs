@@ -5,6 +5,7 @@ mod auth;
 mod checkpoints;
 mod client;
 mod config;
+mod groups;
 mod keys;
 mod log;
 mod pool;
@@ -223,6 +224,18 @@ pub struct Watch {
     pub open_ms: AtomicU64,
     /// Makes the audit log's writes fail.
     pub log_fails: AtomicBool,
+    /// When not zero, how many of the audit log's next writes fail.
+    pub log_fails_next: AtomicUsize,
+    /// Makes the audit log's writes leave half their bytes, then fail.
+    pub log_tears: AtomicBool,
+    /// Makes cutting the audit log back after a failed write fail.
+    pub log_cut_fails: AtomicBool,
+    /// Holds the audit log's syncs back until opened; open to begin with.
+    pub log_gate: Gate,
+    /// When not zero, how many milliseconds each of the log's syncs takes.
+    pub log_sync_ms: AtomicU64,
+    /// Makes the audit log's writer panic before its next sync.
+    pub log_sync_panics: AtomicBool,
     /// Signatures in progress now, with every key, and the most there
     /// have been at once.
     pub inside: AtomicUsize,
@@ -399,10 +412,7 @@ impl Setup {
                     })
                 })
             }),
-            fail_log_writes: Some({
-                let watch = self.watch.clone();
-                Arc::new(move || watch.log_fails.load(Ordering::SeqCst))
-            }),
+            log: log_hooks(&self.watch),
             anchor: Some(self.anchor.clone()),
             closed: Some({
                 let watch = self.watch.clone();
@@ -426,6 +436,37 @@ impl Setup {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+}
+
+/// The audit log's hooks, as `watch` says.
+fn log_hooks(watch: &Arc<Watch>) -> crate::audit::LogHooks {
+    let says = |flag: fn(&Watch) -> bool| -> crate::audit::FailWrites {
+        let watch = watch.clone();
+        Arc::new(move || flag(&watch))
+    };
+    crate::audit::LogHooks {
+        fail_writes: Some(says(|w| {
+            w.log_fails.load(Ordering::SeqCst)
+                || w.log_fails_next
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+        })),
+        tear_writes: Some(says(|w| w.log_tears.load(Ordering::SeqCst))),
+        fail_cuts: Some(says(|w| w.log_cut_fails.load(Ordering::SeqCst))),
+        before_sync: Some({
+            let watch = watch.clone();
+            Arc::new(move || {
+                watch.log_gate.pass();
+                if watch.log_sync_panics.swap(false, Ordering::SeqCst) {
+                    panic!("the test made the log's writer panic");
+                }
+                match watch.log_sync_ms.load(Ordering::SeqCst) {
+                    0 => {}
+                    ms => std::thread::sleep(Duration::from_millis(ms)),
+                }
+            })
+        }),
     }
 }
 

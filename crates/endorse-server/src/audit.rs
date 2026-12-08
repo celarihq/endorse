@@ -2,8 +2,15 @@
 //! holds `prev`, the SHA-256 of the line before it, so a line taken out or
 //! changed breaks the chain at the line after it.
 //!
+//! Lines are written by one caller at a time. Those that arrive while a
+//! write is in progress wait, and the next write takes them all: one write
+//! and one sync to disk for the group, so a busy server isn't held to one
+//! sync for each line. A line's caller gets its proof only once the line is
+//! on disk; a group that can't be written fails every line in it and leaves
+//! the file as it was.
+//!
 //! The lines are also the entries of a Merkle tree ([`endorse_core::tlog`]),
-//! held in memory. After each line the server signs a checkpoint, the
+//! held in memory. After each write the server signs a checkpoint, the
 //! tree's size and root, with the log's own keys, kept in `<log>.key`: an
 //! Ed25519 key, and an ML-DSA-44 key beside it, whose signature still holds
 //! if Ed25519 falls to a quantum computer, and which a log from before it
@@ -13,11 +20,12 @@
 //! removed since, even with the chain made whole again. At start the log
 //! is checked against the checkpoints it can find.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use endorse_core::DigestAlgorithm;
 use endorse_core::backend::{CryptoBackend, RustCrypto};
@@ -33,8 +41,23 @@ use crate::{Error, Receipt};
 /// `prev` on the first line.
 const FIRST_PREV: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-/// Says whether a write should fail as if the disk had refused it.
+/// Says whether something should fail, for a test.
 pub(crate) type FailWrites = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Ways for tests to make the log's disk fail or slow down; none in a real
+/// server.
+#[derive(Clone, Default)]
+pub(crate) struct LogHooks {
+    /// Makes a group's write fail as if the disk had refused it, while it
+    /// says so. Asked once for each group.
+    pub fail_writes: Option<FailWrites>,
+    /// Makes a group's write leave half its bytes in the file, then fail.
+    pub tear_writes: Option<FailWrites>,
+    /// Makes cutting the file back after a failed write fail.
+    pub fail_cuts: Option<FailWrites>,
+    /// Called before each sync, to make it slow, or to panic.
+    pub before_sync: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 /// `path` with `.extension` added to its name: `audit.jsonl.key`.
 pub(crate) fn beside(path: &Path, extension: &str) -> PathBuf {
@@ -44,28 +67,77 @@ pub(crate) fn beside(path: &Path, extension: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// What changes with each line.
-struct State {
+/// What callers of [`Log::write`] share: the lines waiting to be written,
+/// and the results of those written.
+#[derive(Default)]
+struct Lines {
+    /// Lines handed over and not yet taken by a writer, each by its number,
+    /// in the order they came.
+    waiting: Vec<(u64, Map<String, Value>)>,
+    /// The numbers of the lines the writer has in hand.
+    in_hand: Vec<u64>,
+    /// Whether a caller is writing; the others wait for it.
+    writing: bool,
+    /// Each line's result, until its caller takes it.
+    results: HashMap<u64, Option<Receipt>>,
+    /// The number the next line gets.
+    next: u64,
+}
+
+/// The file and what only the writer uses. The state lock isn't held while
+/// the disk is busy, so callers can queue lines meanwhile.
+struct Disk {
+    /// Open for appending only.
     file: File,
+    /// Where the last line written whole ends.
+    end: u64,
     /// The hash of the last line.
     prev: String,
+    /// Set while the file may hold part of a write that failed past `end`;
+    /// nothing more is written until it is cut back there.
+    torn: bool,
+    /// Set while a group's lines are on disk but not yet in the tree. Left
+    /// set, a writer stopped there, and the tree can't be trusted to match
+    /// the file until the server starts again.
+    unsettled: bool,
+}
+
+/// What the readers see, changed only together.
+struct State {
     tree: Tree,
     /// The latest checkpoint, signed.
     checkpoint: String,
+    /// The number of lines the latest checkpoint covers.
+    size: u64,
 }
 
 /// The log, open for appending.
 pub(crate) struct Log {
     path: PathBuf,
+    lines: Mutex<Lines>,
+    /// Told when a result is ready or the writer stops.
+    changed: Condvar,
+    disk: Mutex<Disk>,
     state: Mutex<State>,
     /// Set when a line couldn't be written, until a `resumed` line is.
     broken: AtomicBool,
-    fail_writes: Option<FailWrites>,
+    hooks: LogHooks,
     /// Ed25519 first, then ML-DSA-44.
     signers: Vec<Signer>,
     /// The time an ML-DSA-44 signature is made at, in seconds since 1970.
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
     queue: Queue,
+    #[cfg(test)]
+    counts: Counts,
+}
+
+/// What the log has done since it opened, for tests to count.
+#[cfg(test)]
+#[derive(Default)]
+struct Counts {
+    syncs: std::sync::atomic::AtomicU64,
+    /// Checkpoints signed for lines written, not the one at start.
+    checkpoints: std::sync::atomic::AtomicU64,
 }
 
 impl Log {
@@ -78,7 +150,7 @@ impl Log {
         url: &str,
         anchors: &[Box<dyn Anchor>],
         queue: Queue,
-        fail_writes: Option<FailWrites>,
+        hooks: LogHooks,
         now: Arc<dyn Fn() -> u64 + Send + Sync>,
         notes: &dyn Fn(&str),
     ) -> Result<Self, Error> {
@@ -140,70 +212,241 @@ impl Log {
         queue.send(checkpoint.clone());
         Ok(Self {
             path: path.to_path_buf(),
-            state: Mutex::new(State {
+            lines: Mutex::new(Lines::default()),
+            changed: Condvar::new(),
+            disk: Mutex::new(Disk {
                 file,
+                end: bytes.len() as u64,
                 prev,
+                torn: false,
+                unsettled: false,
+            }),
+            state: Mutex::new(State {
+                size: tree.size(),
                 tree,
                 checkpoint,
             }),
             broken: AtomicBool::new(false),
-            fail_writes,
+            hooks,
             signers,
             now,
             queue,
+            #[cfg(test)]
+            counts: Counts::default(),
         })
     }
 
     /// Appends `fields` as one line, with `prev`, and has it on disk before
     /// returning the proof that it is in the log, under a new checkpoint
-    /// that the anchors are sent. A line that can't be written is reported
-    /// through `notes`, leaves the log broken, and gives `None`.
+    /// that the anchors are sent. If another caller is writing, the line
+    /// waits and goes with the next group, whose checkpoint it shares. A
+    /// line that can't be written is reported through `notes`, leaves the
+    /// log broken, and gives `None`.
     pub fn write(&self, mut fields: Map<String, Value>, notes: &dyn Fn(&str)) -> Option<Receipt> {
         // Whatever the line quotes (a key's name, a reason, a claim) may
         // hold a value the server filled in from its environment.
         for value in fields.values_mut() {
             redact_strings(value);
         }
-        let mut state = lock(&self.state);
-        fields.insert("prev".into(), Value::String(state.prev.clone()));
-        let line = Value::Object(fields).to_string();
-        let hashed = hash(line.as_bytes());
-        let written = if self.fail_writes.as_ref().is_some_and(|fail| fail()) {
-            Err(std::io::Error::other("the test made it fail"))
-        } else {
-            let file = &mut state.file;
-            file.write_all(line.as_bytes())
-                .and_then(|()| file.write_all(b"\n"))
-                .and_then(|()| file.flush())
-                .and_then(|()| file.sync_data())
-        };
-        match written {
-            Ok(()) => {
-                state.prev = hashed;
-                state.tree.push(tlog::leaf_hash(line.as_bytes()));
-                let size = state.tree.size();
-                let index = size - 1;
-                let proof = state.tree.inclusion_proof(index, size).unwrap_or_default();
-                let checkpoint = sign_checkpoint(&self.signers, &state.tree, (self.now)());
-                state.checkpoint = checkpoint.clone();
-                self.queue.send(checkpoint.clone());
-                Some(Receipt {
-                    index,
-                    size,
-                    line,
-                    proof,
-                    checkpoint,
-                })
+        let mut lines = lock(&self.lines);
+        let number = lines.next;
+        lines.next += 1;
+        lines.waiting.push((number, fields));
+        loop {
+            if let Some(result) = lines.results.remove(&number) {
+                return result;
             }
-            Err(e) => {
-                self.broken.store(true, Ordering::SeqCst);
-                notes(&format!(
-                    "error: writing the audit log {}: {e}",
-                    self.path.display()
-                ));
-                None
+            if lines.writing {
+                lines = self.changed.wait(lines).unwrap_or_else(|e| e.into_inner());
+                continue;
             }
+            lines.writing = true;
+            drop(lines);
+            // A writer that panics must not leave the callers it took lines
+            // from waiting for ever.
+            let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.write_waiting(notes);
+            }));
+            if wrote.is_err() {
+                self.writer_stopped(notes);
+            }
+            lines = lock(&self.lines);
         }
+    }
+
+    /// Writes the lines waiting, all of them as one group, then stops being
+    /// the writer. Lines that came meanwhile are written by one of their own
+    /// callers: a writer that kept going for as long as lines kept coming
+    /// would keep its own caller from its receipt all that time.
+    fn write_waiting(&self, notes: &dyn Fn(&str)) {
+        let group = {
+            let mut lines = lock(&self.lines);
+            let group = std::mem::take(&mut lines.waiting);
+            lines.in_hand = group.iter().map(|(number, _)| *number).collect();
+            group
+        };
+        let (numbers, fields): (Vec<u64>, Vec<_>) = group.into_iter().unzip();
+        let results = if fields.is_empty() {
+            Vec::new()
+        } else {
+            self.write_group(fields, notes)
+        };
+        let mut lines = lock(&self.lines);
+        lines.in_hand.clear();
+        lines.results.extend(numbers.into_iter().zip(results));
+        lines.writing = false;
+        drop(lines);
+        self.changed.notify_all();
+    }
+
+    /// Fails the lines a writer that panicked had in hand, and lets another
+    /// caller write those still waiting.
+    fn writer_stopped(&self, notes: &dyn Fn(&str)) {
+        let mut lines = lock(&self.lines);
+        let in_hand = std::mem::take(&mut lines.in_hand);
+        lines
+            .results
+            .extend(in_hand.into_iter().map(|number| (number, None)));
+        lines.writing = false;
+        drop(lines);
+        self.broken.store(true, Ordering::SeqCst);
+        notes(&format!(
+            "error: writing the audit log {}: the writer stopped unexpectedly, so the lines it \
+             held weren't recorded",
+            self.path.display()
+        ));
+        self.changed.notify_all();
+    }
+
+    /// Writes `group` as one write and one sync, chained in its order, and
+    /// gives each line its receipt under one checkpoint; or, if it can't be
+    /// written, `None` for each, with the file and the state as they were.
+    fn write_group(
+        &self,
+        group: Vec<Map<String, Value>>,
+        notes: &dyn Fn(&str),
+    ) -> Vec<Option<Receipt>> {
+        let count = group.len();
+        let shown = self.path.display();
+        let failed = |message: String| {
+            self.broken.store(true, Ordering::SeqCst);
+            notes(&message);
+            vec![None; count]
+        };
+        let mut disk = lock(&self.disk);
+        if disk.unsettled {
+            return failed(format!(
+                "error: the audit log {shown} was left part way through a write, so nothing more \
+                 is written to it until the server starts again"
+            ));
+        }
+        if disk.torn
+            && let Err(e) = self.cut_back(&mut disk)
+        {
+            return failed(format!(
+                "error: the audit log {shown} may end with part of a line that couldn't be \
+                 written, and cutting it off failed: {e}; nothing more is written to it until it \
+                 can be"
+            ));
+        }
+
+        let mut prev = disk.prev.clone();
+        let mut bytes = Vec::new();
+        let mut lines = Vec::with_capacity(count);
+        for mut fields in group {
+            fields.insert("prev".into(), Value::String(prev));
+            let line = Value::Object(fields).to_string();
+            prev = hash(line.as_bytes());
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+            lines.push(line);
+        }
+        disk.torn = true;
+        if let Err(e) = self.put(&mut disk.file, &bytes) {
+            return failed(match self.cut_back(&mut disk) {
+                Ok(()) => format!("error: writing the audit log {shown}: {e}"),
+                Err(cut) => format!(
+                    "error: writing the audit log {shown}: {e}; what was written of it couldn't \
+                     be cut off again ({cut}), so nothing more is written to it until it can be"
+                ),
+            });
+        }
+        disk.torn = false;
+        disk.end += bytes.len() as u64;
+        disk.prev = prev;
+        disk.unsettled = true;
+        let receipts = self.settle(lines);
+        disk.unsettled = false;
+        receipts.into_iter().map(Some).collect()
+    }
+
+    /// Writes `bytes` at the end of the file and has them on disk.
+    fn put(&self, file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+        let asked = |hook: &Option<FailWrites>| hook.as_ref().is_some_and(|says| says());
+        if asked(&self.hooks.fail_writes) {
+            return Err(std::io::Error::other("the test made it fail"));
+        }
+        if asked(&self.hooks.tear_writes) {
+            file.write_all(&bytes[..bytes.len() / 2])?;
+            return Err(std::io::Error::other("the test cut the write short"));
+        }
+        file.write_all(bytes)?;
+        file.flush()?;
+        if let Some(before_sync) = &self.hooks.before_sync {
+            before_sync();
+        }
+        #[cfg(test)]
+        self.counts.syncs.fetch_add(1, Ordering::SeqCst);
+        file.sync_data()
+    }
+
+    /// Cuts the file back to the end of its last whole line, after a write
+    /// that failed may have left part of itself there; the next line would
+    /// follow it and break the log for good.
+    fn cut_back(&self, disk: &mut Disk) -> std::io::Result<()> {
+        if self.hooks.fail_cuts.as_ref().is_some_and(|fail| fail()) {
+            return Err(std::io::Error::other("the test made it fail"));
+        }
+        // A handle of its own: the log's is for appending only, which on
+        // Windows may not change the file's length.
+        let file = OpenOptions::new().write(true).open(&self.path)?;
+        // Never longer: a file shorter than it was isn't this write's doing.
+        if file.metadata()?.len() > disk.end {
+            file.set_len(disk.end)?;
+            file.sync_data()?;
+        }
+        disk.torn = false;
+        Ok(())
+    }
+
+    /// Puts `lines`, just written, into the tree, signs one checkpoint that
+    /// covers them all, and gives each its receipt. The state is locked
+    /// throughout, so no one sees a tree and a checkpoint that disagree.
+    fn settle(&self, lines: Vec<String>) -> Vec<Receipt> {
+        let mut state = lock(&self.state);
+        let first = state.tree.size();
+        for line in &lines {
+            state.tree.push(tlog::leaf_hash(line.as_bytes()));
+        }
+        let size = state.tree.size();
+        let checkpoint = sign_checkpoint(&self.signers, &state.tree, (self.now)());
+        #[cfg(test)]
+        self.counts.checkpoints.fetch_add(1, Ordering::SeqCst);
+        let receipts = lines
+            .into_iter()
+            .zip(first..)
+            .map(|(line, index)| Receipt {
+                index,
+                size,
+                proof: state.tree.inclusion_proof(index, size).unwrap_or_default(),
+                line,
+                checkpoint: checkpoint.clone(),
+            })
+            .collect();
+        state.checkpoint = checkpoint.clone();
+        state.size = size;
+        self.queue.send(checkpoint);
+        receipts
     }
 
     /// Whether a line couldn't be written since the log was last whole.
@@ -244,15 +487,32 @@ impl Log {
     /// is more lines than the log has.
     pub fn consistency(&self, from: u64) -> (u64, Option<Vec<Hash>>, String) {
         let state = lock(&self.state);
-        let size = state.tree.size();
-        let proof = state.tree.consistency_proof(from, size);
-        (size, proof, state.checkpoint.clone())
+        // The checkpoint's size, not the tree's: they differ only if a
+        // writer stopped part way, and the answer must match the checkpoint.
+        let proof = state.tree.consistency_proof(from, state.size);
+        (state.size, proof, state.checkpoint.clone())
     }
 
     /// Waits until the anchors have been given the latest checkpoint.
     #[cfg(test)]
     pub fn wait_for_anchors(&self) {
         self.queue.wait();
+    }
+
+    /// How many times the log was synced to disk, and how many checkpoints
+    /// it signed for lines, since it opened.
+    #[cfg(test)]
+    pub fn counts(&self) -> (u64, u64) {
+        (
+            self.counts.syncs.load(Ordering::SeqCst),
+            self.counts.checkpoints.load(Ordering::SeqCst),
+        )
+    }
+
+    /// How many lines are waiting for a writer.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        lock(&self.lines).waiting.len()
     }
 }
 
