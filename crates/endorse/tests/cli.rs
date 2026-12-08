@@ -3143,6 +3143,422 @@ env = "AGENT_KEY"
     );
 }
 
+// ---- Several files at once ----
+
+mod at_once {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use endorse_core::asn1::{
+        self, INTEGER, OCTET_STRING, Reader, SEQUENCE, constructed, context, read_single, sequence,
+        set_of, small_integer, tlv,
+    };
+    use endorse_core::backend::{CryptoBackend, RustCrypto};
+    use endorse_core::file_key::FileKey;
+    use endorse_core::{DigestAlgorithm, KeySource, Scheme};
+    use x509_cert::der::Encode;
+    use x509_cert::der::asn1::ObjectIdentifier as Oid;
+
+    use super::*;
+
+    const FILES: [&str; 4] = ["a.exe", "b.exe", "c.exe", "d.exe"];
+
+    fn attribute(id: &str, value: &[u8]) -> Vec<u8> {
+        sequence(&[
+            &asn1::oid(Oid::new_unwrap(id)).unwrap(),
+            &constructed(asn1::SET, &[value]),
+        ])
+    }
+
+    /// The reply of an RFC 3161 server to `request`: a token over its hash
+    /// and nonce, signed by the test TSA's key.
+    fn reply(key: &FileKey, request: &[u8]) -> Vec<u8> {
+        let req = read_single(request).unwrap();
+        let mut r = Reader::new(req.content);
+        r.expect(INTEGER, "version").unwrap();
+        let imprint = r.expect(SEQUENCE, "imprint").unwrap().encoded.to_vec();
+        let nonce = r.expect(INTEGER, "nonce").unwrap().content.to_vec();
+        let tst_info = sequence(&[
+            &small_integer(1),
+            &asn1::oid(Oid::new_unwrap("1.2.3.4.5")).unwrap(),
+            &imprint,
+            &tlv(INTEGER, &[0x01, 0x23]),
+            &tlv(asn1::GENERALIZED_TIME, b"20261206120000Z"),
+            &tlv(INTEGER, &nonce),
+        ]);
+        let tst_digest = RustCrypto::digest(DigestAlgorithm::Sha256, &tst_info);
+        let tst_info_oid = asn1::oid(Oid::new_unwrap("1.2.840.113549.1.9.16.1.4")).unwrap();
+        let attrs = set_of(vec![
+            attribute("1.2.840.113549.1.9.3", &tst_info_oid),
+            attribute(
+                "1.2.840.113549.1.9.4",
+                &tlv(OCTET_STRING, tst_digest.as_bytes()),
+            ),
+        ]);
+        let signature = key
+            .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), &attrs)
+            .unwrap();
+        let mut attrs_implicit = attrs;
+        attrs_implicit[0] = context(0);
+        let cert = &key.certificates()[0];
+        let sha256 = asn1::algorithm(Oid::new_unwrap("2.16.840.1.101.3.4.2.1")).unwrap();
+        let sid = sequence(&[
+            &cert.tbs_certificate().issuer().to_der().unwrap(),
+            &cert.tbs_certificate().serial_number().to_der().unwrap(),
+        ]);
+        let signer = sequence(&[
+            &small_integer(1),
+            &sid,
+            &sha256,
+            &attrs_implicit,
+            &asn1::algorithm(Oid::new_unwrap("1.2.840.113549.1.1.1")).unwrap(),
+            &tlv(OCTET_STRING, &signature),
+        ]);
+        let encap = sequence(&[
+            &tst_info_oid,
+            &constructed(context(0), &[&tlv(OCTET_STRING, &tst_info)]),
+        ]);
+        let signed_data = sequence(&[
+            &small_integer(3),
+            &constructed(asn1::SET, &[&sha256]),
+            &encap,
+            &constructed(context(0), &[&cert.to_der().unwrap()]),
+            &constructed(asn1::SET, &[&signer]),
+        ]);
+        let token = sequence(&[
+            &asn1::oid(Oid::new_unwrap("1.2.840.113549.1.7.2")).unwrap(),
+            &constructed(context(0), &[&signed_data]),
+        ]);
+        sequence(&[&sequence(&[&tlv(INTEGER, &[0])]), &token])
+    }
+
+    /// When the fake server answers.
+    #[derive(Clone, Copy)]
+    enum Hold {
+        /// Each request waits for another to arrive, or this long, so two
+        /// that can be in progress at once are.
+        ForAnother(Duration),
+        /// Requests wait until this many have arrived (or 10 s have
+        /// passed), then are answered from the last to arrive to the first.
+        LastFirst(usize),
+    }
+
+    #[derive(Default)]
+    struct State {
+        arrived: usize,
+        /// Requests the server has, not yet being answered.
+        held: usize,
+        most_held: usize,
+        answered: usize,
+    }
+
+    type Shared = Arc<(Mutex<State>, Condvar)>;
+
+    /// An RFC 3161 server on a local port, signing with the test TSA's key,
+    /// that notes how many requests it held at once.
+    struct FakeTsa {
+        url: String,
+        shared: Shared,
+    }
+
+    impl FakeTsa {
+        fn start(hold: Hold) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let shared: Shared = Arc::default();
+            let key = Arc::new(
+                FileKey::from_pem(
+                    &fs::read_to_string(Path::new(FIXTURES).join("tsa.key")).unwrap(),
+                    &fs::read_to_string(Path::new(FIXTURES).join("tsa.pem")).unwrap(),
+                )
+                .unwrap(),
+            );
+            let serving = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let shared = Arc::clone(&serving);
+                    let key = Arc::clone(&key);
+                    std::thread::spawn(move || serve(stream, &shared, &key, hold));
+                }
+            });
+            Self { url, shared }
+        }
+
+        fn state<T>(&self, f: impl FnOnce(&State) -> T) -> T {
+            f(&self.shared.0.lock().unwrap())
+        }
+    }
+
+    fn serve(stream: TcpStream, shared: &Shared, key: &FileKey, hold: Hold) {
+        let Some(request) = read_request(&stream) else {
+            return;
+        };
+        let (lock, turn) = &**shared;
+        let mut state = lock.lock().unwrap();
+        let mine = state.arrived;
+        state.arrived += 1;
+        state.held += 1;
+        state.most_held = state.most_held.max(state.held);
+        turn.notify_all();
+        match hold {
+            Hold::ForAnother(timeout) => {
+                state = turn
+                    .wait_timeout_while(state, timeout, |s| s.arrived == mine + 1 && s.held < 2)
+                    .unwrap()
+                    .0;
+            }
+            Hold::LastFirst(group) => {
+                state = turn
+                    .wait_timeout_while(state, Duration::from_secs(10), |s| s.arrived < group)
+                    .unwrap()
+                    .0;
+                let rank = state.arrived - 1 - mine;
+                state = turn.wait_while(state, |s| s.answered < rank).unwrap();
+            }
+        }
+        // No longer held once its answer starts, so the client's next
+        // request, which may follow this answer at once, isn't counted
+        // beside it.
+        state.held -= 1;
+        drop(state);
+        let body = reply(key, &request);
+        let _ = write_response(stream, &body);
+        lock.lock().unwrap().answered += 1;
+        turn.notify_all();
+    }
+
+    fn read_request(stream: &TcpStream) -> Option<Vec<u8>> {
+        let mut reader = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().ok()?;
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).ok()?;
+        Some(body)
+    }
+
+    fn write_response(mut stream: TcpStream, body: &[u8]) -> std::io::Result<()> {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/timestamp-reply\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        )?;
+        stream.write_all(body)?;
+        stream.flush()
+    }
+
+    /// A project whose `pem` profile signs with the test key and stamps at
+    /// `tsa` with no preflight, plus `timestamp`, more of its timestamp
+    /// table; with `names` as copies of the test executable.
+    fn project(name: &str, tsa: &FakeTsa, timestamp: &str, names: &[&str]) -> Project {
+        let p = Project::new(
+            name,
+            &format!(
+                "[profiles.pem]\nprovider = \"file\"\nkey = \"keys/leaf.key\"\n\
+                 cert = \"keys/chain.pem\"\n\n[profiles.pem.timestamp]\nurls = [\"{}\"]\n\
+                 preflight = false\n{timestamp}",
+                tsa.url
+            ),
+        );
+        for name in names {
+            p.unsigned(name);
+        }
+        p
+    }
+
+    fn sign(p: &Project, flags: &[&str], files: &[&str]) -> Output {
+        let args: Vec<&str> = flags
+            .iter()
+            .chain(&["sign"])
+            .chain(files)
+            .copied()
+            .collect();
+        p.run(&args, &[])
+    }
+
+    /// Signs FILES with `flags` and `timestamp` in the profile, and returns
+    /// the most requests the server held at once.
+    fn most_at_once(name: &str, hold: Duration, timestamp: &str, flags: &[&str]) -> usize {
+        let tsa = FakeTsa::start(Hold::ForAnother(hold));
+        let p = project(name, &tsa, timestamp, &FILES);
+        let mut files: Vec<&str> = flags.to_vec();
+        files.extend(FILES);
+        let out = sign(&p, &[], &files);
+        assert!(out.status.success(), "{}", stderr(&out));
+        for file in FILES {
+            assert_eq!(signatures(&p.out(file)), 1, "{file}");
+        }
+        assert_eq!(tsa.state(|s| s.arrived), FILES.len());
+        tsa.state(|s| s.most_held)
+    }
+
+    #[test]
+    fn two_timestamps_are_asked_for_at_once_by_default() {
+        // Each request waits for another; the second comes as soon as
+        // another file is signed, so the long wait is only a backstop.
+        let most = most_at_once("at-once-default", Duration::from_secs(5), "", &[]);
+        assert_eq!(most, 2);
+    }
+
+    #[test]
+    fn concurrent_one_asks_for_one_timestamp_at_a_time() {
+        let most = most_at_once(
+            "at-once-concurrent",
+            Duration::from_millis(300),
+            "concurrent = 1\n",
+            &[],
+        );
+        assert_eq!(most, 1);
+    }
+
+    #[test]
+    fn jobs_one_works_on_one_file_at_a_time() {
+        let most = most_at_once(
+            "at-once-jobs",
+            Duration::from_millis(300),
+            "",
+            &["--jobs", "1"],
+        );
+        assert_eq!(most, 1);
+    }
+
+    #[test]
+    fn jobs_must_be_from_1_to_64() {
+        let p = no_config("at-once-jobs-range");
+        for jobs in ["0", "65", "many"] {
+            let out = p.run(&["sign", "--jobs", jobs, "app.exe"], &[]);
+            assert_eq!(out.status.code(), Some(2), "{jobs}: {}", stderr(&out));
+            assert!(stderr(&out).contains("--jobs"), "{}", stderr(&out));
+        }
+        let out = p.run(&["sign", "-j", "64", "--no-timestamp", "app.exe"], &[]);
+        assert_ne!(out.status.code(), Some(2), "{}", stderr(&out));
+    }
+
+    #[test]
+    fn lines_come_out_in_the_order_the_files_were_given() {
+        // All four held, then answered from the last to arrive to the first,
+        // so the later files are mostly done first.
+        let tsa = FakeTsa::start(Hold::LastFirst(FILES.len()));
+        let p = project("at-once-order", &tsa, "concurrent = 4\n", &FILES);
+        let out = sign(&p, &["-v"], &FILES);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(tsa.state(|s| s.most_held), FILES.len());
+        let err = stderr(&out);
+        let signed: Vec<&str> = err.lines().filter(|l| l.starts_with("signed ")).collect();
+        let expected: Vec<String> = FILES
+            .iter()
+            .map(|f| format!("signed {f} (timestamp: {})", tsa.url))
+            .collect();
+        assert_eq!(signed, expected, "{err}");
+    }
+
+    const NO_TIMESTAMP: &str = "[profiles.pem]\nprovider = \"file\"\nkey = \"keys/leaf.key\"\n\
+                                cert = \"keys/chain.pem\"\ntimestamp = false\n";
+
+    /// A project that signs without timestamps, with an unsigned `a.exe`
+    /// and `c.exe` and a `b.exe` that isn't a program.
+    fn one_bad_file(name: &str) -> Project {
+        let p = Project::new(name, NO_TIMESTAMP);
+        p.unsigned("a.exe");
+        p.unsigned("c.exe");
+        fs::write(p.out("b.exe"), "not a program\n").unwrap();
+        p
+    }
+
+    #[test]
+    fn a_file_that_fails_leaves_the_others_to_be_signed() {
+        let p = one_bad_file("at-once-failure");
+        let out = p.run(&["-v", "sign", "a.exe", "b.exe", "c.exe"], &[]);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 4, "{err}");
+        assert_eq!(lines[0], "signed a.exe (no timestamp)");
+        assert!(lines[1].starts_with("error: b.exe: "), "{err}");
+        assert_eq!(lines[2], "signed c.exe (no timestamp)");
+        assert_eq!(lines[3], "error: 1 of 3 files weren't signed");
+        assert_eq!(signatures(&p.out("a.exe")), 1);
+        assert_eq!(signatures(&p.out("c.exe")), 1);
+        assert_eq!(fs::read(p.out("b.exe")).unwrap(), b"not a program\n");
+        assert_eq!(
+            p.out_entries(),
+            ["a.exe", "app.exe", "b.exe", "c.exe"],
+            "no temporary files"
+        );
+
+        // Alone, the file fails as one always has: its error, and no count.
+        let out = p.run(&["sign", "b.exe"], &[]);
+        assert!(!out.status.success());
+        let alone = stderr(&out);
+        assert_eq!(alone, format!("{}\n", lines[1]));
+    }
+
+    #[test]
+    fn the_same_file_twice_is_signed_twice_in_turn() {
+        let p = Project::new("at-once-twice", NO_TIMESTAMP);
+        let app = p.app();
+        let app = app.to_str().unwrap();
+        let out = p.run(&["-v", "sign", "app.exe", "./app.exe", app], &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert_eq!(
+            err,
+            format!(
+                "signed app.exe (no timestamp)\nsigned ./app.exe (no timestamp)\nsigned {app} \
+                 (no timestamp)\n"
+            )
+        );
+        // Each replaced the one before, as when signed one run after another.
+        assert_eq!(signatures(&p.app()), 1);
+        assert_eq!(p.out_entries(), ["app.exe"], "no temporary files");
+    }
+
+    #[test]
+    fn timestamping_several_files_goes_on_past_a_failure() {
+        let p = one_bad_file("at-once-timestamp");
+        let out = p.run(&["sign", "a.exe", "c.exe"], &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let tsa = FakeTsa::start(Hold::ForAnother(Duration::from_secs(5)));
+        let out = p.run(
+            &[
+                "-v",
+                "timestamp",
+                "--timestamp-url",
+                &tsa.url,
+                "a.exe",
+                "b.exe",
+                "c.exe",
+            ],
+            &[],
+        );
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines.len(), 4, "{err}");
+        assert_eq!(lines[0], format!("timestamped a.exe ({})", tsa.url));
+        assert!(lines[1].starts_with("error: b.exe: "), "{err}");
+        assert_eq!(lines[2], format!("timestamped c.exe ({})", tsa.url));
+        assert_eq!(lines[3], "error: 1 of 3 files weren't timestamped");
+        assert_eq!(tsa.state(|s| (s.arrived, s.most_held)), (2, 2));
+    }
+}
+
 // ---- Signing through a server ----
 
 mod through_a_server {
@@ -3473,6 +3889,24 @@ keys = ["codesign", "other"]
         let note = printed_checkpoint(&err);
         let checkpoint = Checkpoint::parse(open_note_by_all(note, &keys).unwrap()).unwrap();
         assert_eq!(checkpoint.size, 3);
+    }
+
+    #[test]
+    fn the_checkpoint_is_shown_once_with_several_files_in_flight() {
+        let p = Project::new("remote-at-once-server", "");
+        let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
+        let p = project("remote-at-once", address, None);
+        let files = ["a.exe", "b.exe", "c.exe", "d.exe"];
+        for file in files {
+            fs::copy(p.app(), p.0.join("build").join("out").join(file)).unwrap();
+        }
+        let mut args = vec!["sign", "--no-timestamp", "--jobs", "4"];
+        args.extend(files);
+        let out = p.run(&args, &[("TEST_SIGN_TOKEN", &token())]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert_eq!(err.matches(CHECKPOINT_SAID).count(), 1, "{err}");
+        assert_eq!(opened(printed_checkpoint(&err), &log_key).size, 4);
     }
 
     #[test]

@@ -51,6 +51,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use endorse_core::DigestAlgorithm;
 use zeroize::Zeroizing;
@@ -967,6 +968,7 @@ pub enum Provider {
         card: Option<String>,
         /// Intermediate certificates (PEM).
         cert: Option<PathBuf>,
+        pacing: Pacing,
     },
     /// An Azure Artifact Signing certificate profile.
     Azure {
@@ -975,6 +977,7 @@ pub enum Provider {
         account: String,
         certificate_profile: String,
         login: AzureLogin,
+        pacing: Pacing,
     },
     /// A key on a signing server (endorse-server).
     Remote {
@@ -1087,9 +1090,16 @@ pub struct TimestampSettings {
     /// configuration's other profiles use, in profile-name order, and the
     /// built-in server. No server is listed twice.
     pub servers: Vec<String>,
+    /// Tries of one request to a server, the first included.
     pub retries: Option<u32>,
     pub preflight: bool,
     pub digest: Option<DigestAlgorithm>,
+    /// Requests to one server at once.
+    pub concurrent: Option<u32>,
+    /// The wait before a server's second try; it doubles after.
+    pub retry_wait: Option<Duration>,
+    /// The longest wait a server may ask for and still be asked again.
+    pub max_wait: Option<Duration>,
 }
 
 impl Default for TimestampSettings {
@@ -1102,8 +1112,106 @@ impl Default for TimestampSettings {
             retries: None,
             preflight: true,
             digest: None,
+            concurrent: None,
+            retry_wait: None,
+            max_wait: None,
         }
     }
+}
+
+/// How a cloud provider's calls are paced (`concurrent`, `retries`,
+/// `retry_wait`, `max_wait` on a certum or azure profile). `None` leaves
+/// the provider's own default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Pacing {
+    /// Signatures in progress at once with the key.
+    pub concurrent: Option<u32>,
+    /// Tries of one request, the first included, when the service says to
+    /// slow down.
+    pub retries: Option<u32>,
+    /// The wait before the second try; it doubles after.
+    pub retry_wait: Option<Duration>,
+    /// The longest wait the service may ask for and still be waited for.
+    pub max_wait: Option<Duration>,
+}
+
+/// The most of anything in progress at once that a setting may ask for.
+const MAX_CONCURRENT: u32 = 64;
+/// The most tries of one request a setting may ask for.
+const MAX_RETRIES: u32 = 10;
+/// The longest `retry_wait`.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
+/// The longest `max_wait`.
+const MAX_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Parses `500ms`, `30s`, `15m`, `2h`, or a plain number of minutes. Zero
+/// is returned as it is, for the caller to refuse in its own words.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let text = text.trim();
+    let (number, unit) = match text.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => text.split_at(i),
+        None => (text, "m"),
+    };
+    let wrong = || format!("{text:?} isn't a duration like 15m, 30s or 2h");
+    let n: u64 = number.parse().map_err(|_| wrong())?;
+    let seconds = |factor: u64| n.checked_mul(factor).map(Duration::from_secs);
+    match unit {
+        "ms" => Some(Duration::from_millis(n)),
+        "s" => seconds(1),
+        "m" => seconds(60),
+        "h" => seconds(3600),
+        _ => None,
+    }
+    .ok_or_else(wrong)
+}
+
+/// Checks the pacing settings as written; `prefix` is put before their
+/// names in messages (`timestamp.` for the timestamp table's).
+fn check_pacing(
+    prefix: &str,
+    concurrent: Option<u32>,
+    retries: Option<u32>,
+    retry_wait: Option<&str>,
+    max_wait: Option<&str>,
+) -> Result<(), String> {
+    if let Some(n) = concurrent
+        && !(1..=MAX_CONCURRENT).contains(&n)
+    {
+        return Err(format!(
+            "`{prefix}concurrent` is {n}; it must be 1 to {MAX_CONCURRENT}"
+        ));
+    }
+    // 0 was always taken as one try for timestamps, so it still is.
+    if let Some(n) = retries
+        && n > MAX_RETRIES
+    {
+        return Err(format!(
+            "`{prefix}retries` is {n}; it counts every try, the first included, and can be at \
+             most {MAX_RETRIES}"
+        ));
+    }
+    for (name, value, most, shown) in [
+        ("retry_wait", retry_wait, MAX_RETRY_WAIT, "60 s"),
+        ("max_wait", max_wait, MAX_MAX_WAIT, "10 minutes"),
+    ] {
+        let Some(value) = value else { continue };
+        let wait = parse_duration(value).map_err(|_| {
+            format!(
+                "`{prefix}{name}` is {value:?}; write a time such as \"500ms\", \"2s\" or \"1m\""
+            )
+        })?;
+        if wait.is_zero() || wait > most {
+            return Err(format!(
+                "`{prefix}{name}` is {value:?}; it must be more than zero and at most {shown}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A pacing setting's time, checked when the file was read.
+fn checked_duration(value: Option<&str>) -> Option<Duration> {
+    value.and_then(|v| parse_duration(v).ok())
 }
 
 /// The built-in timestamp server, as a list.
@@ -1687,6 +1795,10 @@ impl<'a> Profile<'a> {
             ("auth", m.auth.is_some(), &["azure"]),
             ("server", m.server.is_some(), &["remote"]),
             ("log_key", m.log_key.is_some(), &["remote"]),
+            ("concurrent", m.concurrent.is_some(), &["certum", "azure"]),
+            ("retries", m.retries.is_some(), &["certum", "azure"]),
+            ("retry_wait", m.retry_wait.is_some(), &["certum", "azure"]),
+            ("max_wait", m.max_wait.is_some(), &["certum", "azure"]),
         ];
         // A remote profile's `key` is the key's name on the server, checked
         // above; the other providers' messages don't mention it.
@@ -1707,6 +1819,24 @@ impl<'a> Profile<'a> {
             .collect();
         if !stray.is_empty() {
             return Err(self.error(format!("{}, not {provider}", stray.join("; "))));
+        }
+        check_pacing(
+            "",
+            m.concurrent,
+            m.retries,
+            m.retry_wait.as_deref(),
+            m.max_wait.as_deref(),
+        )
+        .map_err(|e| self.error(e))?;
+        if let Some(TimestampModel::On(t)) = &m.timestamp {
+            check_pacing(
+                "timestamp.",
+                t.concurrent,
+                t.retries,
+                t.retry_wait.as_deref(),
+                t.max_wait.as_deref(),
+            )
+            .map_err(|e| self.error(e))?;
         }
         for (name, input) in &m.inputs {
             if input.env.is_none() && input.prompt.is_none() && input.command.is_none() {
@@ -1982,6 +2112,7 @@ impl<'a> Profile<'a> {
                     client_secret: required("client_secret", &m.client_secret)?,
                     card: text("card", &m.card)?,
                     cert: path("cert", &m.cert)?,
+                    pacing: self.pacing(),
                 }
             }
             "azure" => {
@@ -2027,6 +2158,7 @@ impl<'a> Profile<'a> {
                     certificate_profile: required("certificate_profile", &m.certificate_profile)?
                         .to_string(),
                     login,
+                    pacing: self.pacing(),
                 }
             }
             "remote" => {
@@ -2164,7 +2296,21 @@ impl<'a> Profile<'a> {
             retries: t.retries,
             preflight: t.preflight.unwrap_or(true),
             digest: t.digest.as_deref().and_then(DigestAlgorithm::from_name),
+            concurrent: t.concurrent,
+            retry_wait: checked_duration(t.retry_wait.as_deref()),
+            max_wait: checked_duration(t.max_wait.as_deref()),
         })
+    }
+
+    /// The provider's pacing settings, checked when the file was read.
+    fn pacing(&self) -> Pacing {
+        let m = self.model;
+        Pacing {
+            concurrent: m.concurrent,
+            retries: m.retries,
+            retry_wait: checked_duration(m.retry_wait.as_deref()),
+            max_wait: checked_duration(m.max_wait.as_deref()),
+        }
     }
 
     /// The servers this profile offers other profiles as fallbacks: its

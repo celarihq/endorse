@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use endorse_config::{
-    AzureLogin, CodeSource, Provider, SessionMode, TimestampSettings, TokenChoice, UserConfig,
-    process_var,
+    AzureLogin, CodeSource, Pacing, Provider, SessionMode, TimestampSettings, TokenChoice,
+    UserConfig, process_var,
 };
 use endorse_core::KeySource;
 use endorse_core::aia::{self, WithChain};
@@ -11,6 +11,7 @@ use endorse_core::backend::RustCrypto;
 use endorse_core::certum::{CertumKey, CertumOptions, Otp};
 use endorse_core::file_key::FileKey;
 use endorse_core::minisign;
+use endorse_core::pace::Limits;
 use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector};
 use endorse_core::remote::{RemoteKey, RemoteOptions, TokenSource};
 use endorse_core::timestamp::Rfc3161;
@@ -202,6 +203,7 @@ pub fn open_provider(
             client_secret,
             card,
             cert,
+            pacing,
         } => {
             let source = *code;
             let otp = Otp::Later(Box::new(move || {
@@ -224,7 +226,7 @@ pub fn open_provider(
                     Some(path) => load_certificates(path)?,
                     None => Vec::new(),
                 },
-                limits: endorse_core::certum::LIMITS,
+                limits: paced(endorse_core::certum::LIMITS, pacing),
             };
             let cache = (*session == SessionMode::Cache)
                 .then(|| session_cache::entry_name(&options.endpoint, email, client_id));
@@ -271,6 +273,7 @@ pub fn open_provider(
             account,
             certificate_profile,
             login,
+            pacing,
         } => {
             let credential = match login {
                 AzureLogin::ClientSecret {
@@ -315,7 +318,7 @@ pub fn open_provider(
                 profile: certificate_profile.clone(),
                 credential,
                 authority: endorse_core::azure::AUTHORITY.to_string(),
-                limits: endorse_core::azure::LIMITS,
+                limits: paced(endorse_core::azure::LIMITS, pacing),
             };
             let key = AzureKey::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
             let expires_at = key.expires_at();
@@ -383,9 +386,38 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// A client for `settings.servers`, tried in order.
+/// A provider's own `defaults`, with what the profile's pacing settings
+/// change.
+fn paced(defaults: Limits, pacing: &Pacing) -> Limits {
+    Limits {
+        concurrent: pacing
+            .concurrent
+            .map_or(defaults.concurrent, |n| n as usize),
+        attempts: pacing.retries.unwrap_or(defaults.attempts),
+        backoff: pacing.retry_wait.unwrap_or(defaults.backoff),
+        max_wait: pacing.max_wait.unwrap_or(defaults.max_wait),
+    }
+}
+
+/// A client for `settings.servers`, tried in order, paced as the settings
+/// say or as the client does by default.
 pub fn timestamp_client(settings: &TimestampSettings) -> Rfc3161<RustCrypto, Http> {
-    Rfc3161::new(settings.servers.clone(), Http::new()).with_attempts(settings.retries.unwrap_or(3))
+    let client = Rfc3161::new(settings.servers.clone(), Http::new());
+    let defaults = client.limits();
+    let limits = paced(
+        defaults,
+        &Pacing {
+            concurrent: settings.concurrent,
+            retries: settings.retries,
+            retry_wait: settings.retry_wait,
+            max_wait: settings.max_wait,
+        },
+    );
+    client
+        .with_attempts(limits.attempts)
+        .with_concurrent(limits.concurrent)
+        .with_backoff(limits.backoff)
+        .with_max_wait(limits.max_wait)
 }
 
 /// Adds intermediates from the signing certificate's AIA link when the key
@@ -405,5 +437,133 @@ pub fn complete_chain(key: Box<dyn KeySource>, notes: &Notes<'_>) -> Box<dyn Key
         key
     } else {
         Box::new(WithChain::new(key, done.chain))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use endorse_config::{Config, Environment};
+    use endorse_core::pace::Pacer;
+
+    use super::*;
+
+    /// The pacing a profile in `toml` resolves to, as `open_provider` turns
+    /// it into its provider's limits.
+    fn limits_of(toml: &str) -> Limits {
+        let config = Config::parse(toml, Path::new("/project/endorse.toml")).unwrap();
+        let overrides = std::collections::BTreeMap::new();
+        let env = Environment {
+            var: &|_| None,
+            interactive: false,
+            prompter: None,
+            overrides: &overrides,
+        };
+        let resolved = config.profile(None).unwrap().resolve(&env).unwrap();
+        match &resolved.provider {
+            Provider::Certum { pacing, .. } => paced(endorse_core::certum::LIMITS, pacing),
+            Provider::Azure { pacing, .. } => paced(endorse_core::azure::LIMITS, pacing),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const CERTUM: &str = "[profiles.p]\nprovider = \"certum\"\nemail = \"e\"\nclient_id = \"i\"\n\
+                          client_secret = \"s\"\notp = \"1\"\n";
+    const AZURE: &str = "[profiles.p]\nprovider = \"azure\"\nauth = \"azure-cli\"\n\
+                         endpoint = \"https://eus.codesigning.azure.net\"\naccount = \"a\"\n\
+                         certificate_profile = \"c\"\n";
+
+    #[test]
+    fn unwritten_pacing_keeps_each_providers_limits() {
+        assert_eq!(limits_of(CERTUM), endorse_core::certum::LIMITS);
+        assert_eq!(limits_of(AZURE), endorse_core::azure::LIMITS);
+        assert_eq!(endorse_core::certum::LIMITS.concurrent, 1);
+        assert_eq!(endorse_core::azure::LIMITS.concurrent, 4);
+    }
+
+    #[test]
+    fn written_pacing_reaches_the_providers_limits() {
+        let settings = "concurrent = 2\nretries = 5\nretry_wait = \"250ms\"\nmax_wait = \"2m\"\n";
+        for base in [CERTUM, AZURE] {
+            assert_eq!(
+                limits_of(&format!("{base}{settings}")),
+                Limits {
+                    concurrent: 2,
+                    attempts: 5,
+                    backoff: Duration::from_millis(250),
+                    max_wait: Duration::from_secs(120),
+                }
+            );
+        }
+        // One setting alone changes only itself.
+        let one = limits_of(&format!("{AZURE}retries = 1\n"));
+        assert_eq!(
+            one,
+            Limits {
+                attempts: 1,
+                ..endorse_core::azure::LIMITS
+            }
+        );
+    }
+
+    /// Whether two callers can hold a slot of a pacer with `limits` at
+    /// once: the second tries while the first holds one.
+    fn two_at_once(limits: Limits) -> bool {
+        let pacer = Pacer::new(limits);
+        let held = pacer.enter();
+        let other = pacer.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _slot = other.enter();
+            let _ = tx.send(());
+        });
+        // Long enough for a free slot to be taken; when it isn't free,
+        // the whole wait passes.
+        let got_in = rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        drop(held);
+        got_in
+    }
+
+    #[test]
+    fn concurrent_lets_certum_overlap_and_caps_azure() {
+        // Certum signs one at a time unless the profile says otherwise.
+        assert!(!two_at_once(limits_of(CERTUM)));
+        assert!(two_at_once(limits_of(&format!("{CERTUM}concurrent = 2\n"))));
+        // Azure allows four, unless the profile caps it.
+        assert!(two_at_once(limits_of(AZURE)));
+        assert!(!two_at_once(limits_of(&format!("{AZURE}concurrent = 1\n"))));
+    }
+
+    #[test]
+    fn timestamp_settings_reach_the_client() {
+        let default = timestamp_client(&TimestampSettings::default()).limits();
+        assert_eq!(
+            default,
+            Limits {
+                concurrent: endorse_core::timestamp::CONCURRENT_PER_SERVER,
+                attempts: 3,
+                backoff: Duration::from_secs(1),
+                max_wait: endorse_core::timestamp::MAX_RETRY_AFTER,
+            }
+        );
+        assert_eq!(default.concurrent, 2);
+        let set = TimestampSettings {
+            retries: Some(4),
+            concurrent: Some(1),
+            retry_wait: Some(Duration::from_millis(500)),
+            max_wait: Some(Duration::from_secs(90)),
+            ..TimestampSettings::default()
+        };
+        assert_eq!(
+            timestamp_client(&set).limits(),
+            Limits {
+                concurrent: 1,
+                attempts: 4,
+                backoff: Duration::from_millis(500),
+                max_wait: Duration::from_secs(90),
+            }
+        );
     }
 }

@@ -89,6 +89,16 @@ pub(crate) struct ProfileModel {
     /// `login` (each run) or `cache` (keep the token in the OS keystore).
     pub session: Option<String>,
 
+    // provider = "certum" or "azure": how the service's calls are paced.
+    /// Signatures in progress at once with this key.
+    pub concurrent: Option<u32>,
+    /// Tries of one request in all, when the service says to slow down.
+    pub retries: Option<u32>,
+    /// The wait before the second try, as "1s"; it doubles after.
+    pub retry_wait: Option<String>,
+    /// The longest wait the service may ask for, as "30s".
+    pub max_wait: Option<String>,
+
     // provider = "remote": `key` is the key's name on the server.
     /// The signing server's URL.
     pub server: Option<String>,
@@ -197,6 +207,10 @@ pub(crate) struct TimestampTable {
     pub retries: Option<u32>,
     pub preflight: Option<bool>,
     pub digest: Option<String>,
+    /// Requests to one server at once.
+    pub concurrent: Option<u32>,
+    pub retry_wait: Option<String>,
+    pub max_wait: Option<String>,
 }
 
 // By hand rather than `#[serde(untagged)]`, so a typo inside the table

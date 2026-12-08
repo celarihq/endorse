@@ -358,6 +358,22 @@ fn a_server_that_asks_for_too_long_is_left_for_the_next() {
 }
 
 #[test]
+fn the_longest_wait_can_be_changed() {
+    let slow = Fault::SlowDown {
+        times: 1,
+        seconds: 5,
+    };
+    let tsa = recording_client(&[slow]).with_max_wait(Duration::from_secs(4));
+    let msg = tsa.preflight().unwrap_err().to_string();
+    assert!(msg.contains("(asked to wait 5 s)"), "{msg}");
+    assert!(waits().is_empty(), "{:?}", waits());
+
+    let tsa = recording_client(&[slow]).with_max_wait(Duration::from_secs(5));
+    assert_eq!(tsa.preflight().unwrap(), "fake://0");
+    assert_eq!(waits(), [Duration::from_secs(5)]);
+}
+
+#[test]
 fn attempts_stay_bounded_when_the_server_asks_to_wait() {
     let tsa = recording_client(&[
         Fault::SlowDown {

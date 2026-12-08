@@ -99,7 +99,7 @@ pub trait Transport: Send + Sync {
 /// when it can't be reached, then the next is tried; a reply that fails
 /// our checks moves straight on, since asking again won't fix it. A server
 /// that asks the client to wait (HTTP 429 or 5xx with `Retry-After`) is
-/// waited for, up to [`MAX_RETRY_AFTER`]; one that asks for longer is
+/// waited for, up to [`MAX_RETRY_AFTER`] unless changed; one that asks for longer is
 /// left for the next server. The data
 /// timestamped (a signature value) stays the same throughout, so retries
 /// never need the signing key. After a server fails, later requests start
@@ -165,6 +165,18 @@ impl<B, T> Rfc3161<B, T> {
     pub fn with_concurrent(mut self, concurrent: usize) -> Self {
         self.limits.concurrent = concurrent.max(1);
         self.repaced()
+    }
+
+    /// The longest wait a server may ask for and still be asked again;
+    /// [`MAX_RETRY_AFTER`] unless changed.
+    pub fn with_max_wait(mut self, max_wait: Duration) -> Self {
+        self.limits.max_wait = max_wait;
+        self.repaced()
+    }
+
+    /// How each server's requests are paced.
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// Replaces the sleep between attempts (tests use a no-op).

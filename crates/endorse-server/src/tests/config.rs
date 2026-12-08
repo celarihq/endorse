@@ -388,6 +388,65 @@ fn a_profile_may_not_set_timestamp() {
 }
 
 #[test]
+fn a_cloud_key_may_be_paced_but_not_its_timestamps() {
+    use endorse_config::{Environment, Pacing, Provider};
+
+    let paced = changed(
+        "description = \"My App\"",
+        "description = \"My App\"\n\n[profiles.certum]\nprovider = \"certum\"\nemail = \"e\"\n\
+         client_id = \"i\"\nclient_secret = \"s\"\nseed = \"GEZA\"\nconcurrent = 2\nretries = 4\n\
+         retry_wait = \"2s\"\nmax_wait = \"1m\"\n\n[profiles.azure]\nprovider = \"azure\"\n\
+         auth = \"azure-cli\"\nendpoint = \"https://eus.codesigning.azure.net\"\naccount = \"a\"\n\
+         certificate_profile = \"c\"\nconcurrent = 8\n",
+    );
+    let settings = parse(&paced).unwrap();
+    let overrides = std::collections::BTreeMap::new();
+    let env = Environment {
+        var: &|_| None,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let resolve = |name: &str| {
+        let profile = settings.profiles.profile(Some(name)).unwrap();
+        profile.resolve_key(&env).unwrap().provider
+    };
+    let Provider::Certum { pacing, .. } = resolve("certum") else {
+        panic!("not certum");
+    };
+    assert_eq!(
+        pacing,
+        Pacing {
+            concurrent: Some(2),
+            retries: Some(4),
+            retry_wait: Some(std::time::Duration::from_secs(2)),
+            max_wait: Some(std::time::Duration::from_secs(60)),
+        }
+    );
+    let Provider::Azure { pacing, .. } = resolve("azure") else {
+        panic!("not azure");
+    };
+    assert_eq!(pacing.concurrent, Some(8));
+
+    // As in endorse.toml, only for the providers they pace.
+    refused(
+        &changed(
+            "description = \"My App\"",
+            "description = \"My App\"\nconcurrent = 2",
+        ),
+        "profile \"rsa\": `concurrent` is for the certum and azure providers, not file",
+    );
+    // The timestamp table's are the client's, as the rest of it is.
+    refused(
+        &changed(
+            "description = \"My App\"",
+            "description = \"My App\"\n[profiles.rsa.timestamp]\nconcurrent = 2",
+        ),
+        "[profiles.rsa]: the server doesn't use `timestamp`",
+    );
+}
+
+#[test]
 fn a_profile_may_not_set_if_signed() {
     refused(
         &changed(

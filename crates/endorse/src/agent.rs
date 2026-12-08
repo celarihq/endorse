@@ -661,26 +661,14 @@ impl KeySource for AgentKey {
     }
 }
 
-/// Parses `15m`, `30s`, `2h` or plain minutes.
+/// Parses an idle time: `15m`, `30s`, `2h` or plain minutes, as
+/// [`endorse_config::parse_duration`] reads them, and more than zero.
 pub fn parse_duration(text: &str) -> Result<Duration, String> {
-    let text = text.trim();
-    let (number, unit) = match text.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
-        Some((i, _)) => text.split_at(i),
-        None => (text, "m"),
-    };
-    let n: u64 = number
-        .parse()
-        .map_err(|_| format!("{text:?} isn't a duration like 15m, 30s or 2h"))?;
-    let seconds = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        _ => return Err(format!("{text:?} isn't a duration like 15m, 30s or 2h")),
-    };
-    if seconds == 0 {
+    let idle = endorse_config::parse_duration(text)?;
+    if idle.is_zero() {
         return Err("the idle time must be more than zero".into());
     }
-    Ok(Duration::from_secs(seconds))
+    Ok(idle)
 }
 
 /// Inputs as sent to the agent: one `name=value` line each, both hex, so

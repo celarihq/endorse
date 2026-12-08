@@ -222,6 +222,17 @@ struct SignArgs {
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
+    /// How many files to work on at once, 1 to 64. What each prints comes
+    /// out in the order the files were given.
+    #[arg(
+        short,
+        long,
+        value_name = "N",
+        default_value_t = 8,
+        value_parser = clap::value_parser!(u32).range(1..=64)
+    )]
+    jobs: u32,
+
     /// Files to sign.
     #[arg(required = true)]
     files: Vec<PathBuf>,
@@ -236,6 +247,17 @@ struct TimestampCommandArgs {
     /// input file.
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
+
+    /// How many files to work on at once, 1 to 64. What each prints comes
+    /// out in the order the files were given.
+    #[arg(
+        short,
+        long,
+        value_name = "N",
+        default_value_t = 8,
+        value_parser = clap::value_parser!(u32).range(1..=64)
+    )]
+    jobs: u32,
 
     /// Signed files to timestamp.
     #[arg(required = true)]
@@ -257,8 +279,9 @@ struct TimestampArgs {
     timestamp_digest: Option<DigestAlgorithm>,
 
     /// Attempts per server when it can't be reached, waiting 1 s, 2 s, ...
-    /// between them. Default 3.
-    #[arg(long, value_name = "N")]
+    /// between them: up to 10, the first included; 0 and 1 both mean one.
+    /// Default 3.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=10))]
     timestamp_retries: Option<u32>,
 }
 
@@ -1231,20 +1254,150 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
         .iter()
         .map(|c| c.as_ref().map(|t| t as &dyn Timestamper))
         .collect();
-    let signed = args.files.iter().zip(&todo).try_for_each(|(file, todo)| {
-        sign_one(
-            cli,
-            args,
-            &plan,
-            &timestampers,
-            file,
-            *todo,
-            authenticode_in_run,
-        )
-    });
-    // Also after a failure: what was signed before it is in the log.
+    let signed = sign_files(cli, args, &plan, &timestampers, &todo, authenticode_in_run);
+    // Also after a failure: what was signed is in the log.
     show_checkpoints(cli, &plan);
     signed
+}
+
+/// The files, by their place in the list, in groups that are worked on one
+/// after the other, in the order given: files whose result goes to the same
+/// place (`places`, one per file), which two at once would overwrite. Every
+/// other file is a group of its own. Groups come in the order of their
+/// first file.
+fn units<'a>(places: impl Iterator<Item = &'a Path>) -> Vec<Vec<usize>> {
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    let mut by_place: std::collections::HashMap<PathBuf, usize> = Default::default();
+    for (i, place) in places.enumerate() {
+        // The same file can be named in several ways: `app.exe`,
+        // `./app.exe`, or through a link.
+        let place = std::fs::canonicalize(place).unwrap_or_else(|_| place.to_path_buf());
+        match by_place.get(&place) {
+            Some(&unit) => units[unit].push(i),
+            None => {
+                by_place.insert(place, units.len());
+                units.push(vec![i]);
+            }
+        }
+    }
+    units
+}
+
+/// What each file's work printed, kept until every file before it is
+/// done, so the output reads file by file in the order given.
+struct InOrder {
+    /// Each file's lines and, if it failed, its error, until printed.
+    waiting: Vec<Option<(Vec<String>, Option<String>)>>,
+    /// The first file not printed yet.
+    next: usize,
+    errors: Vec<String>,
+}
+
+impl InOrder {
+    fn new(files: usize) -> Self {
+        Self {
+            waiting: (0..files).map(|_| None).collect(),
+            next: 0,
+            errors: Vec::new(),
+        }
+    }
+
+    /// Keeps what file `index` printed, then prints every file that is
+    /// now next in line. A run of one file leaves its error to `main`, to
+    /// print as it always has.
+    fn done(&mut self, index: usize, said: Vec<String>, result: Result<(), String>) {
+        self.waiting[index] = Some((said, result.err()));
+        let several = self.waiting.len() > 1;
+        while let Some(slot) = self.waiting.get_mut(self.next) {
+            let Some((said, error)) = slot.take() else {
+                break;
+            };
+            for line in said {
+                eprintln!("{line}");
+            }
+            if let Some(error) = error {
+                if several {
+                    eprintln!("error: {error}");
+                }
+                self.errors.push(error);
+            }
+            self.next += 1;
+        }
+    }
+}
+
+/// Does `work` for each of `files` files, by its place in the list, up to
+/// `jobs` at once. Each file is worked on by itself, so no more than that
+/// many are held at once; files in one of `units` take turns. A file that
+/// fails doesn't stop the others. What each prints (`work` puts it in its
+/// second argument) comes out in the order the files were given, each
+/// failure's error in its place; with several files, the result is then an
+/// error that counts the files that weren't `done`.
+fn each_file(
+    files: usize,
+    units: &[Vec<usize>],
+    jobs: u32,
+    done: &str,
+    work: impl Fn(usize, &mut Vec<String>) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, PoisonError};
+
+    let printer = Mutex::new(InOrder::new(files));
+    let next_unit = AtomicUsize::new(0);
+    let workers = (jobs as usize).min(units.len());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                while let Some(unit) = units.get(next_unit.fetch_add(1, Ordering::Relaxed)) {
+                    for &i in unit {
+                        let mut said = Vec::new();
+                        let result = work(i, &mut said);
+                        printer
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .done(i, said, result);
+                    }
+                }
+            });
+        }
+    });
+    let mut errors = printer
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .errors;
+    match (files, errors.len()) {
+        (_, 0) => Ok(()),
+        (1, _) => Err(errors.remove(0)),
+        (files, failed) => Err(format!("{failed} of {files} files weren't {done}")),
+    }
+}
+
+/// Signs every file as `todo` says, --jobs at a time ([`each_file`]).
+/// Files whose signed result goes to the same place take turns.
+fn sign_files(
+    cli: &Cli,
+    args: &SignArgs,
+    plan: &Plan,
+    timestampers: &[Option<&dyn Timestamper>],
+    todo: &[ToDo],
+    authenticode_in_run: bool,
+) -> Result<(), String> {
+    let run = Run {
+        cli,
+        args,
+        plan,
+        timestampers,
+        authenticode_in_run,
+    };
+    let units = units(
+        args.files
+            .iter()
+            .map(|file| artifact(args, authenticode_in_run, file)),
+    );
+    each_file(args.files.len(), &units, args.jobs, "signed", |i, said| {
+        sign_one(&run, &args.files[i], todo[i], said)
+    })
 }
 
 /// For each signing server this run signed through, the checkpoint of its
@@ -1299,22 +1452,32 @@ fn same_servers(a: &TimestampSettings, b: &TimestampSettings) -> bool {
     a.servers == b.servers && a.retries == b.retries
 }
 
+/// What every file of a run is signed with.
+struct Run<'a> {
+    cli: &'a Cli,
+    args: &'a SignArgs,
+    plan: &'a Plan,
+    /// One entry per Authenticode step of the plan.
+    timestampers: &'a [Option<&'a dyn Timestamper>],
+    /// Whether the run has an Authenticode step, even one with nothing to
+    /// do for a file: with -o, it decides where things go.
+    authenticode_in_run: bool,
+}
+
 /// Signs one file with the steps of the plan that `todo` says sign it.
 /// Each step's result waits beside its destination until all of them have
 /// been made and checked; only then is the signed file put in place, then
 /// its `.minisig`. A failure before that leaves everything as it was.
-/// `timestampers` has one entry per Authenticode step of the plan.
-/// `authenticode_in_run` says whether the run has an Authenticode step,
-/// even one with nothing to do here: with -o, it decides where things go.
-fn sign_one(
-    cli: &Cli,
-    args: &SignArgs,
-    plan: &Plan,
-    timestampers: &[Option<&dyn Timestamper>],
-    file: &Path,
-    todo: ToDo,
-    authenticode_in_run: bool,
-) -> Result<(), String> {
+/// What it has to say goes in `said`, a line each, for the caller to print
+/// in turn.
+fn sign_one(run: &Run<'_>, file: &Path, todo: ToDo, said: &mut Vec<String>) -> Result<(), String> {
+    let Run {
+        cli,
+        args,
+        plan,
+        timestampers,
+        authenticode_in_run,
+    } = *run;
     let failed = |e: endorse_core::Error| format!("{}: {e}", file.display());
     // The signed file: replacing the input, or at -o. A Minisign signature
     // signs its final bytes and goes beside it.
@@ -1392,16 +1555,16 @@ fn sign_one(
                     Some(name) if several => format!(" with \"{name}\""),
                     _ => String::new(),
                 };
-                match &report.timestamp_server {
+                said.push(match &report.timestamp_server {
                     Some(server) => {
-                        eprintln!("{done} {}{with} (timestamp: {server})", artifact.display())
+                        format!("{done} {}{with} (timestamp: {server})", artifact.display())
                     }
-                    None => eprintln!("{done} {}{with} (no timestamp)", artifact.display()),
-                }
+                    None => format!("{done} {}{with} (no timestamp)", artifact.display()),
+                });
             }
         }
         if stale {
-            warn_minisig_stale(artifact);
+            said.push(minisig_stale(artifact));
         }
     }
     if let Some((staged, key_id)) = signature {
@@ -1418,33 +1581,25 @@ fn sign_one(
             }
         })?;
         if cli.verbose {
-            eprintln!(
+            said.push(format!(
                 "signed {} (Minisign, key ID {key_id}): {}",
                 artifact.display(),
                 output.display()
-            );
+            ));
         }
     }
     Ok(())
 }
 
-/// Warns that the `.minisig` beside `file` no longer matches it: this run
-/// changed the file and didn't make a new one.
-fn warn_minisig_stale(file: &Path) {
-    eprintln!(
+/// The warning that the `.minisig` beside `file` no longer matches it:
+/// this run changed the file and didn't make a new one.
+fn minisig_stale(file: &Path) -> String {
+    format!(
         "warning: {} no longer matches {}, which this run changed; make that Minisign signature \
          again",
         minisig_path(file).display(),
         file.display()
-    );
-}
-
-/// As [`warn_minisig_stale`], if there is a `.minisig` beside `file`: for
-/// a change that always alters the file, such as a new timestamp.
-fn warn_if_minisig_stale(file: &Path) {
-    if minisig_path(file).exists() {
-        warn_minisig_stale(file);
-    }
+    )
 }
 
 /// Whether two files hold the same bytes. Files that can't both be read
@@ -2131,19 +2286,34 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
     }
     let settings = apply_flags(settings, &args.timestamp);
     let tsa = timestamp_client(&settings);
-    for file in &args.files {
-        let output = args.output.as_deref().unwrap_or(file);
-        let report =
-            endorse_core::timestamp_file::<RustCrypto>(file, output, &tsa, settings.digest)
-                .map_err(|e| format!("{}: {e}", file.display()))?;
-        if cli.verbose
-            && let Some(server) = report.timestamp_server
-        {
-            eprintln!("timestamped {} ({server})", output.display());
-        }
-        warn_if_minisig_stale(output);
-    }
-    Ok(())
+    let outputs: Vec<PathBuf> = args
+        .files
+        .iter()
+        .map(|file| args.output.clone().unwrap_or_else(|| file.clone()))
+        .collect();
+    let units = units(outputs.iter().map(PathBuf::as_path));
+    each_file(
+        args.files.len(),
+        &units,
+        args.jobs,
+        "timestamped",
+        |i, said| {
+            let (file, output) = (&args.files[i], &outputs[i]);
+            let report =
+                endorse_core::timestamp_file::<RustCrypto>(file, output, &tsa, settings.digest)
+                    .map_err(|e| format!("{}: {e}", file.display()))?;
+            if cli.verbose
+                && let Some(server) = report.timestamp_server
+            {
+                said.push(format!("timestamped {} ({server})", output.display()));
+            }
+            // A new timestamp always changes the file.
+            if minisig_path(output).exists() {
+                said.push(minisig_stale(output));
+            }
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]

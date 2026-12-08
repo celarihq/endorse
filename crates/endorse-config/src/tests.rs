@@ -123,6 +123,9 @@ fn resolves_from_the_environment() {
             retries: Some(2),
             preflight: true,
             digest: None,
+            concurrent: None,
+            retry_wait: None,
+            max_wait: None,
         }
     );
     assert!(fake.asked.borrow().is_empty());
@@ -609,6 +612,7 @@ fn certum_profiles_resolve() {
         client_secret,
         card,
         cert,
+        ..
     } = &r.provider
     else {
         panic!("{:?}", r.provider);
@@ -770,6 +774,7 @@ fn azure_profiles_resolve() {
                 client_id,
                 client_secret,
             },
+        ..
     } = &r.provider
     else {
         panic!("{:?}", r.provider);
@@ -2914,4 +2919,212 @@ fn a_remote_profile_has_no_agent() {
         err.contains("the signing server holds the key; leave `session` out"),
         "{err}"
     );
+}
+
+// ---- Pacing ----
+
+/// The pacing settings a profile's provider resolves to.
+fn pacing_of(r: &Resolved) -> Pacing {
+    match &r.provider {
+        Provider::Certum { pacing, .. } | Provider::Azure { pacing, .. } => *pacing,
+        other => panic!("{other:?}"),
+    }
+}
+
+const CERTUM_PLAIN: &str = "[profiles.p]\nprovider = \"certum\"\nemail = \"e\"\nclient_id = \"i\"\n\
+                            client_secret = \"s\"\notp = \"1\"\n";
+
+const AZURE_PLAIN: &str = "[profiles.p]\nprovider = \"azure\"\nauth = \"azure-cli\"\n\
+                           endpoint = \"https://eus.codesigning.azure.net\"\naccount = \"a\"\n\
+                           certificate_profile = \"c\"\n";
+
+#[test]
+fn provider_pacing_is_read_for_certum_and_azure() {
+    for base in [CERTUM_PLAIN, AZURE_PLAIN] {
+        // Unwritten, the provider keeps its own.
+        let cfg = config(base).unwrap();
+        let r = resolve_plain(&cfg, "p", &[]).unwrap();
+        assert_eq!(pacing_of(&r), Pacing::default());
+
+        let text = format!(
+            "{base}concurrent = 2\nretries = 5\nretry_wait = \"500ms\"\nmax_wait = \"2m\"\n"
+        );
+        let r = resolve_plain(&config(&text).unwrap(), "p", &[]).unwrap();
+        assert_eq!(
+            pacing_of(&r),
+            Pacing {
+                concurrent: Some(2),
+                retries: Some(5),
+                retry_wait: Some(Duration::from_millis(500)),
+                max_wait: Some(Duration::from_secs(120)),
+            }
+        );
+    }
+}
+
+#[test]
+fn provider_pacing_can_come_from_the_user_file() {
+    let cfg = with_user(CERTUM_PLAIN, "[profiles.p]\nconcurrent = 3\n").unwrap();
+    let r = resolve_plain(&cfg, "p", &[]).unwrap();
+    assert_eq!(pacing_of(&r).concurrent, Some(3));
+}
+
+#[test]
+fn provider_pacing_is_for_certum_and_azure_only() {
+    for (setting, value) in [
+        ("concurrent", "2"),
+        ("retries", "2"),
+        ("retry_wait", "\"1s\""),
+        ("max_wait", "\"1s\""),
+    ] {
+        for (provider, base) in [
+            ("file", "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n"),
+            ("pkcs11", "[profiles.p]\nprovider = \"pkcs11\"\n"),
+            (
+                "remote",
+                "[profiles.p]\nprovider = \"remote\"\nserver = \"https://s.test\"\n",
+            ),
+        ] {
+            let err = with_user(
+                &format!("{base}{setting} = {value}\n"),
+                "[profiles.p]\nmodule = \"/m.so\"\n",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(&format!(
+                    "`{setting}` is for the certum and azure providers, not {provider}"
+                )),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn provider_pacing_out_of_range_is_refused() {
+    let cases = [
+        ("concurrent = 0", "`concurrent` is 0; it must be 1 to 64"),
+        ("concurrent = 65", "`concurrent` is 65; it must be 1 to 64"),
+        (
+            "retries = 11",
+            "`retries` is 11; it counts every try, the first included, and can be at most 10",
+        ),
+        (
+            "retry_wait = \"0s\"",
+            "`retry_wait` is \"0s\"; it must be more than zero and at most 60 s",
+        ),
+        ("retry_wait = \"61s\"", "at most 60 s"),
+        ("retry_wait = \"2m\"", "at most 60 s"),
+        (
+            "max_wait = \"0ms\"",
+            "`max_wait` is \"0ms\"; it must be more than zero and at most 10 minutes",
+        ),
+        ("max_wait = \"11m\"", "at most 10 minutes"),
+        (
+            "max_wait = \"soon\"",
+            "`max_wait` is \"soon\"; write a time such as \"500ms\", \"2s\" or \"1m\"",
+        ),
+        ("max_wait = \"5d\"", "write a time such as"),
+        (
+            "retry_wait = 2",
+            "invalid type: integer `2`, expected a string",
+        ),
+        ("concurrent = -1", "concurrent"),
+    ];
+    for base in [CERTUM_PLAIN, AZURE_PLAIN] {
+        for (setting, expected) in cases {
+            let err = config(&format!("{base}{setting}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{setting}: {err}");
+        }
+    }
+    // The edges are allowed.
+    for setting in [
+        "concurrent = 1",
+        "concurrent = 64",
+        "retries = 1",
+        "retries = 10",
+        "retry_wait = \"1ms\"",
+        "retry_wait = \"60s\"",
+        "retry_wait = \"1m\"",
+        "max_wait = \"10m\"",
+        "max_wait = \"600s\"",
+    ] {
+        config(&format!("{CERTUM_PLAIN}{setting}\n")).unwrap();
+    }
+}
+
+#[test]
+fn timestamp_pacing_is_read_and_checked() {
+    let base = "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n[profiles.p.timestamp]\n";
+    let r = resolve_plain(&config(base).unwrap(), "p", &[]).unwrap();
+    assert_eq!(
+        (
+            r.timestamp.concurrent,
+            r.timestamp.retry_wait,
+            r.timestamp.max_wait
+        ),
+        (None, None, None)
+    );
+    let text = format!("{base}concurrent = 1\nretry_wait = \"250ms\"\nmax_wait = \"45s\"\n");
+    let r = resolve_plain(&config(&text).unwrap(), "p", &[]).unwrap();
+    assert_eq!(r.timestamp.concurrent, Some(1));
+    assert_eq!(r.timestamp.retry_wait, Some(Duration::from_millis(250)));
+    assert_eq!(r.timestamp.max_wait, Some(Duration::from_secs(45)));
+
+    // Any provider's timestamps can be paced, apart from the provider.
+    let azure = format!("{AZURE_PLAIN}[profiles.p.timestamp]\nconcurrent = 3\n");
+    let r = resolve_plain(&config(&azure).unwrap(), "p", &[]).unwrap();
+    assert_eq!(r.timestamp.concurrent, Some(3));
+    assert_eq!(pacing_of(&r), Pacing::default());
+
+    for (setting, expected) in [
+        (
+            "concurrent = 0",
+            "`timestamp.concurrent` is 0; it must be 1 to 64",
+        ),
+        ("concurrent = 100", "`timestamp.concurrent` is 100"),
+        (
+            "retries = 11",
+            "`timestamp.retries` is 11; it counts every try",
+        ),
+        (
+            "retry_wait = \"0s\"",
+            "`timestamp.retry_wait` is \"0s\"; it must be more than zero and at most 60 s",
+        ),
+        (
+            "max_wait = \"1h\"",
+            "`timestamp.max_wait` is \"1h\"; it must be more than zero and at most 10 minutes",
+        ),
+        (
+            "max_wait = \"30\"",
+            "`timestamp.max_wait` is \"30\"; it must be more than zero and at most 10 minutes",
+        ),
+        ("max_wait = \"x\"", "write a time such as"),
+    ] {
+        let err = config(&format!("{base}{setting}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{setting}: {err}");
+    }
+}
+
+#[test]
+fn durations_read_as_the_agent_reads_them() {
+    for (text, expected) in [
+        ("500ms", Duration::from_millis(500)),
+        ("30s", Duration::from_secs(30)),
+        ("15m", Duration::from_secs(900)),
+        ("15", Duration::from_secs(900)),
+        ("2h", Duration::from_secs(7200)),
+        (" 2s ", Duration::from_secs(2)),
+        ("0s", Duration::ZERO),
+    ] {
+        assert_eq!(parse_duration(text), Ok(expected), "{text:?}");
+    }
+    for bad in ["", "5d", "m", "-1m", "1.5s", "s5", "99999999999999999999h"] {
+        assert!(parse_duration(bad).is_err(), "{bad:?}");
+    }
 }
