@@ -8,7 +8,8 @@
 //!    one-time code (OAuth 2.0 authorization code), and exchange the code
 //!    for a bearer token. The OAuth client ID and secret are the caller's.
 //! 2. List the "cards" (one per certificate) and fetch the certificate.
-//! 3. For each signature, send the digest; Certum signs it in the HSM.
+//! 3. For each signature, send the digest; Certum signs it in the HSM. One
+//!    task can carry several digests, up to [`CertumOptions::batch`].
 //!
 //! Card, certificate and signature requests are asynchronous tasks: a
 //! POST answers with a link to poll, and the poll ends at the result.
@@ -19,8 +20,9 @@
 //! so the login form, cookies and token never go anywhere else.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use der::{Decode, DecodePem, Encode};
@@ -54,6 +56,12 @@ pub const LIMITS: Limits = Limits {
     backoff: Duration::from_secs(1),
     max_wait: Duration::from_secs(30),
 };
+
+/// The most digests one signature task carries. Certum's request takes a
+/// list and its reply is keyed by digest. Sixteen is the most that has been
+/// tried against the live service (December 2026); whether it takes more
+/// isn't known.
+pub const BATCH: usize = 16;
 
 /// Where the one-time code for the login comes from.
 pub enum Otp<'a> {
@@ -96,6 +104,10 @@ pub struct CertumOptions<'a> {
     pub extra_certificates: Vec<Certificate>,
     /// Normally [`LIMITS`].
     pub limits: Limits,
+    /// The most digests one task carries; normally [`BATCH`], and 0
+    /// counts as 1. Digests gather only while a task is in flight: a
+    /// signature never waits for others to join it.
+    pub batch: usize,
 }
 
 fn provider_err(msg: impl Into<String>) -> Error {
@@ -113,6 +125,78 @@ pub struct CertumKey<W> {
     /// The certificate's DER SubjectPublicKeyInfo.
     public: Vec<u8>,
     chain: Vec<Certificate>,
+    /// At least 1.
+    batch: usize,
+    signing: Mutex<Signing>,
+}
+
+/// The signatures waiting for a task to carry them, oldest first, and what
+/// the key has done so far.
+#[derive(Default)]
+struct Signing {
+    waiting: VecDeque<Arc<Call>>,
+    signatures: usize,
+    tasks: usize,
+}
+
+/// One caller's digest, and then its result. A call is in `waiting` until
+/// a task takes it.
+struct Call {
+    algorithm: DigestAlgorithm,
+    digest_hex: String,
+    result: Mutex<Option<Result<Vec<u8>, Error>>>,
+    done: Condvar,
+}
+
+impl Call {
+    fn finish(&self, result: Result<Vec<u8>, Error>) {
+        *lock(&self.result) = Some(result);
+        self.done.notify_all();
+    }
+
+    /// Waits for the result. Every call taken by a task gets one, even if
+    /// the caller running it panics ([`InFlight`]).
+    fn wait(&self) -> Result<Vec<u8>, Error> {
+        let mut result = lock(&self.result);
+        loop {
+            if let Some(done) = result.take() {
+                return done;
+            }
+            result = self.done.wait(result).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// The calls of a task in flight. Should the caller running it panic,
+/// each call not yet given its result gets an error rather than waiting
+/// for ever.
+struct InFlight(Vec<Option<Arc<Call>>>);
+
+impl InFlight {
+    fn calls(&self) -> impl Iterator<Item = &Arc<Call>> {
+        self.0.iter().flatten()
+    }
+
+    /// Gives each call the result `of` it.
+    fn finish(mut self, of: impl Fn(&Call) -> Result<Vec<u8>, Error>) {
+        for call in self.0.iter_mut().filter_map(Option::take) {
+            call.finish(of(&call));
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        for call in self.0.iter_mut().filter_map(Option::take) {
+            call.finish(Err(provider_err(
+                "endorse stopped while it was asking for this signature",
+            )));
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl<W: Web> CertumKey<W> {
@@ -204,7 +288,14 @@ impl<W: Web> CertumKey<W> {
             certificate,
             public,
             chain,
+            batch: options.batch.max(1),
+            signing: Mutex::new(Signing::default()),
         })
+    }
+
+    /// The signatures asked for that are waiting for a task to carry them.
+    pub fn waiting(&self) -> usize {
+        lock(&self.signing).waiting.len()
     }
 
     /// The card number in use.
@@ -254,19 +345,92 @@ impl<W: Web> KeySource for CertumKey<W> {
 
     /// The message is hashed here; Certum signs the bare digest with
     /// PKCS#1 v1.5, adding the DigestInfo itself.
+    ///
+    /// The digest waits for one of the pacer's slots. With it, the call
+    /// runs one task for its own digest and the oldest others of the same
+    /// type waiting, up to `batch`, and gives each its result; or returns
+    /// at once if another caller's task has carried its digest already.
     fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
         let Scheme::RsaPkcs1v15(algorithm) = scheme else {
             return Err(scheme.unfit(KeyAlgorithm::Rsa));
         };
-        let _slot = self.session.pacer.enter();
         let digest = RustCrypto::digest(algorithm, message);
-        let digest_hex = hex(digest.as_bytes());
+        let call = Arc::new(Call {
+            algorithm,
+            digest_hex: hex(digest.as_bytes()),
+            result: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        lock(&self.signing).waiting.push_back(call.clone());
+        let slot = self.session.pacer.enter();
+        let task = {
+            let mut signing = lock(&self.signing);
+            match signing.waiting.iter().position(|c| Arc::ptr_eq(c, &call)) {
+                Some(at) => {
+                    signing.waiting.remove(at);
+                    let mut calls = vec![Some(call.clone())];
+                    let mut i = 0;
+                    while calls.len() < self.batch && i < signing.waiting.len() {
+                        if signing.waiting[i].algorithm == algorithm {
+                            calls.push(signing.waiting.remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    signing.signatures += calls.len();
+                    signing.tasks += 1;
+                    Some(InFlight(calls))
+                }
+                // Another caller's task took it, and has given or will
+                // give it its result.
+                None => None,
+            }
+        };
+        let Some(task) = task else {
+            drop(slot);
+            return call.wait();
+        };
+        match self.run_signature_task(algorithm, &task) {
+            Ok(result) => task.finish(|c| signature_for(&result, &c.digest_hex)),
+            Err(error) => task.finish(|_| Err(error.copied())),
+        }
+        drop(slot);
+        call.wait()
+    }
+
+    /// `N signatures in M tasks`, once it has signed anything.
+    fn usage(&self) -> Option<String> {
+        let signing = lock(&self.signing);
+        (signing.tasks > 0).then(|| {
+            format!(
+                "{} in {}",
+                crate::counted(signing.signatures, "signature"),
+                crate::counted(signing.tasks, "task")
+            )
+        })
+    }
+}
+
+impl<W: Web> CertumKey<W> {
+    /// Runs one signature task for the digests of `task`'s calls, all of
+    /// `algorithm`, each sent once: the task's result.
+    fn run_signature_task(
+        &self,
+        algorithm: DigestAlgorithm,
+        task: &InFlight,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let mut digests: Vec<&str> = Vec::new();
+        for call in task.calls() {
+            if !digests.contains(&call.digest_hex.as_str()) {
+                digests.push(&call.digest_hex);
+            }
+        }
         let digest_type = match algorithm {
             DigestAlgorithm::Sha256 => "SHA256",
             DigestAlgorithm::Sha384 => "SHA384",
             DigestAlgorithm::Sha512 => "SHA512",
         };
-        let req = serde_json::json!({ "digests": [digest_hex], "digesttype": digest_type });
+        let req = serde_json::json!({ "digests": digests, "digesttype": digest_type });
         let (content_type, body) = multipart(&[
             Part {
                 name: "req",
@@ -296,7 +460,7 @@ impl<W: Web> KeySource for CertumKey<W> {
                 Error::Provider(m) => Error::Provider(format!("{m} (while signing)")),
                 other => other,
             })?;
-        signature_for(&result, &digest_hex)
+        Ok(result)
     }
 }
 

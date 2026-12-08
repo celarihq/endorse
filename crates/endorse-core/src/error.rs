@@ -40,6 +40,29 @@ impl Error {
             source,
         }
     }
+
+    /// This error again, for another caller of the same request: an I/O
+    /// error, which can't be copied, as a provider's with its message.
+    #[cfg(any(feature = "certum", feature = "remote"))]
+    pub(crate) fn copied(&self) -> Self {
+        match self {
+            Self::Io { .. } => Self::Provider(self.to_string()),
+            Self::Pe(m) => Self::Pe(m.clone()),
+            Self::Msi(m) => Self::Msi(m.clone()),
+            Self::Unsupported(m) => Self::Unsupported(m.clone()),
+            Self::Key(m) => Self::Key(m.clone()),
+            Self::DigestLength { expected, actual } => Self::DigestLength {
+                expected: *expected,
+                actual: *actual,
+            },
+            Self::Provider(m) => Self::Provider(m.clone()),
+            Self::BadSignature(m) => Self::BadSignature(m.clone()),
+            Self::Encoding(m) => Self::Encoding(m.clone()),
+            Self::Malformed(m) => Self::Malformed(m.clone()),
+            Self::Timestamp(m) => Self::Timestamp(m.clone()),
+            Self::Token(m) => Self::Token(m.clone()),
+        }
+    }
 }
 
 impl fmt::Display for Error {

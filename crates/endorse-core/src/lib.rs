@@ -415,6 +415,23 @@ pub trait KeySource: Send + Sync {
     fn log_checkpoint(&self) -> Option<String> {
         None
     }
+
+    /// What this key was asked for in this run, in a few words, for
+    /// someone who wants the detail: `5 signatures in 2 tasks`. `None` for
+    /// a key with nothing to add.
+    fn usage(&self) -> Option<String> {
+        None
+    }
+}
+
+/// `n` of `noun`, as "1 signature" or "3 signatures".
+#[cfg(any(feature = "certum", feature = "remote"))]
+pub(crate) fn counted(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
 }
 
 /// Object identifiers used across the crate.

@@ -164,6 +164,12 @@ fn each_provider_has_its_own_number_of_workers() {
          auth = \"azure-cli\"\nendpoint = \"https://eus.codesigning.azure.net\"\naccount = \"a\"\n\
          certificate_profile = \"c\"\n\n[profiles.certum2]\nprovider = \"certum\"\nemail = \"e\"\n\
          client_id = \"i\"\nclient_secret = \"s\"\nseed = \"GEZA\"\nconcurrent = 2\n\n\
+         [profiles.certum2x4]\nprovider = \"certum\"\nemail = \"e\"\nclient_id = \"i\"\n\
+         client_secret = \"s\"\nseed = \"GEZA\"\nconcurrent = 2\nbatch = 4\n\n\
+         [profiles.certum8]\nprovider = \"certum\"\nemail = \"e\"\nclient_id = \"i\"\n\
+         client_secret = \"s\"\nseed = \"GEZA\"\nbatch = 8\n\n\
+         [profiles.certum16x8]\nprovider = \"certum\"\nemail = \"e\"\nclient_id = \"i\"\n\
+         client_secret = \"s\"\nseed = \"GEZA\"\nconcurrent = 16\nbatch = 8\n\n\
          [profiles.file5]\nprovider = \"file\"\nkey = \"k.pem\"\nconcurrent = 5\n\n\
          [profiles.file]\nprovider = \"file\"\nkey = \"k.pem\"\n",
         config_text()
@@ -181,10 +187,16 @@ fn each_provider_has_its_own_number_of_workers() {
         let profile = settings.profiles.profile(Some(name)).unwrap();
         crate::keys::workers_for(&profile.resolve_key(&env).unwrap().provider, cpus)
     };
-    // The providers' own limits, unless the profile says.
-    assert_eq!(workers("certum", 8), 1);
+    // The providers' own limits, unless the profile says. Certum's one
+    // task carries sixteen digests, so sixteen may be asked for at once.
+    assert_eq!(workers("certum", 8), 16);
     assert_eq!(workers("azure", 8), 4);
-    assert_eq!(workers("certum2", 8), 2);
+    assert_eq!(workers("certum2", 8), 32);
+    // A Certum key: concurrent × batch, so that signatures asked for
+    // together can share a task; up to 64.
+    assert_eq!(workers("certum2x4", 8), 8);
+    assert_eq!(workers("certum8", 8), 8);
+    assert_eq!(workers("certum16x8", 8), 64);
     // A key file: its own, or one for each processor, up to 64.
     assert_eq!(workers("file5", 8), 5);
     assert_eq!(workers("file", 8), 8);

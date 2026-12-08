@@ -683,6 +683,18 @@ impl<W: Web> KeySource for RemoteKey<W> {
         let held = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         held.as_ref().map(|(_, note)| note.clone())
     }
+
+    /// `N signatures in M requests`, once it has sent any.
+    fn usage(&self) -> Option<String> {
+        let gathering = lock(&self.gathering);
+        (gathering.requests > 0).then(|| {
+            format!(
+                "{} in {}",
+                crate::counted(gathering.signatures, "signature"),
+                crate::counted(gathering.requests, "request")
+            )
+        })
+    }
 }
 
 /// One caller's item, waiting to be sent in a list, and then its result.
@@ -712,6 +724,9 @@ impl Call {
 struct Gathering {
     waiting: VecDeque<Arc<Call>>,
     gatherer: bool,
+    /// The signatures sent so far, and the requests they went in.
+    signatures: usize,
+    requests: usize,
 }
 
 /// The calls of a list in flight. Should the caller sending it panic,
@@ -740,27 +755,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `error` again, for another caller of the same list.
-fn copy_error(error: &Error) -> Error {
-    match error {
-        Error::Io { .. } => Error::Provider(error.to_string()),
-        Error::Pe(m) => Error::Pe(m.clone()),
-        Error::Msi(m) => Error::Msi(m.clone()),
-        Error::Unsupported(m) => Error::Unsupported(m.clone()),
-        Error::Key(m) => Error::Key(m.clone()),
-        Error::DigestLength { expected, actual } => Error::DigestLength {
-            expected: *expected,
-            actual: *actual,
-        },
-        Error::Provider(m) => Error::Provider(m.clone()),
-        Error::BadSignature(m) => Error::BadSignature(m.clone()),
-        Error::Encoding(m) => Error::Encoding(m.clone()),
-        Error::Malformed(m) => Error::Malformed(m.clone()),
-        Error::Timestamp(m) => Error::Timestamp(m.clone()),
-        Error::Token(m) => Error::Token(m.clone()),
-    }
-}
-
 impl<W: Web> RemoteKey<W> {
     /// Gathers the calls waiting, up to [`MAX_ITEMS`] in the order they
     /// came, after a moment's wait for more when `wait`; sends them as one
@@ -786,6 +780,8 @@ impl<W: Web> RemoteKey<W> {
         }
         let count = gathering.waiting.len().min(MAX_ITEMS);
         let list = InFlight(gathering.waiting.drain(..count).collect());
+        gathering.signatures += count;
+        gathering.requests += 1;
         match gathering.waiting.front() {
             // The rest go next, at once; they have waited already.
             Some(next) => {
@@ -804,7 +800,7 @@ impl<W: Web> RemoteKey<W> {
             }
             Err(error) => {
                 for call in &list.0 {
-                    call.finish(Err(copy_error(&error)));
+                    call.finish(Err(error.copied()));
                 }
             }
         }

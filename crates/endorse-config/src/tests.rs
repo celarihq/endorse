@@ -3108,6 +3108,65 @@ fn provider_pacing_out_of_range_is_refused() {
     }
 }
 
+/// A certum profile's `batch` as resolved.
+fn batch_of(r: &Resolved) -> Option<u32> {
+    match &r.provider {
+        Provider::Certum { batch, .. } => *batch,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_certum_profile_may_set_its_batch() {
+    let r = resolve_plain(&config(CERTUM_PLAIN).unwrap(), "p", &[]).unwrap();
+    assert_eq!(batch_of(&r), None, "unwritten, endorse's own default");
+    for n in [1, 8, 64] {
+        let text = format!("{CERTUM_PLAIN}batch = {n}\n");
+        let r = resolve_plain(&config(&text).unwrap(), "p", &[]).unwrap();
+        assert_eq!(batch_of(&r), Some(n));
+    }
+    // From the user's own file too, like the pacing settings.
+    let cfg = with_user(CERTUM_PLAIN, "[profiles.p]\nbatch = 4\n").unwrap();
+    assert_eq!(batch_of(&resolve_plain(&cfg, "p", &[]).unwrap()), Some(4));
+
+    for (setting, expected) in [
+        ("batch = 0", "`batch` is 0; it must be 1 to 64"),
+        ("batch = 65", "`batch` is 65; it must be 1 to 64"),
+        ("batch = -1", "batch"),
+    ] {
+        let err = config(&format!("{CERTUM_PLAIN}{setting}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{setting}: {err}");
+    }
+}
+
+#[test]
+fn batch_is_for_certum_only() {
+    for (provider, base) in [
+        ("azure", AZURE_PLAIN),
+        ("file", "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n"),
+        ("pkcs11", "[profiles.p]\nprovider = \"pkcs11\"\n"),
+        (
+            "remote",
+            "[profiles.p]\nprovider = \"remote\"\nserver = \"https://s.test\"\n",
+        ),
+    ] {
+        let err = with_user(
+            &format!("{base}batch = 2\n"),
+            "[profiles.p]\nmodule = \"/m.so\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(&format!(
+                "`batch` is for the certum provider, not {provider}"
+            )),
+            "{err}"
+        );
+    }
+}
+
 #[test]
 fn timestamp_pacing_is_read_and_checked() {
     let base = "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n[profiles.p.timestamp]\n";

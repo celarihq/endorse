@@ -286,6 +286,9 @@ impl KeySource for Watched {
         self.watch.signed.fetch_add(1, Ordering::SeqCst);
         self.inner.sign_request(scheme, request)
     }
+    fn usage(&self) -> Option<String> {
+        self.inner.usage()
+    }
 }
 
 /// An anchor a test can hold back at its gate or make fail; it keeps the

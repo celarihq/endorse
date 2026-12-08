@@ -158,6 +158,10 @@ impl KeySource for WithChain {
     fn log_checkpoint(&self) -> Option<String> {
         self.key.log_checkpoint()
     }
+
+    fn usage(&self) -> Option<String> {
+        self.key.usage()
+    }
 }
 
 fn subject(cert: &Certificate) -> String {

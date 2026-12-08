@@ -209,6 +209,7 @@ pub fn open_provider(
             card,
             cert,
             pacing,
+            batch,
         } => {
             let source = *code;
             let otp = Otp::Later(Box::new(move || {
@@ -232,6 +233,7 @@ pub fn open_provider(
                     None => Vec::new(),
                 },
                 limits: paced(endorse_core::certum::LIMITS, pacing),
+                batch: certum_batch(*batch),
             };
             let cache = (*session == SessionMode::Cache)
                 .then(|| session_cache::entry_name(&options.endpoint, email, client_id));
@@ -450,6 +452,10 @@ impl KeySource for Limited {
     fn log_checkpoint(&self) -> Option<String> {
         self.inner.log_checkpoint()
     }
+
+    fn usage(&self) -> Option<String> {
+        self.inner.usage()
+    }
 }
 
 /// A provider's own `defaults`, with what the profile's pacing settings
@@ -463,6 +469,12 @@ fn paced(defaults: Limits, pacing: &Pacing) -> Limits {
         backoff: pacing.retry_wait.unwrap_or(defaults.backoff),
         max_wait: pacing.max_wait.unwrap_or(defaults.max_wait),
     }
+}
+
+/// The digests one Certum task carries: the profile's `batch`, or
+/// endorse's own default.
+fn certum_batch(batch: Option<u32>) -> usize {
+    batch.map_or(endorse_core::certum::BATCH, |n| n as usize)
 }
 
 /// A client for `settings.servers`, tried in order, paced as the settings
@@ -540,6 +552,36 @@ mod tests {
     const AZURE: &str = "[profiles.p]\nprovider = \"azure\"\nauth = \"azure-cli\"\n\
                          endpoint = \"https://eus.codesigning.azure.net\"\naccount = \"a\"\n\
                          certificate_profile = \"c\"\n";
+
+    /// The digests one task carries for a certum profile in `toml`, as
+    /// `open_provider` gives them to the key.
+    fn batch_of(toml: &str) -> usize {
+        let config = Config::parse(toml, Path::new("/project/endorse.toml")).unwrap();
+        let overrides = std::collections::BTreeMap::new();
+        let env = Environment {
+            var: &|_| None,
+            interactive: false,
+            prompter: None,
+            overrides: &overrides,
+        };
+        let resolved = config.profile(None).unwrap().resolve(&env).unwrap();
+        match &resolved.provider {
+            Provider::Certum { batch, .. } => certum_batch(*batch),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_certum_profiles_batch_reaches_the_key() {
+        assert_eq!(batch_of(CERTUM), endorse_core::certum::BATCH);
+        assert_eq!(endorse_core::certum::BATCH, 16);
+        assert_eq!(batch_of(&format!("{CERTUM}batch = 8\n")), 8);
+        // The pacing is its own.
+        assert_eq!(
+            limits_of(&format!("{CERTUM}batch = 8\n")),
+            endorse_core::certum::LIMITS
+        );
+    }
 
     #[test]
     fn unwritten_pacing_keeps_each_providers_limits() {
@@ -633,6 +675,9 @@ mod tests {
         fn log_checkpoint(&self) -> Option<String> {
             Some("checkpoint".into())
         }
+        fn usage(&self) -> Option<String> {
+            Some("busy".into())
+        }
     }
 
     #[test]
@@ -666,10 +711,14 @@ mod tests {
             fn log_checkpoint(&self) -> Option<String> {
                 self.0.log_checkpoint()
             }
+            fn usage(&self) -> Option<String> {
+                self.0.usage()
+            }
         }
         let key = limited(Box::new(Shared(busy.clone())), Some(2));
         assert_eq!(key.public_key(), b"public");
         assert_eq!(key.log_checkpoint().as_deref(), Some("checkpoint"));
+        assert_eq!(key.usage().as_deref(), Some("busy"));
         let request = endorse_core::request::Request::MinisignHash { hash: &[0; 64] };
         // One call for each thread, and an even number of them. The barrier
         // holds a call until another arrives, so a thread that made two

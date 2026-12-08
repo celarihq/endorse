@@ -98,6 +98,8 @@ pub(crate) struct ProfileModel {
     pub retry_wait: Option<String>,
     /// The longest wait the service may ask for, as "30s".
     pub max_wait: Option<String>,
+    /// certum only: the most digests one signature task carries.
+    pub batch: Option<u32>,
 
     // provider = "remote": `key` is the key's name on the server.
     /// The signing server's URL.

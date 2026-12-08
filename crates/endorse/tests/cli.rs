@@ -3740,6 +3740,48 @@ keys = ["codesign", "other"]
     }
 
     #[test]
+    fn verbose_says_what_the_server_was_asked_for() {
+        let p = Project::new("remote-usage-server", "");
+        let address = start_server(&p, "https://sign.example.com");
+        let p = project("remote-usage", address, None);
+        fs::copy(p.app(), p.0.join("build").join("out").join("two.exe")).unwrap();
+        let token = token();
+        let out = p.run(
+            &[
+                "-v",
+                "sign",
+                "--no-timestamp",
+                "--jobs",
+                "1",
+                "app.exe",
+                "two.exe",
+            ],
+            &[("TEST_SIGN_TOKEN", &token)],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert_eq!(
+            err.matches("codesign: 2 signatures in 2 requests\n")
+                .count(),
+            1,
+            "{err}"
+        );
+        // After the files, before the checkpoint.
+        let usage = err.find("codesign: 2 signatures").unwrap();
+        assert!(usage < err.find(CHECKPOINT_SAID).unwrap(), "{err}");
+
+        fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), p.app()).unwrap();
+        let out = p.run(
+            &["sign", "--no-timestamp", "app.exe"],
+            &[("TEST_SIGN_TOKEN", &token)],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert!(!err.contains("codesign: "), "{err}");
+        assert!(!err.contains(" in 1 request"), "{err}");
+    }
+
+    #[test]
     fn a_server_that_refuses_says_why() {
         let p = Project::new("remote-audience-server", "");
         let address = start_server(&p, "https://other.example.com");

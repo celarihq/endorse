@@ -933,6 +933,9 @@ mod tests {
                 .push(encode_request(scheme, request).unwrap());
             self.key.sign_request(scheme, request)
         }
+        fn usage(&self) -> Option<String> {
+            self.key.usage()
+        }
     }
 
     fn fixture_key() -> endorse_core::file_key::FileKey {

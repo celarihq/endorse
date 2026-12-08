@@ -1,5 +1,6 @@
 //! The keys: each is opened once and shared by a pool of worker threads,
-//! as many as the signatures it may have in progress at once. Submitting a
+//! as many as the signatures that may be asked of it at once (for Certum,
+//! its tasks in flight times the digests one task carries). Submitting a
 //! ticket queues one job for each of its items on its key, first come first
 //! served, so several workers may sign items of one ticket side by side. A
 //! worker takes a job, then one of the server's places (`[server]
@@ -30,6 +31,9 @@ use crate::{Error, Hooks, KeyInfo, Receipt};
 const MEASURED: usize = 8;
 /// The most workers a key file gets when its profile doesn't say.
 const MAX_FILE_WORKERS: usize = 64;
+/// The most workers a Certum key gets, whatever its `concurrent` and
+/// `batch`.
+const MAX_CERTUM_WORKERS: usize = 64;
 
 /// What a request to a key is checked against, from when it was opened.
 #[derive(Clone)]
@@ -503,14 +507,19 @@ fn cpus() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 
-/// How many signatures a key may have in progress at once: a cloud key's
-/// `concurrent`, or its provider's own limit; a key file's `concurrent`,
-/// or one for each of the machine's `cpus`, up to 64; a token, one.
+/// How many signatures a key may have asked for at once: a cloud key's
+/// `concurrent`, or its provider's own limit, and for Certum that times
+/// its `batch`, up to 64, so that signatures asked for together can share
+/// a task while the key's own pacer keeps `concurrent` tasks in flight; a
+/// key file's `concurrent`, or one for each of the machine's `cpus`, up to
+/// 64; a token, one.
 pub(crate) fn workers_for(provider: &Provider, cpus: usize) -> usize {
     let set = |concurrent: Option<u32>| concurrent.map(|n| n as usize);
     match provider {
-        Provider::Certum { pacing, .. } => {
-            set(pacing.concurrent).unwrap_or(endorse_core::certum::LIMITS.concurrent)
+        Provider::Certum { pacing, batch, .. } => {
+            let tasks = set(pacing.concurrent).unwrap_or(endorse_core::certum::LIMITS.concurrent);
+            let batch = set(*batch).unwrap_or(endorse_core::certum::BATCH);
+            tasks.saturating_mul(batch).min(MAX_CERTUM_WORKERS)
         }
         Provider::Azure { pacing, .. } => {
             set(pacing.concurrent).unwrap_or(endorse_core::azure::LIMITS.concurrent)

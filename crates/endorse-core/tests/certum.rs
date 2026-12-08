@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::{Locked, Scratch, fixture, sign_digest_with_test_key, test_key};
 use der::DecodePem;
 use endorse_core::authenticode::SignOptions;
-use endorse_core::backend::RustCrypto;
+use endorse_core::backend::{CryptoBackend, RustCrypto};
 use endorse_core::certum::{
     CertumKey, CertumOptions, Method, Otp, Request, Response, SavedSession, Web,
 };
@@ -70,6 +70,34 @@ struct Fake {
     signing: Locked<Signing>,
     /// A signature request is held until this many are in progress.
     meet: usize,
+    /// Each signature task taken: its digest type and digests, as sent.
+    requests: Locked<Vec<(String, Vec<String>)>>,
+    /// While set, every signature task is held open, for up to [`LIMIT`].
+    holding: Locked<bool>,
+    /// A digest (lowercase hex) the replies leave out.
+    omit: Locked<Option<String>>,
+    /// The next signature task taken fails when it's polled.
+    fail_next: Locked<bool>,
+    /// Signature tasks that fail when they're polled, by number.
+    failing: Locked<Vec<usize>>,
+    /// The next signature request panics, as a broken client might.
+    panic_next: Locked<bool>,
+}
+
+/// The longest any wait in these tests may take.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// Waits until `done` holds, checking every millisecond; fails the test
+/// once [`LIMIT`] has passed.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + LIMIT;
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waited too long for this: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Signatures taken whose result hasn't been fetched.
@@ -95,7 +123,36 @@ impl Fake {
             refuse_polls: Locked::new(VecDeque::new()),
             signing: Locked::new(Signing::default()),
             meet: 1,
+            requests: Locked::new(Vec::new()),
+            holding: Locked::new(false),
+            omit: Locked::new(None),
+            fail_next: Locked::new(false),
+            failing: Locked::new(Vec::new()),
+            panic_next: Locked::new(false),
         }
+    }
+
+    /// Signature tasks taken and not yet fetched.
+    fn in_flight(&self) -> usize {
+        self.signing.borrow().tasks.len()
+    }
+
+    /// How many digests each signature task taken carried, in order.
+    fn digests_per_task(&self) -> Vec<usize> {
+        self.requests
+            .borrow()
+            .iter()
+            .map(|(_, digests)| digests.len())
+            .collect()
+    }
+
+    /// Holds every signature task taken from now until [`Fake::let_go`].
+    fn hold(&self) {
+        *self.holding.borrow_mut() = true;
+    }
+
+    fn let_go(&self) {
+        *self.holding.borrow_mut() = false;
     }
 
     /// Signature requests made, whatever the answer.
@@ -342,14 +399,17 @@ impl Web for Fake {
 
 impl Fake {
     /// Counts signature task `n` as in progress, then holds the request
-    /// until `meet` are, or for a second, long enough for another thread
-    /// to send one if it may.
+    /// while the test holds tasks, and until `meet` are in progress or for
+    /// a second, long enough for another thread to send one if it may.
     fn taken(&self, n: usize) {
         {
             let mut signing = self.signing.borrow_mut();
             signing.tasks.push(n);
             signing.most = signing.most.max(signing.tasks.len());
         }
+        wait_until("the test to let the signature tasks go", || {
+            !*self.holding.borrow()
+        });
         for _ in 0..200 {
             if self.signing.borrow().tasks.len() >= self.meet {
                 return;
@@ -377,6 +437,9 @@ impl Fake {
                 if self.fault == Fault::ExpiredForSigning {
                     return json_response(401, json!({"message": "expired"}));
                 }
+                if std::mem::take(&mut *self.panic_next.borrow_mut()) {
+                    panic!("the test made a signature request panic");
+                }
                 if let Some((status, retry_after)) = self.refuse_signing.borrow_mut().pop_front() {
                     return Self::refusal(status, retry_after);
                 }
@@ -389,20 +452,41 @@ impl Fake {
                     .next()
                     .unwrap()
                     .unwrap();
-                let digest_hex = req["digests"][0].as_str().unwrap().to_string();
-                let algorithm = match req["digesttype"].as_str().unwrap() {
+                let digest_type = req["digesttype"].as_str().unwrap().to_string();
+                let algorithm = match digest_type.as_str() {
                     "SHA256" => DigestAlgorithm::Sha256,
                     "SHA384" => DigestAlgorithm::Sha384,
                     "SHA512" => DigestAlgorithm::Sha512,
                     other => panic!("digest type {other}"),
                 };
-                let mut signature = sign_digest_with_test_key(algorithm, &unhex(&digest_hex));
-                if self.fault == Fault::BadSignature {
-                    signature[10] ^= 1;
+                let digests: Vec<String> = req["digests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| d.as_str().unwrap().to_string())
+                    .collect();
+                let omit = self.omit.borrow().clone();
+                // One object for each digest, as Certum's list of results.
+                let result: Vec<Value> = digests
+                    .iter()
+                    .filter(|d| omit.as_ref() != Some(*d))
+                    .map(|digest_hex| {
+                        let mut signature =
+                            sign_digest_with_test_key(algorithm, &unhex(digest_hex));
+                        if self.fault == Fault::BadSignature {
+                            signature[10] ^= 1;
+                        }
+                        json!({ digest_hex.to_uppercase(): hex(&signature) })
+                    })
+                    .collect();
+                self.requests.borrow_mut().push((digest_type, digests));
+                let (task, n) = self.numbered_task(
+                    "application/json",
+                    Value::Array(result).to_string().into_bytes(),
+                );
+                if std::mem::take(&mut *self.fail_next.borrow_mut()) {
+                    self.failing.borrow_mut().push(n);
                 }
-                let result = json!([{ digest_hex.to_uppercase(): hex(&signature) }]);
-                let (task, n) =
-                    self.numbered_task("application/json", result.to_string().into_bytes());
                 self.taken(n);
                 task
             }
@@ -410,7 +494,15 @@ impl Fake {
                 if let Some((status, retry_after)) = self.refuse_polls.borrow_mut().pop_front() {
                     return Self::refusal(status, retry_after);
                 }
-                if self.fault == Fault::TaskFails {
+                let failing = n
+                    .parse::<usize>()
+                    .is_ok_and(|n| self.failing.borrow().contains(&n));
+                if self.fault == Fault::TaskFails || failing {
+                    if failing {
+                        // Fetched no more, so no longer in progress.
+                        let n = n.parse::<usize>().unwrap();
+                        self.signing.borrow_mut().tasks.retain(|t| *t != n);
+                    }
                     return json_response(
                         200,
                         json!({"state": "failed", "message": "hsm.unavailable"}),
@@ -444,6 +536,9 @@ fn options(otp: Otp<'_>) -> CertumOptions<'_> {
             Certificate::from_pem(fs::read(fixture("intermediate.pem")).unwrap()).unwrap(),
         ],
         limits: endorse_core::certum::LIMITS,
+        // One digest to a task, whatever the default: the tests of
+        // batches set their own.
+        batch: 1,
     }
 }
 
@@ -852,4 +947,322 @@ fn signatures_through_one_key_take_turns_up_to_its_limit() {
         assert!(signing.tasks.is_empty());
         assert_eq!(signing.most, concurrent);
     }
+}
+
+// ---- Several digests in one task ----
+
+const SHA256: Scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+const SHA384: Scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha384);
+
+/// A message of its own for each `i`, so each has its own digest.
+fn message(i: u8) -> Vec<u8> {
+    vec![i; 32]
+}
+
+/// The signature the test key makes over `message`.
+fn expected(scheme: Scheme, message: &[u8]) -> Vec<u8> {
+    test_key().sign(scheme, message).unwrap()
+}
+
+/// A key on `fake` whose tasks carry up to `batch` digests, with up to
+/// `concurrent` tasks in flight.
+fn batched(fake: &Fake, batch: usize, concurrent: usize) -> CertumKey<&Fake> {
+    let mut opts = options(code());
+    opts.batch = batch;
+    opts.limits.concurrent = concurrent;
+    CertumKey::open_with_sleep(fake, &opts, no_sleep).unwrap()
+}
+
+/// Lets the fake's held tasks go when dropped, so a test that fails while
+/// it holds them leaves no thread held.
+struct LetGo<'a>(&'a Fake);
+
+impl Drop for LetGo<'_> {
+    fn drop(&mut self) {
+        self.0.let_go();
+    }
+}
+
+type Outcome = std::thread::Result<Result<Vec<u8>, Error>>;
+
+/// Signs `first` from its own thread while the fake holds its task open,
+/// then each of `rest` from a thread of its own. Once all of `rest` wait,
+/// runs `then` and lets the task go. The outcomes, `first`'s first.
+fn while_one_is_held(
+    fake: &Fake,
+    key: &CertumKey<&Fake>,
+    first: (Scheme, Vec<u8>),
+    rest: &[(Scheme, Vec<u8>)],
+    then: impl FnOnce(),
+) -> Vec<Outcome> {
+    fake.hold();
+    let go = LetGo(fake);
+    std::thread::scope(|s| {
+        let lead = s.spawn(|| key.sign(first.0, &first.1));
+        wait_until("the first task to be taken", || fake.in_flight() == 1);
+        let others: Vec<_> = rest
+            .iter()
+            .map(|(scheme, m)| s.spawn(move || key.sign(*scheme, m)))
+            .collect();
+        wait_until("the other signatures to wait", || {
+            key.waiting() == rest.len()
+        });
+        then();
+        drop(go);
+        std::iter::once(lead)
+            .chain(others)
+            .map(|h| h.join())
+            .collect()
+    })
+}
+
+/// Checks that each outcome is the signature over its message.
+fn all_signed(outcomes: Vec<Outcome>, signed: &[(Scheme, Vec<u8>)]) {
+    assert_eq!(outcomes.len(), signed.len());
+    for (outcome, (scheme, m)) in outcomes.into_iter().zip(signed) {
+        let signature = outcome.expect("no panic").expect("signed");
+        assert_eq!(signature, expected(*scheme, m));
+    }
+}
+
+#[test]
+fn with_a_batch_of_one_each_signature_has_its_own_task() {
+    let fake = Fake::new();
+    let key = batched(&fake, 1, 1);
+    // What a profile gets when it doesn't say: the most tried live.
+    assert_eq!(endorse_core::certum::BATCH, 16);
+    let signed: Vec<(Scheme, Vec<u8>)> = (0..4).map(|i| (SHA256, message(i))).collect();
+    let outcomes = while_one_is_held(&fake, &key, signed[0].clone(), &signed[1..], || {});
+    all_signed(outcomes, &signed);
+    assert_eq!(fake.digests_per_task(), [1, 1, 1, 1]);
+    assert_eq!(key.usage().as_deref(), Some("4 signatures in 4 tasks"));
+}
+
+#[test]
+fn one_caller_at_a_time_sends_one_digest_and_waits_for_nothing_more() {
+    let fake = Fake::new();
+    let mut opts = options(code());
+    opts.batch = 4;
+    let key = CertumKey::open_with_sleep(&fake, &opts, record_wait).unwrap();
+    waits();
+    assert_eq!(key.usage(), None, "nothing signed yet");
+    for i in 0..3 {
+        assert_eq!(
+            key.sign(SHA256, &message(i)).unwrap(),
+            expected(SHA256, &message(i))
+        );
+        // Only the waits between the task's polls.
+        assert_eq!(waits(), millis(&[200, 200]));
+        if i == 0 {
+            assert_eq!(key.usage().as_deref(), Some("1 signature in 1 task"));
+        }
+    }
+    assert_eq!(fake.digests_per_task(), [1, 1, 1]);
+    assert_eq!(key.usage().as_deref(), Some("3 signatures in 3 tasks"));
+}
+
+#[test]
+fn signatures_asked_for_during_a_task_share_the_next() {
+    let fake = Fake::new();
+    let key = batched(&fake, 4, 1);
+    let signed: Vec<(Scheme, Vec<u8>)> = (0..6).map(|i| (SHA256, message(i))).collect();
+    let outcomes = while_one_is_held(&fake, &key, signed[0].clone(), &signed[1..], || {});
+    all_signed(outcomes, &signed);
+    assert_eq!(fake.digests_per_task(), [1, 4, 1]);
+    // Every digest was sent once.
+    let mut sent: Vec<String> = fake
+        .requests
+        .borrow()
+        .iter()
+        .flat_map(|(_, digests)| digests.clone())
+        .collect();
+    sent.sort();
+    sent.dedup();
+    assert_eq!(sent.len(), 6);
+    assert_eq!(key.usage().as_deref(), Some("6 signatures in 3 tasks"));
+}
+
+#[test]
+fn each_task_carries_one_digest_type() {
+    let fake = Fake::new();
+    let key = batched(&fake, 4, 1);
+    let signed = vec![
+        (SHA256, message(0)),
+        (SHA256, message(1)),
+        (SHA384, message(2)),
+        (SHA256, message(3)),
+        (SHA384, message(4)),
+    ];
+    let outcomes = while_one_is_held(&fake, &key, signed[0].clone(), &signed[1..], || {});
+    all_signed(outcomes, &signed);
+    let requests = fake.requests.borrow();
+    for (digest_type, digests) in requests.iter() {
+        let length = match digest_type.as_str() {
+            "SHA256" => 64,
+            "SHA384" => 96,
+            other => panic!("{other}"),
+        };
+        assert!(
+            digests.iter().all(|d| d.len() == length),
+            "{digest_type}: {digests:?}"
+        );
+    }
+    let mut tasks: Vec<(&str, usize)> = requests
+        .iter()
+        .map(|(t, digests)| (t.as_str(), digests.len()))
+        .collect();
+    assert_eq!(tasks[0], ("SHA256", 1));
+    tasks.sort();
+    assert_eq!(tasks, [("SHA256", 1), ("SHA256", 2), ("SHA384", 2)]);
+}
+
+#[test]
+fn the_same_digest_twice_is_sent_once() {
+    let fake = Fake::new();
+    let key = batched(&fake, 4, 1);
+    let signed = vec![
+        (SHA256, message(0)),
+        (SHA256, message(1)),
+        (SHA256, message(1)),
+    ];
+    let outcomes = while_one_is_held(&fake, &key, signed[0].clone(), &signed[1..], || {});
+    all_signed(outcomes, &signed);
+    assert_eq!(fake.digests_per_task(), [1, 1]);
+    assert_eq!(key.usage().as_deref(), Some("3 signatures in 2 tasks"));
+}
+
+#[test]
+fn a_digest_the_reply_lacks_fails_only_its_caller() {
+    let fake = Fake::new();
+    let key = batched(&fake, 4, 1);
+    let missing = message(2);
+    let digest = RustCrypto::digest(DigestAlgorithm::Sha256, &missing);
+    let missing_hex = hex(digest.as_bytes()).to_lowercase();
+    let signed = [
+        (SHA256, message(0)),
+        (SHA256, message(1)),
+        (SHA256, missing),
+    ];
+    let mut outcomes = while_one_is_held(&fake, &key, signed[0].clone(), &signed[1..], || {
+        *fake.omit.borrow_mut() = Some(missing_hex);
+    });
+    let err = outcomes.pop().unwrap().unwrap().unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "Certum: the signature reply has no signature for our digest"
+    );
+    all_signed(outcomes, &signed[..2]);
+    assert_eq!(fake.digests_per_task(), [1, 2]);
+}
+
+#[test]
+fn a_task_that_fails_fails_each_of_its_callers_alike() {
+    type Setup = fn(&Fake);
+    let cases: [(&str, Setup, &str); 3] = [
+        (
+            "an error status",
+            |fake| fake.refuse_signing.borrow_mut().push_back((500, None)),
+            "Certum: HTTP 500: slow down (while signing)",
+        ),
+        (
+            "a failed task",
+            |fake| *fake.fail_next.borrow_mut() = true,
+            "Certum: the task failed: hsm.unavailable (while signing)",
+        ),
+        (
+            "three 429s",
+            |fake| {
+                fake.refuse_signing
+                    .borrow_mut()
+                    .extend([(429, None), (429, None), (429, None)])
+            },
+            "Certum: HTTP 429: slow down (after 3 attempts) (while signing)",
+        ),
+    ];
+    for (name, setup, message_said) in cases {
+        let fake = Fake::new();
+        // Two of the three waiting go in the task that fails; the third
+        // waits for the next.
+        let key = batched(&fake, 2, 1);
+        let signed: Vec<(Scheme, Vec<u8>)> = (0..4).map(|i| (SHA256, message(i))).collect();
+        let mut outcomes = while_one_is_held(&fake, &key, signed[0].clone(), &signed[1..], || {
+            setup(&fake)
+        });
+        let first = outcomes.remove(0).unwrap().unwrap();
+        assert_eq!(first, expected(SHA256, &signed[0].1), "{name}");
+        let mut failed = Vec::new();
+        let mut signed_later = 0;
+        for (outcome, (scheme, m)) in outcomes.into_iter().zip(&signed[1..]) {
+            match outcome.expect("no panic") {
+                Ok(signature) => {
+                    assert_eq!(signature, expected(*scheme, m), "{name}");
+                    signed_later += 1;
+                }
+                Err(e) => failed.push(e.to_string()),
+            }
+        }
+        assert_eq!(failed, [message_said, message_said], "{name}");
+        assert_eq!(signed_later, 1, "{name}");
+        assert_eq!(key.usage().as_deref(), Some("4 signatures in 3 tasks"));
+    }
+}
+
+#[test]
+fn a_caller_that_panics_with_a_task_leaves_no_one_waiting() {
+    let fake = Fake::new();
+    let key = batched(&fake, 4, 1);
+    let signed: Vec<(Scheme, Vec<u8>)> = (0..3).map(|i| (SHA256, message(i))).collect();
+    let mut outcomes = while_one_is_held(&fake, &key, signed[0].clone(), &signed[1..], || {
+        *fake.panic_next.borrow_mut() = true;
+    });
+    assert_eq!(
+        outcomes.remove(0).unwrap().unwrap(),
+        expected(SHA256, &signed[0].1)
+    );
+    // Whichever of the two ran the task panicked; the other was told.
+    let panicked = outcomes.iter().filter(|o| o.is_err()).count();
+    assert_eq!(panicked, 1);
+    let told: Vec<String> = outcomes
+        .into_iter()
+        .filter_map(Result::ok)
+        .map(|r| r.unwrap_err().to_string())
+        .collect();
+    assert_eq!(
+        told,
+        ["Certum: endorse stopped while it was asking for this signature"]
+    );
+    // The slot was given back.
+    assert_eq!(
+        key.sign(SHA256, &message(9)).unwrap(),
+        expected(SHA256, &message(9))
+    );
+}
+
+#[test]
+fn concurrent_tasks_each_carry_a_batch() {
+    let fake = Fake::new();
+    let key = batched(&fake, 4, 2);
+    let signed: Vec<(Scheme, Vec<u8>)> = (0..8).map(|i| (SHA256, message(i))).collect();
+    fake.hold();
+    let go = LetGo(&fake);
+    let outcomes: Vec<Outcome> = std::thread::scope(|s| {
+        let handles: Vec<_> = signed
+            .iter()
+            .map(|(scheme, m)| {
+                let key = &key;
+                s.spawn(move || key.sign(*scheme, m))
+            })
+            .collect();
+        wait_until("two tasks in flight", || fake.in_flight() == 2);
+        // Room for a third, were the limit not kept.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(fake.in_flight(), 2);
+        drop(go);
+        handles.into_iter().map(|h| h.join()).collect()
+    });
+    all_signed(outcomes, &signed);
+    assert_eq!(fake.signing.borrow().most, 2);
+    let per_task = fake.digests_per_task();
+    assert!(per_task.iter().all(|n| (1..=4).contains(n)), "{per_task:?}");
+    assert_eq!(per_task.iter().sum::<usize>(), 8, "{per_task:?}");
 }

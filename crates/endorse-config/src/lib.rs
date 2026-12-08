@@ -972,6 +972,9 @@ pub enum Provider {
         /// Intermediate certificates (PEM).
         cert: Option<PathBuf>,
         pacing: Pacing,
+        /// The most digests one signature task carries; `None` leaves
+        /// endorse's own default.
+        batch: Option<u32>,
     },
     /// An Azure Artifact Signing certificate profile.
     Azure {
@@ -1140,6 +1143,8 @@ pub struct Pacing {
 
 /// The most of anything in progress at once that a setting may ask for.
 const MAX_CONCURRENT: u32 = 64;
+/// The most digests one Certum task may carry.
+const MAX_BATCH: u32 = 64;
 /// The most tries of one request a setting may ask for.
 const MAX_RETRIES: u32 = 10;
 /// The longest `retry_wait`.
@@ -1812,6 +1817,7 @@ impl<'a> Profile<'a> {
             ("retries", m.retries.is_some(), &["certum", "azure"]),
             ("retry_wait", m.retry_wait.is_some(), &["certum", "azure"]),
             ("max_wait", m.max_wait.is_some(), &["certum", "azure"]),
+            ("batch", m.batch.is_some(), &["certum"]),
         ];
         // A remote profile's `key` is the key's name on the server, checked
         // above; the other providers' messages don't mention it.
@@ -1841,6 +1847,11 @@ impl<'a> Profile<'a> {
             m.max_wait.as_deref(),
         )
         .map_err(|e| self.error(e))?;
+        if let Some(n) = m.batch
+            && !(1..=MAX_BATCH).contains(&n)
+        {
+            return Err(self.error(format!("`batch` is {n}; it must be 1 to {MAX_BATCH}")));
+        }
         if let Some(TimestampModel::On(t)) = &m.timestamp {
             check_pacing(
                 "timestamp.",
@@ -2127,6 +2138,7 @@ impl<'a> Profile<'a> {
                     card: text("card", &m.card)?,
                     cert: path("cert", &m.cert)?,
                     pacing: self.pacing(),
+                    batch: m.batch,
                 }
             }
             "azure" => {

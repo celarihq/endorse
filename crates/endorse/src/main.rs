@@ -449,6 +449,8 @@ struct MinisignPlan {
     /// The key ID and public key the signatures name.
     public: minisign::PublicKey,
     options: minisign::SignOptions,
+    /// The profile it comes from, for messages; `None` with --key.
+    profile: Option<String>,
     server: Option<SigningServer>,
 }
 
@@ -866,6 +868,7 @@ fn plan_key(cli: &Cli, args: &SignArgs, step: &Step<'_>) -> Result<Plan, String>
                         trusted_comment: args.trusted_comment.clone(),
                         untrusted_comment: None,
                     },
+                    profile: None,
                     server: None,
                 }),
             })
@@ -1009,6 +1012,7 @@ fn plan_profiles(
                     .or_else(|| r.trusted_comment.clone()),
                 untrusted_comment: None,
             },
+            profile: Some(r.name.clone()),
             server: SigningServer::of(r),
         }),
     })
@@ -1256,9 +1260,36 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
         .map(|c| c.as_ref().map(|t| t as &dyn Timestamper))
         .collect();
     let signed = sign_files(cli, args, &plan, &timestampers, &todo, authenticode_in_run);
+    if cli.verbose {
+        show_usage(args, &plan);
+    }
     // Also after a failure: what was signed is in the log.
     show_checkpoints(cli, &plan);
     signed
+}
+
+/// For each key of the run that says, what it was asked for: a line such
+/// as `release: 12 signatures in 3 tasks`.
+fn show_usage(args: &SignArgs, plan: &Plan) {
+    let keys = plan
+        .authenticode
+        .iter()
+        .map(|a| (a.key.as_ref(), a.profile.as_deref()))
+        .chain(
+            plan.minisign
+                .iter()
+                .map(|m| (m.key.as_ref(), m.profile.as_deref())),
+        );
+    for (key, profile) in keys {
+        let Some(usage) = key.usage() else {
+            continue;
+        };
+        match (profile, &args.key) {
+            (Some(name), _) => eprintln!("{name}: {usage}"),
+            (None, Some(path)) => eprintln!("{}: {usage}", path.display()),
+            (None, None) => eprintln!("the key: {usage}"),
+        }
+    }
 }
 
 /// The files, by their place in the list, in groups that are worked on one
