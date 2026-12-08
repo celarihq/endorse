@@ -1,0 +1,592 @@
+//! The signing server's client against a fake server that speaks its wire
+//! format and signs with the test key. Waits are counted, never slept, and
+//! the clock is the test's own.
+#![cfg(feature = "remote")]
+
+mod common;
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use base64ct::{Base64, Encoding};
+use common::test_key;
+use der::Encode;
+use endorse_core::authenticode::{self, SignOptions, Signature, Subject};
+use endorse_core::backend::RustCrypto;
+use endorse_core::remote::{RemoteKey, RemoteOptions, TokenSource};
+use endorse_core::web::{Method, Request, Response, Web};
+use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+const SERVER: &str = "https://sign.example.test";
+const FIXED_TOKEN: &str = "fixed-token-value";
+const GITHUB: &str = "https://runner.example.test/token?api-version=2.0";
+const RUNNER_TOKEN: &str = "runner-request-token";
+const HEADER_VALUE: &str = "access-header-secret";
+const TICKET: &str = "0123456789abcdef0123456789abcdef";
+
+thread_local! {
+    static CLOCK: Cell<u64> = const { Cell::new(1_800_000_000) };
+    static SLEPT: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+}
+
+fn now() -> u64 {
+    CLOCK.get()
+}
+
+/// Counts the wait and moves the clock on by it.
+fn sleep(wait: Duration) {
+    SLEPT.with_borrow_mut(|s| s.push(wait));
+    CLOCK.set(CLOCK.get() + wait.as_secs());
+}
+
+fn slept() -> Vec<Duration> {
+    SLEPT.with_borrow(Clone::clone)
+}
+
+fn secs(list: &[u64]) -> Vec<Duration> {
+    list.iter().map(|s| Duration::from_secs(*s)).collect()
+}
+
+/// What the fake answers a signing request or a look at its ticket with.
+#[derive(Clone)]
+enum Answer {
+    Done,
+    Failed(String),
+    /// 202, with `check_back` if given and `Retry-After` if given.
+    Waiting(Option<u64>, Option<&'static str>),
+    /// An error from the server, with `Retry-After` if given.
+    Refused(u16, Option<&'static str>, &'static str),
+    /// A proxy's page.
+    Html(u16),
+}
+
+struct Logged {
+    method: Method,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Logged {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+struct Fake {
+    keys: Vec<&'static str>,
+    answers: RefCell<VecDeque<Answer>>,
+    /// Once the answers run out: wait for ever, rather than finish.
+    never_finishes: bool,
+    log: RefCell<Vec<Logged>>,
+    /// GitHub tokens handed out.
+    github_tokens: Cell<usize>,
+    /// The request last sent for signing, to sign once it is "finished".
+    pending: RefCell<Option<Value>>,
+}
+
+fn json_response(status: u16, extra: &[(&str, &str)], body: Value) -> Response {
+    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    headers.extend(extra.iter().map(|(n, v)| (n.to_string(), v.to_string())));
+    Response {
+        status,
+        headers,
+        body: Zeroizing::new(body.to_string().into_bytes()),
+    }
+}
+
+impl Fake {
+    fn new(answers: &[Answer]) -> Self {
+        Self {
+            keys: vec!["codesign", "other"],
+            answers: RefCell::new(answers.iter().cloned().collect()),
+            never_finishes: false,
+            log: RefCell::new(Vec::new()),
+            github_tokens: Cell::new(0),
+            pending: RefCell::new(None),
+        }
+    }
+
+    fn server_requests(&self) -> Vec<(Method, String)> {
+        self.log
+            .borrow()
+            .iter()
+            .filter(|l| l.url.starts_with(SERVER))
+            .map(|l| (l.method, l.url[SERVER.len()..].to_string()))
+            .collect()
+    }
+
+    fn keys(&self) -> Response {
+        let key = test_key();
+        let certificates: Vec<String> = key
+            .certificates()
+            .iter()
+            .map(|c| Base64::encode_string(&c.to_der().unwrap()))
+            .collect();
+        let keys: Vec<Value> = self
+            .keys
+            .iter()
+            .map(|name| {
+                json!({
+                    "name": name,
+                    "format": "authenticode",
+                    "algorithm": "rsa",
+                    "public_key": Base64::encode_string(key.public_key()),
+                    "certificates": certificates,
+                })
+            })
+            .collect();
+        json_response(200, &[], json!({ "keys": keys }))
+    }
+
+    /// The finished ticket for the pending item.
+    fn done(&self) -> Response {
+        let item = self.pending.borrow().clone().expect("a request to sign");
+        assert_eq!(item["scheme"], "rsa-pkcs1-sha256");
+        assert_eq!(item["format"], "authenticode");
+        let attributes = Base64::decode_vec(item["attributes"].as_str().unwrap()).unwrap();
+        let signature = test_key()
+            .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), &attributes)
+            .unwrap();
+        json_response(
+            200,
+            &[],
+            json!({
+                "ticket": TICKET,
+                "finished": true,
+                "items": [{"state": "done", "signature": Base64::encode_string(&signature)}],
+            }),
+        )
+    }
+
+    fn answer(&self) -> Response {
+        let next = self.answers.borrow_mut().pop_front();
+        let answer = match next {
+            Some(answer) => answer,
+            None if self.never_finishes => Answer::Waiting(Some(30), None),
+            None => Answer::Done,
+        };
+        match answer {
+            Answer::Done => self.done(),
+            Answer::Failed(message) => json_response(
+                200,
+                &[],
+                json!({
+                    "ticket": TICKET,
+                    "finished": true,
+                    "items": [{"state": "failed", "message": message}],
+                }),
+            ),
+            Answer::Waiting(check_back, retry_after) => {
+                let mut body = json!({
+                    "ticket": TICKET,
+                    "finished": false,
+                    "items": [{"state": "waiting"}],
+                });
+                if let Some(c) = check_back {
+                    body["check_back"] = c.into();
+                }
+                let extra: Vec<(&str, &str)> = retry_after
+                    .map(|r| ("Retry-After", r))
+                    .into_iter()
+                    .collect();
+                json_response(202, &extra, body)
+            }
+            Answer::Refused(status, retry_after, message) => {
+                let extra: Vec<(&str, &str)> = retry_after
+                    .map(|r| ("Retry-After", r))
+                    .into_iter()
+                    .collect();
+                json_response(status, &extra, json!({ "error": message }))
+            }
+            Answer::Html(status) => Response {
+                status,
+                headers: vec![("Content-Type".into(), "text/html".into())],
+                body: Zeroizing::new(
+                    b"<html><body>Bad gateway: upstream said quux-body-text</body></html>".to_vec(),
+                ),
+            },
+        }
+    }
+
+    fn github(&self, request: &Request) -> Response {
+        let audience = format!(
+            "{GITHUB}&audience={}",
+            SERVER.replace(':', "%3A").replace('/', "%2F")
+        );
+        assert_eq!(request.url.as_str(), audience);
+        let n = self.github_tokens.get() + 1;
+        self.github_tokens.set(n);
+        json_response(200, &[], json!({ "value": format!("github-token-{n}") }))
+    }
+}
+
+impl Web for Fake {
+    fn send(&self, request: &Request) -> Result<Response, String> {
+        let logged = Logged {
+            method: request.method,
+            url: request.url.to_string(),
+            headers: request
+                .headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            body: request.body.to_vec(),
+        };
+        self.log.borrow_mut().push(logged);
+        if request.url.starts_with(GITHUB) {
+            return Ok(self.github(request));
+        }
+        let path = request
+            .url
+            .strip_prefix(SERVER)
+            .expect("only the server and GitHub are asked");
+        Ok(match (request.method, path) {
+            (Method::Get, "/v1/keys") => self.keys(),
+            (Method::Post, "/v1/keys/codesign/signatures") => {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let [item] = body["items"].as_array().unwrap().as_slice() else {
+                    panic!("one item")
+                };
+                *self.pending.borrow_mut() = Some(item.clone());
+                self.answer()
+            }
+            (Method::Get, p) if p == format!("/v1/tickets/{TICKET}") => self.answer(),
+            (Method::Delete, p) if p == format!("/v1/tickets/{TICKET}") => json_response(
+                200,
+                &[],
+                json!({"ticket": TICKET, "finished": true, "items": [{"state": "failed", "message": "withdrawn"}]}),
+            ),
+            (method, path) => panic!("unexpected {method:?} {path}"),
+        })
+    }
+}
+
+fn options(token: TokenSource) -> RemoteOptions {
+    RemoteOptions {
+        server: format!("{SERVER}/"),
+        key: "codesign".into(),
+        token,
+        headers: vec![(
+            "CF-Access-Client-Secret".into(),
+            Zeroizing::new(HEADER_VALUE.into()),
+        )],
+    }
+}
+
+fn fixed() -> TokenSource {
+    TokenSource::Fixed(Zeroizing::new(FIXED_TOKEN.into()))
+}
+
+fn github() -> TokenSource {
+    TokenSource::GitHubActions {
+        request_url: GITHUB.into(),
+        request_token: Zeroizing::new(RUNNER_TOKEN.into()),
+    }
+}
+
+fn open(fake: &Fake, token: TokenSource) -> Result<RemoteKey<&Fake>, Error> {
+    RemoteKey::open_with(fake, &options(token), sleep, now)
+}
+
+/// Signs a made-up PE digest; `authenticode::sign` checks what comes back.
+fn sign(key: &dyn KeySource) -> Result<Signature, Error> {
+    authenticode::sign::<RustCrypto>(
+        Subject::PeImage,
+        &[0x5a; 32],
+        DigestAlgorithm::Sha256,
+        key,
+        &SignOptions::default(),
+        None,
+    )
+}
+
+#[test]
+fn open_finds_the_key_and_its_certificates() {
+    let fake = Fake::new(&[]);
+    let key = open(&fake, fixed()).unwrap();
+    let expected = test_key();
+    assert_eq!(key.key_algorithm(), KeyAlgorithm::Rsa);
+    assert_eq!(key.public_key(), expected.public_key());
+    assert_eq!(key.certificates(), expected.certificates());
+    assert!(!key.certificates().is_empty());
+    let log = fake.log.borrow();
+    let [list] = log.as_slice() else {
+        panic!("one request")
+    };
+    assert_eq!(list.method, Method::Get);
+    assert_eq!(list.url, format!("{SERVER}/v1/keys"));
+    assert_eq!(
+        list.header("Authorization"),
+        Some(format!("Bearer {FIXED_TOKEN}").as_str())
+    );
+    assert_eq!(list.header("Accept"), Some("application/json"));
+}
+
+#[test]
+fn an_unknown_key_lists_what_there_is() {
+    let fake = Fake::new(&[]);
+    let mut opts = options(fixed());
+    opts.key = "nope".into();
+    let err = RemoteKey::open_with(&fake, &opts, sleep, now)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("no key \"nope\""), "{err}");
+    assert!(
+        err.contains("the server lets you use: codesign, other"),
+        "{err}"
+    );
+
+    let mut fake = Fake::new(&[]);
+    fake.keys.clear();
+    let err = open(&fake, fixed()).err().unwrap().to_string();
+    assert!(err.contains("it lets you use none"), "{err}");
+}
+
+#[test]
+fn a_finished_signature_is_returned() {
+    let fake = Fake::new(&[]);
+    let key = open(&fake, fixed()).unwrap();
+    sign(&key).unwrap();
+    assert!(slept().is_empty());
+    let log = fake.log.borrow();
+    let post = log.last().unwrap();
+    assert_eq!(post.method, Method::Post);
+    assert_eq!(post.url, format!("{SERVER}/v1/keys/codesign/signatures"));
+    assert_eq!(post.header("Content-Type"), Some("application/json"));
+    let idempotency = post.header("Idempotency-Key").unwrap();
+    assert_eq!(idempotency.len(), 32);
+    assert!(idempotency.bytes().all(|b| b.is_ascii_hexdigit()));
+    let body: Value = serde_json::from_slice(&post.body).unwrap();
+    let item = &body["items"][0];
+    for field in ["content", "attributes"] {
+        assert!(Base64::decode_vec(item[field].as_str().unwrap()).is_ok());
+    }
+    assert!(item.get("hash").is_none());
+}
+
+#[test]
+fn bare_bytes_are_refused() {
+    let fake = Fake::new(&[]);
+    let key = open(&fake, fixed()).unwrap();
+    let err = key
+        .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), b"anything")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not bare bytes"), "{err}");
+    let err = sign_ec(&key).unwrap_err().to_string();
+    assert!(err.contains("can't sign with ECDSA"), "{err}");
+}
+
+fn sign_ec(key: &dyn KeySource) -> Result<Vec<u8>, Error> {
+    key.sign_request(
+        Scheme::Ecdsa(DigestAlgorithm::Sha256),
+        &endorse_core::request::Request::MinisignHash { hash: &[0; 64] },
+    )
+}
+
+#[test]
+fn a_failed_item_gives_the_servers_message() {
+    let fake = Fake::new(&[Answer::Failed("the token was unplugged".into())]);
+    let key = open(&fake, fixed()).unwrap();
+    let err = sign(&key).unwrap_err().to_string();
+    assert_eq!(err, "the signing server: the token was unplugged");
+}
+
+#[test]
+fn a_ticket_is_checked_until_it_finishes() {
+    let fake = Fake::new(&[
+        Answer::Waiting(Some(3), Some("9")),
+        Answer::Waiting(None, Some("5")),
+        Answer::Waiting(None, None),
+        Answer::Waiting(Some(3600), None),
+        Answer::Done,
+    ]);
+    let key = open(&fake, fixed()).unwrap();
+    sign(&key).unwrap();
+    assert_eq!(slept(), secs(&[3, 5, 2, 30]));
+    let ticket = format!("/v1/tickets/{TICKET}");
+    let requests = fake.server_requests();
+    assert_eq!(
+        requests[1..],
+        [
+            (Method::Post, "/v1/keys/codesign/signatures".to_string()),
+            (Method::Get, ticket.clone()),
+            (Method::Get, ticket.clone()),
+            (Method::Get, ticket.clone()),
+            (Method::Get, ticket),
+        ]
+    );
+}
+
+#[test]
+fn a_ticket_that_never_finishes_is_withdrawn_after_30_minutes() {
+    let mut fake = Fake::new(&[]);
+    fake.never_finishes = true;
+    let key = open(&fake, fixed()).unwrap();
+    let err = sign(&key).unwrap_err().to_string();
+    assert!(err.contains("within 30 minutes"), "{err}");
+    assert!(err.contains(TICKET), "{err}");
+    assert_eq!(slept().len(), 60);
+    assert_eq!(
+        fake.server_requests().last().unwrap(),
+        &(Method::Delete, format!("/v1/tickets/{TICKET}"))
+    );
+}
+
+#[test]
+fn a_refused_github_token_is_fetched_again_once() {
+    let fake = Fake::new(&[Answer::Refused(401, None, "token refused: expired")]);
+    let key = open(&fake, github()).unwrap();
+    sign(&key).unwrap();
+    assert_eq!(fake.github_tokens.get(), 2);
+    let log = fake.log.borrow();
+    let posts: Vec<&Logged> = log.iter().filter(|l| l.method == Method::Post).collect();
+    let [first, second] = posts.as_slice() else {
+        panic!("two posts, not {}", posts.len())
+    };
+    assert_eq!(first.header("Authorization"), Some("Bearer github-token-1"));
+    assert_eq!(
+        second.header("Authorization"),
+        Some("Bearer github-token-2")
+    );
+    assert_eq!(
+        first.header("Idempotency-Key"),
+        second.header("Idempotency-Key")
+    );
+    assert_eq!(first.body, second.body);
+    let runner = log.iter().find(|l| l.url.starts_with(GITHUB)).unwrap();
+    assert_eq!(
+        runner.header("Authorization"),
+        Some(format!("bearer {RUNNER_TOKEN}").as_str())
+    );
+    drop(log);
+
+    let fake = Fake::new(&[
+        Answer::Refused(401, None, "token refused: expired"),
+        Answer::Refused(401, None, "token refused: still expired"),
+    ]);
+    let key = open(&fake, github()).unwrap();
+    let err = sign(&key).unwrap_err().to_string();
+    assert_eq!(err, "the signing server: token refused: still expired");
+    assert_eq!(fake.github_tokens.get(), 2);
+}
+
+#[test]
+fn githubs_token_is_fetched_again_once_a_minute_old() {
+    let fake = Fake::new(&[]);
+    let key = open(&fake, github()).unwrap();
+    sign(&key).unwrap();
+    assert_eq!(fake.github_tokens.get(), 1);
+    CLOCK.set(CLOCK.get() + 60);
+    sign(&key).unwrap();
+    assert_eq!(fake.github_tokens.get(), 1);
+    CLOCK.set(CLOCK.get() + 1);
+    sign(&key).unwrap();
+    assert_eq!(fake.github_tokens.get(), 2);
+}
+
+#[test]
+fn a_fixed_token_is_not_fetched_again() {
+    let fake = Fake::new(&[Answer::Refused(401, None, "token refused: expired")]);
+    let key = open(&fake, fixed()).unwrap();
+    let err = sign(&key).unwrap_err().to_string();
+    assert_eq!(err, "the signing server: token refused: expired");
+    let posts = fake
+        .server_requests()
+        .into_iter()
+        .filter(|(m, _)| *m == Method::Post)
+        .count();
+    assert_eq!(posts, 1);
+    assert_eq!(fake.github_tokens.get(), 0);
+}
+
+#[test]
+fn an_unavailable_server_is_tried_again_with_the_same_key() {
+    let fake = Fake::new(&[
+        Answer::Refused(503, Some("2"), "busy"),
+        Answer::Refused(503, Some("120"), "busy"),
+        Answer::Done,
+    ]);
+    let key = open(&fake, fixed()).unwrap();
+    sign(&key).unwrap();
+    assert_eq!(slept(), secs(&[2, 30]));
+    let log = fake.log.borrow();
+    let keys: Vec<&str> = log
+        .iter()
+        .filter(|l| l.method == Method::Post)
+        .map(|l| l.header("Idempotency-Key").unwrap())
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert!(keys.iter().all(|k| *k == keys[0]));
+    drop(log);
+
+    let fake = Fake::new(&vec![
+        Answer::Refused(
+            503,
+            Some("1"),
+            "the audit log can't be written"
+        );
+        6
+    ]);
+    let key = open(&fake, fixed()).unwrap();
+    let err = sign(&key).unwrap_err().to_string();
+    assert_eq!(err, "the signing server: the audit log can't be written");
+    let posts = fake
+        .server_requests()
+        .into_iter()
+        .filter(|(m, _)| *m == Method::Post)
+        .count();
+    assert_eq!(posts, 6);
+}
+
+#[test]
+fn a_proxys_page_is_not_quoted() {
+    for status in [502, 302, 200, 403] {
+        let fake = Fake::new(&[Answer::Html(status)]);
+        let key = open(&fake, fixed()).unwrap();
+        let err = sign(&key).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!(
+                "the signing server at {SERVER} answered HTTP {status} with something that isn't \
+                 its own reply; a proxy in front of it may have refused the request"
+            )),
+            "{err}"
+        );
+        assert!(!err.contains("quux"), "{err}");
+    }
+}
+
+#[test]
+fn headers_go_with_every_request_and_secrets_stay_out_of_errors() {
+    let echo = format!("you sent {FIXED_TOKEN} and {HEADER_VALUE}");
+    let fake = Fake::new(&[Answer::Waiting(Some(1), None), Answer::Failed(echo.clone())]);
+    let key = open(&fake, fixed()).unwrap();
+    let err = sign(&key).unwrap_err().to_string();
+    assert_eq!(err, "the signing server: you sent [hidden] and [hidden]");
+    let log = fake.log.borrow();
+    assert_eq!(log.len(), 3);
+    for request in log.iter() {
+        assert_eq!(
+            request.header("CF-Access-Client-Secret"),
+            Some(HEADER_VALUE),
+            "{}",
+            request.url
+        );
+    }
+    drop(log);
+
+    let fake = Fake::new(&[Answer::Refused(403, None, "you may not sign with the key")]);
+    let key = open(&fake, github()).unwrap();
+    let err = sign(&key).unwrap_err().to_string();
+    for secret in [RUNNER_TOKEN, "github-token-1", HEADER_VALUE] {
+        assert!(!err.contains(secret), "{err}");
+    }
+}

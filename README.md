@@ -58,7 +58,7 @@ In a profile:
 ```toml
 [profiles.release]
 format          = "minisign"                    # default "authenticode"
-provider        = "file"                        # the only provider for Minisign so far
+provider        = "file"                        # or "remote" (a signing server, below)
 key             = "keys/minisign.key"
 password        = "${input.key_password}"
 public_key      = "keys/minisign.pub"           # optional, but needed with the agent
@@ -361,7 +361,7 @@ Things to know:
 
 ### Agent
 
-`endorse agent` keeps a profile's key open in the background, as ssh-agent does, so a PIN, password or Certum code is given once rather than on every run. It works with any provider.
+`endorse agent` keeps a profile's key open in the background, as ssh-agent does, so a PIN, password or Certum code is given once rather than on every run. It works with any provider but `remote`, whose server holds the key already.
 
 ```toml
 [profiles.release]
@@ -385,13 +385,100 @@ The agent signs only what endorse builds. It rebuilds what it is sent with endor
 
 It listens on a Unix socket in a folder only you can open: `$XDG_RUNTIME_DIR/endorse` or `~/.cache/endorse/agents` on Linux, `$TMPDIR` on macOS, `%LOCALAPPDATA%\endorse\agents` on Windows (10 version 1803 or later), or `ENDORSE_AGENT_DIR`. Socket paths are limited to 107 characters, so keep that folder short. There's one agent per configuration file and profile.
 
+## Signing through a server
+
+`endorse-server` keeps keys on one machine and signs for others: build machines, CI jobs, other people's laptops. A client sends what the signature is made from (the signed attributes, which hold the file's hash, or for Minisign the hash itself) and gets the signature back. The file never leaves the client, and the key never leaves the server. As the agent does, the server rebuilds each request with endorse's own code and signs only what comes out the same.
+
+A client's profile:
+
+```toml
+[profiles.codesign]
+provider    = "remote"
+server      = "https://sign.example.com"
+key         = "codesign"      # the key's name on the server; default the profile's name
+description = "My App"
+```
+
+```sh
+endorse sign -p codesign app.exe
+```
+
+`server` must start with `https://`, or with `http://` for `localhost`, `127.0.0.1` or `[::1]`. `format`, `digest`, `description`, `url`, `timestamp`, `if_signed`, `public_key` and `trusted_comment` work as in any other profile; a Minisign profile needs `public_key`, as it does with the agent. The client timestamps each signature itself. `session = "agent"` is an error, since the server holds the key already.
+
+The client proves who it is with a token. In a GitHub Actions job, endorse asks GitHub for the job's ID token, made out to the profile's `server`:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+steps:
+  - run: endorse sign -p codesign dist/MyApp.exe
+```
+
+Elsewhere, put a token in your own file under the server's URL, written as the profile writes it. Headers for a proxy in front of the server (Cloudflare Access, say) go there too:
+
+```toml
+[servers."https://sign.example.com"]
+token = "${env.SIGN_TOKEN}"
+
+[servers."https://sign.example.com".headers]
+CF-Access-Client-Id     = "${env.CF_ACCESS_CLIENT_ID}"
+CF-Access-Client-Secret = "${env.CF_ACCESS_CLIENT_SECRET}"
+```
+
+A CI system that hands out a token as a variable can keep such a file in the repository's CI folder and point endorse at it with `ENDORSE_USER_CONFIG=ci/endorse-user.toml`. `[servers]` is an error in a project's `endorse.toml`, because the token and headers go to whatever address the table names. A project's file may name the `server`: GitHub's token is made out to that URL, so a file that points somewhere else gets a token only that other server would accept. Headers endorse sets itself, such as `Authorization`, `Content-Type` and `Idempotency-Key`, can't be set there.
+
+When the server is busy it says when to check back, and endorse does, for up to 30 minutes; then it withdraws the request. A GitHub token the server refuses is fetched again once, and a server that answers 503 is tried again up to five times. A request sent again carries the same idempotency key, so nothing is signed twice. Redirects aren't followed, and an answer that isn't the server's own (a proxy's login page, say) is reported without its content.
+
+The server has a file of its own:
+
+```toml
+# endorse-server.toml
+[server]
+url = "https://sign.example.com"   # tokens must be made out to exactly this
+log = "audit.jsonl"
+
+[[listen]]
+address = "127.0.0.1:8080"
+tls = "off"
+
+[issuers.github]
+url = "https://token.actions.githubusercontent.com"
+
+[workloads.release-ci]
+issuer = "github"
+claims = { repository_id = 812345678, ref = "refs/tags/v*", environment = "release" }
+
+[profiles.codesign]                # an endorse.toml profile, nothing restricted
+provider = "file"
+key = "/srv/endorse/signer.pfx"
+password = "${env.SIGNER_PASSWORD}"
+
+[[allow]]
+who = ["release-ci"]
+keys = ["codesign"]
+```
+
+```sh
+endorse-server --config /srv/endorse/endorse-server.toml
+endorse-server check-log /srv/endorse/audit.jsonl
+```
+
+A token must come from one of the `[issuers]`, signed with a key it publishes and made out to `url`; its claims make it one or more workloads, and `[[allow]]` says which keys they may use. A GitHub Actions workload must match `repository_id` or `repository_owner_id` exactly, since a name can change hands.
+
+The server serves plain HTTP. Put a proxy that ends TLS in front of it and listen on a loopback address; it warns when it listens on any other. `GET /v1/health` needs no token, for the proxy's health check.
+
+Everything signed, failed or refused is a line of JSON in the audit log: the time, the key and its certificate's serial number, the file's hash, the description and URL or trusted comment, who asked (issuer, subject and workloads) and from where. Each line holds the SHA-256 of the line before it, so `check-log` finds a line that was changed or taken out. Nothing is signed while the log can't be written.
+
+Not done yet: people signing in (only workloads with ID tokens can sign), approval (a key whose policy asks for it is refused for now), timestamps through the server, and TLS of its own.
+
 ## Checks
 
 ```sh
 mise run check
 ```
 
-Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files (64-bit and 32-bit PE files, and an MSI), and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). MSI hashes are checked against signtool's for the same file, and a change to a stream after signing must be caught. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign, including MSIs with nested storages and an MSI signed by signtool that endorse then timestamps. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. Azure Artifact Signing is tested the same way, against a fake Entra token endpoint and signing service, including slow and failed operations, a refused secret or token, a missing role, and a certificate renewed mid-run, and against a fake GitHub ID token service for the OIDC login; the Azure CLI login is tested with a stand-in `az`. Minisign signatures must match, byte for byte, those the reference `minisign` (pinned in `mise.toml`) made over the same file with the same comments, for an encrypted and an unencrypted key, and must pass the separate `minisign-verify` crate, which also has to catch a changed file or trusted comment; signing through the agent must give the same lines. The agent's check must pass what endorse builds and refuse requests with an extra, repeated or reordered attribute, a hash that doesn't match, older signtool content, trailing bytes, the wrong scheme, or a Minisign signature that isn't the key's own. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
+Runs `cargo fmt --check`, clippy with `-D warnings` and the tests. The tests compare our file hashes with the values signtool printed for the same files (64-bit and 32-bit PE files, and an MSI), and timestamp against a fake RFC 3161 server in the test code, including replies with the wrong nonce, hash or signature, flaky and unreachable servers, and adding timestamps to signed files (one signed by signtool on Windows). MSI hashes are checked against signtool's for the same file, and a change to a stream after signing must be caught. On Windows they also run signtool, `Get-AuthenticodeSignature` and imagehlp's checksum against files we sign, including MSIs with nested storages and an MSI signed by signtool that endorse then timestamps. `ENDORSE_LIVE_TSA=1` adds a test against Certum's real timestamp server, and `ENDORSE_LIVE_AIA=1` one that follows the AIA link from Certum's code signing intermediate to its root. Fetching intermediates is tested against a fake server, with an impostor that has the right name but the wrong key. Certum SimplySign is tested against a fake service that follows the same login, redirects and tasks, and signs with the test key, so a file signed through it must match the same file signed from PEM; it also tries redirects and task links to other hosts, failed tasks, expired sessions and bad signatures. Azure Artifact Signing is tested the same way, against a fake Entra token endpoint and signing service, including slow and failed operations, a refused secret or token, a missing role, and a certificate renewed mid-run, and against a fake GitHub ID token service for the OIDC login; the Azure CLI login is tested with a stand-in `az`. Minisign signatures must match, byte for byte, those the reference `minisign` (pinned in `mise.toml`) made over the same file with the same comments, for an encrypted and an unencrypted key, and must pass the separate `minisign-verify` crate, which also has to catch a changed file or trusted comment; signing through the agent must give the same lines. The agent's check must pass what endorse builds and refuse requests with an extra, repeated or reordered attribute, a hash that doesn't match, older signtool content, trailing bytes, the wrong scheme, or a Minisign signature that isn't the key's own. The client for a signing server is tested against a fake server, including tickets that take a while or never finish, refused tokens, a busy server and a proxy's page, and over real sockets against `endorse-server` itself, where a file signed through it must match the same file signed from PEM, byte for byte. The server's token check is tested with ID tokens OpenSSL signed (RS256 and ES256), and must refuse the wrong audience, issuer, time, algorithm or key and any changed token. Its own tests cover the configuration, grants and policies, tickets, and an audit log that must stay chained, hold no part of a token, and stop signing when it can't be written. The fixtures in `crates/endorse-core/tests/fixtures` are made by `make.sh` there; their keys are for tests only.
 
 The SoftHSM tests run only when `ENDORSE_TEST_SOFTHSM_MODULE` names SoftHSM's library. They need `softhsm2-util` and OpenSC's `pkcs11-tool`, which Debian and Ubuntu package (there's no current SoftHSM for Windows; WSL works). Each test builds its own token, and signing through it must give the same bytes as signing with the same key from PEM:
 

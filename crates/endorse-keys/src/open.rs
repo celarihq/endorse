@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use endorse_config::{
-    AzureLogin, CodeSource, Provider, SessionMode, TimestampSettings, TokenChoice, process_var,
+    AzureLogin, CodeSource, Provider, SessionMode, TimestampSettings, TokenChoice, UserConfig,
+    process_var,
 };
 use endorse_core::KeySource;
 use endorse_core::aia::{self, WithChain};
@@ -11,6 +12,7 @@ use endorse_core::certum::{CertumKey, CertumOptions, Otp};
 use endorse_core::file_key::FileKey;
 use endorse_core::minisign;
 use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector};
+use endorse_core::remote::{RemoteKey, RemoteOptions, TokenSource};
 use endorse_core::timestamp::Rfc3161;
 use zeroize::Zeroizing;
 
@@ -316,6 +318,45 @@ pub fn open_provider(
             let key = AzureKey::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
             let expires_at = key.expires_at();
             Ok((Box::new(key), Some(expires_at)))
+        }
+        Provider::Remote {
+            server,
+            key,
+            token,
+            headers,
+        } => {
+            let token = match token {
+                Some(token) => TokenSource::Fixed(token.clone()),
+                None => match (
+                    process_var("ACTIONS_ID_TOKEN_REQUEST_URL"),
+                    process_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+                ) {
+                    (Some(request_url), Some(request_token)) => TokenSource::GitHubActions {
+                        request_url,
+                        request_token: Zeroizing::new(request_token),
+                    },
+                    _ => {
+                        let own = UserConfig::default_path(&process_var)
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "endorse's config.toml".into());
+                        return Err(format!(
+                            "signing through a server needs a token: in a GitHub Actions job \
+                             give it `permissions: id-token: write`; elsewhere put the token \
+                             under [servers.\"{server}\"] in your own file ({own})"
+                        ));
+                    }
+                },
+            };
+            let options = RemoteOptions {
+                server: server.clone(),
+                key: key.clone(),
+                token,
+                headers: headers.clone(),
+            };
+            // ServiceWeb follows no redirects, so neither the token nor a
+            // header goes anywhere but the server.
+            let key = RemoteKey::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
+            Ok((Box::new(key), None))
         }
     }
 }

@@ -3142,3 +3142,236 @@ env = "AGENT_KEY"
         printed(&out)
     );
 }
+
+// ---- Signing through a server ----
+
+mod through_a_server {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::mpsc;
+
+    use endorse_core::web::{Request, Response, Web};
+    use endorse_server::http::{Listening, Options};
+    use endorse_server::{Deps, Server};
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    const ISSUER: &str = "https://issuer.example";
+    const JWKS_URI: &str = "https://issuer.example/keys";
+
+    /// Serves the fixture issuer's discovery document and keys.
+    struct FakeIssuer;
+
+    impl Web for FakeIssuer {
+        fn send(&self, request: &Request) -> Result<Response, String> {
+            let body = match request.url.as_str() {
+                "https://issuer.example/.well-known/openid-configuration" => {
+                    format!(r#"{{"issuer":"{ISSUER}","jwks_uri":"{JWKS_URI}"}}"#).into_bytes()
+                }
+                JWKS_URI => fs::read(Path::new(FIXTURES).join("oidc-jwks.json")).unwrap(),
+                _ => return Err("no such page".into()),
+            };
+            Ok(Response {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: Zeroizing::new(body),
+            })
+        }
+    }
+
+    /// The fixture token: from the fake issuer, for https://sign.example.com.
+    fn token() -> String {
+        fs::read_to_string(Path::new(FIXTURES).join("oidc-rs256.jwt"))
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    /// Starts a signing server in this process, on a port the system
+    /// picks, holding the RSA test key as `codesign`; its tokens must be
+    /// made out to `audience`. It serves until the tests end.
+    fn start_server(p: &Project, audience: &str) -> SocketAddr {
+        let dir = p.0.join("server");
+        fs::create_dir_all(&dir).unwrap();
+        let keys = p.0.join("keys");
+        let config = dir.join("endorse-server.toml");
+        fs::write(
+            &config,
+            format!(
+                r#"
+[server]
+url = "{audience}"
+log = "audit.jsonl"
+
+[[listen]]
+address = "127.0.0.1:0"
+tls = "off"
+
+[issuers.test]
+url = "{ISSUER}"
+
+[workloads.release-ci]
+issuer = "test"
+claims = {{ repository_id = 812345678, environment = "release" }}
+
+[profiles.codesign]
+provider = "file"
+key = '{}'
+cert = '{}'
+
+[profiles.other]
+provider = "file"
+key = '{}'
+cert = '{}'
+
+[[allow]]
+who = ["release-ci"]
+keys = ["codesign", "other"]
+"#,
+                keys.join("leaf.key").display(),
+                keys.join("chain.pem").display(),
+                keys.join("ec256.key").display(),
+                keys.join("ec256.pem").display(),
+            ),
+        )
+        .unwrap();
+        let deps = Deps {
+            web: Arc::new(FakeIssuer),
+            now: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+            }),
+            notes: Arc::new(|_| {}),
+        };
+        let server = Arc::new(Server::start(&config, deps).unwrap());
+        let (bound, address) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listening = Listening::bind(server, Options::default()).await.unwrap();
+                bound.send(listening.addresses()[0]).unwrap();
+                listening.run().await;
+            });
+        });
+        address.recv().unwrap()
+    }
+
+    /// A project whose `codesign` profile signs through the server at
+    /// `address` with key `key`, and a user file that gives the token from
+    /// TEST_SIGN_TOKEN.
+    fn project(name: &str, address: SocketAddr, key: Option<&str>) -> Project {
+        let url = format!("http://{address}");
+        let key = key.map(|k| format!("key = \"{k}\"\n")).unwrap_or_default();
+        let p = Project::new(
+            name,
+            &format!("[profiles.codesign]\nprovider = \"remote\"\nserver = \"{url}/\"\n{key}"),
+        );
+        p.user_file(&format!(
+            "[servers.\"{url}\"]\ntoken = \"${{env.TEST_SIGN_TOKEN}}\"\n"
+        ));
+        p
+    }
+
+    #[test]
+    fn a_file_signed_through_a_server_is_the_file_signed_with_the_key() {
+        let p = Project::new("remote-direct", "");
+        let address = start_server(&p, "https://sign.example.com");
+        let p = project("remote", address, None);
+        // The server's keys are the first project's; this one's are the same.
+        let token = token();
+        let out = p.run(
+            &["-v", "sign", "-p", "codesign", "--no-timestamp", "app.exe"],
+            &[("TEST_SIGN_TOKEN", &token)],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(p.is_signed());
+        let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+        assert!(!printed.contains(&token), "{printed}");
+        let through_server = fs::read(p.app()).unwrap();
+
+        let direct = p.0.join("build").join("out").join("direct.exe");
+        fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), &direct).unwrap();
+        let key = p.0.join("keys").join("leaf.key");
+        let chain = p.0.join("keys").join("chain.pem");
+        let out = p.run(
+            &[
+                "sign",
+                "--no-timestamp",
+                "--key",
+                key.to_str().unwrap(),
+                "--cert",
+                chain.to_str().unwrap(),
+                "direct.exe",
+            ],
+            &[],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(through_server == fs::read(&direct).unwrap());
+    }
+
+    #[test]
+    fn a_server_that_refuses_says_why() {
+        let p = Project::new("remote-audience-server", "");
+        let address = start_server(&p, "https://other.example.com");
+        let p = project("remote-audience", address, None);
+        let out = p.run(
+            &["sign", "--no-timestamp", "app.exe"],
+            &[("TEST_SIGN_TOKEN", &token())],
+        );
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(
+            err.contains(
+                "the signing server: token refused: the token isn't made out to \
+                 https://other.example.com alone"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains(&token()), "{err}");
+        assert!(!p.is_signed());
+    }
+
+    #[test]
+    fn a_key_the_server_doesnt_grant_lists_those_it_does() {
+        let p = Project::new("remote-keys-server", "");
+        let address = start_server(&p, "https://sign.example.com");
+        let p = project("remote-keys", address, Some("release"));
+        let out = p.run(
+            &["sign", "--no-timestamp", "app.exe"],
+            &[("TEST_SIGN_TOKEN", &token())],
+        );
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(err.contains("no key \"release\""), "{err}");
+        assert!(
+            err.contains("the server lets you use: codesign, other"),
+            "{err}"
+        );
+        assert!(!p.is_signed());
+    }
+
+    #[test]
+    fn without_a_token_endorse_says_where_one_goes() {
+        let p = Project::new(
+            "remote-no-token",
+            "[profiles.codesign]\nprovider = \"remote\"\nserver = \"http://127.0.0.1:9\"\n",
+        );
+        let out = p.run(&["sign", "--no-timestamp", "app.exe"], &[]);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(
+            err.contains("signing through a server needs a token")
+                && err.contains("permissions: id-token: write")
+                && err.contains("[servers.\"http://127.0.0.1:9\"]")
+                && err.contains("user-config.toml"),
+            "{err}"
+        );
+    }
+}

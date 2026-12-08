@@ -1,0 +1,121 @@
+//! endorse's own client for the server ([`RemoteKey`]), over real sockets
+//! on 127.0.0.1, against the server these tests run.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use endorse_core::minisign::{self, PublicKey};
+use endorse_core::remote::{RemoteKey, RemoteOptions, TokenSource};
+use endorse_keys::http::ServiceWeb;
+
+use super::serving::{LONG, Running, SHORT, config};
+use super::*;
+
+fn options(running: &Running, key: &str) -> RemoteOptions {
+    RemoteOptions {
+        server: running.base.clone(),
+        key: key.into(),
+        token: TokenSource::Fixed(Zeroizing::new(rs256())),
+        headers: Vec::new(),
+    }
+}
+
+fn open(running: &Running, key: &str) -> RemoteKey<ServiceWeb> {
+    RemoteKey::open(ServiceWeb::new(), &options(running, key))
+        .unwrap_or_else(|e| panic!("{key}: {e}"))
+}
+
+#[test]
+fn the_client_signs_every_kind_of_request() {
+    let setup = Setup::new("client-sign");
+    let running = Running::start(&setup, &config(), LONG);
+
+    // authenticode::sign checks each signature against the certificate.
+    let rsa = open(&running, "rsa");
+    assert_eq!(rsa.key_algorithm(), KeyAlgorithm::Rsa);
+    assert!(!rsa.certificates().is_empty());
+    sign_authenticode(&rsa, Some("My App")).unwrap();
+    let ec = open(&running, "ec");
+    assert_eq!(ec.key_algorithm(), KeyAlgorithm::EcP256);
+    sign_authenticode(&ec, None).unwrap();
+
+    // And stage_file each Minisign signature against the public key.
+    let mini = open(&running, "mini");
+    let public =
+        PublicKey::from_text(&std::fs::read_to_string(fixture("minisign-nopw.pub")).unwrap())
+            .unwrap();
+    let message = fixture("minisign-message.txt");
+    let output = setup.dir.0.join("minisign-message.txt.minisig");
+    let staged = minisign::stage_file(
+        &message,
+        &message,
+        &output,
+        &mini,
+        &public,
+        &minisign::SignOptions {
+            trusted_comment: Some("timestamp:1700000000\tfile:minisign-message.txt".into()),
+            untrusted_comment: None,
+        },
+    )
+    .unwrap();
+    drop(staged);
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 4);
+
+    // The server's refusal comes back in its own words.
+    let err = sign_authenticode(&rsa, Some("Another App"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(
+            "the signing server: item 1: the key \"rsa\" signs only with the description"
+        ),
+        "{err}"
+    );
+    let err = RemoteKey::open(ServiceWeb::new(), &options(&running, "nope"))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        err.ends_with("the server lets you use: ec, mini, rsa"),
+        "{err}"
+    );
+}
+
+/// The client's waits, counted; each is a moment, not what was asked.
+static WAITS: AtomicUsize = AtomicUsize::new(0);
+
+fn short_sleep(_: Duration) {
+    WAITS.fetch_add(1, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(10));
+}
+
+#[test]
+fn the_client_checks_back_on_a_ticket() {
+    let setup = Setup::new("client-ticket");
+    let running = Running::start(&setup, &config(), SHORT);
+    let key = RemoteKey::open_with(
+        ServiceWeb::new(),
+        &options(&running, "ec"),
+        short_sleep,
+        unix_now,
+    )
+    .unwrap();
+
+    // The gate opens only once the client has had a 202 and waited.
+    setup.watch.gate.close();
+    let watch = setup.watch.clone();
+    let opener = std::thread::spawn(move || {
+        watch.gate.wait_for_one_held();
+        while WAITS.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        watch.gate.open();
+    });
+    sign_authenticode(&key, None).unwrap();
+    opener.join().unwrap();
+    assert!(WAITS.load(Ordering::SeqCst) >= 1);
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 1);
+}
+
+fn unix_now() -> u64 {
+    endorse_keys::unix_now()
+}

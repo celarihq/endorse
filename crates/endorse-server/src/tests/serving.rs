@@ -17,9 +17,9 @@ use super::*;
 use crate::http::{Listening, Options, scheme_name};
 
 /// Long enough for a request to be signed while the answer waits.
-const LONG: Duration = Duration::from_secs(10);
+pub(super) const LONG: Duration = Duration::from_secs(10);
 /// How long a ticket held at the gate is waited for before the answer.
-const SHORT: Duration = Duration::from_millis(100);
+pub(super) const SHORT: Duration = Duration::from_millis(100);
 
 /// The test configuration listening on a port the system picks, trusting
 /// `proxy`, if any, to say where requests come from.
@@ -33,13 +33,13 @@ fn config_with_proxy(proxy: Option<&str>) -> String {
     }
 }
 
-fn config() -> String {
+pub(super) fn config() -> String {
     config_with_proxy(None)
 }
 
 /// A server served on a runtime in a thread of its own, until dropped.
-struct Running {
-    base: String,
+pub(super) struct Running {
+    pub(super) base: String,
     address: std::net::SocketAddr,
     agent: ureq::Agent,
     stop: Option<oneshot::Sender<()>>,
@@ -47,7 +47,7 @@ struct Running {
 }
 
 impl Running {
-    fn start(setup: &Setup, text: &str, wait: Duration) -> Self {
+    pub(super) fn start(setup: &Setup, text: &str, wait: Duration) -> Self {
         let server = Arc::new(setup.start(text).unwrap());
         let (stop, stopped) = oneshot::channel::<()>();
         let (bound, addresses) = mpsc::channel();

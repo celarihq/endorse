@@ -1,12 +1,15 @@
 //! HTTP for the cloud key sources, through a client the caller gives, so
 //! endorse-core itself makes no network connections.
 
+use std::borrow::Cow;
+
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
     Post,
+    Delete,
 }
 
 /// One HTTP request. The URL and headers can carry secrets (a client
@@ -14,7 +17,8 @@ pub enum Method {
 pub struct Request {
     pub method: Method,
     pub url: Zeroizing<String>,
-    pub headers: Vec<(&'static str, Zeroizing<String>)>,
+    /// Names are owned when they come from someone's configuration.
+    pub headers: Vec<(Cow<'static, str>, Zeroizing<String>)>,
     pub body: Zeroizing<Vec<u8>>,
 }
 
@@ -71,7 +75,7 @@ pub(crate) fn form_encode(pairs: &[(&str, &str)]) -> Zeroizing<String> {
 }
 
 /// Escapes everything but RFC 3986's unreserved characters.
-fn percent_encode(text: &str, out: &mut String) {
+pub(crate) fn percent_encode(text: &str, out: &mut String) {
     for b in text.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));

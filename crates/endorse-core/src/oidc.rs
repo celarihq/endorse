@@ -54,10 +54,10 @@ pub fn github_actions_token(
         url: Zeroizing::new(url),
         headers: vec![
             (
-                "Authorization",
+                "Authorization".into(),
                 Zeroizing::new(format!("bearer {request_token}")),
             ),
-            ("Accept", Zeroizing::new("application/json".into())),
+            ("Accept".into(), Zeroizing::new("application/json".into())),
         ],
         body: Zeroizing::new(Vec::new()),
     };
@@ -379,7 +379,7 @@ fn get_json(web: &impl Web, url: &str, what: &str) -> Result<Value, String> {
     let request = Request {
         method: Method::Get,
         url: Zeroizing::new(url.to_string()),
-        headers: vec![("Accept", Zeroizing::new("application/json".into()))],
+        headers: vec![("Accept".into(), Zeroizing::new("application/json".into()))],
         body: Zeroizing::new(Vec::new()),
     };
     let response = web

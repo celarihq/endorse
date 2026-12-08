@@ -2,6 +2,7 @@
 //! issuer serving the fixture tokens' keys, and a clock the tests move.
 
 mod auth;
+mod client;
 mod config;
 mod keys;
 mod log;

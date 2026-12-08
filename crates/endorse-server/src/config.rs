@@ -410,6 +410,14 @@ impl Settings {
             let Some(profile) = profile.as_table_mut() else {
                 continue;
             };
+            if profile.get("provider").and_then(toml::Value::as_str) == Some("remote") {
+                return Err(err(
+                    &table,
+                    "`provider = \"remote\"` signs through another server, but this server signs \
+                     with keys it holds itself; name the key's own provider"
+                        .into(),
+                ));
+            }
             for (setting, why) in [
                 (
                     "timestamp",

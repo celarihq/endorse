@@ -23,5 +23,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 workspace = true
 
 [dev-dependencies]
+# A signing server for the remote provider's tests, run in the test itself.
+endorse-server = { path = "../endorse-server" }
 # An independent Minisign verifier, to check our signatures against.
 minisign-verify = "0.3.0"
+# The runtime the signing server is served on; already in the tree through it.
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }

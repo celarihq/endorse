@@ -358,6 +358,17 @@ fn a_profile_no_grant_names_is_left_unopened() {
 }
 
 #[test]
+fn a_profile_may_not_sign_through_another_server() {
+    refused(
+        &changed(
+            "description = \"My App\"",
+            "description = \"My App\"\n\n[profiles.far]\nprovider = \"remote\"\nserver = \"https://other.example\"",
+        ),
+        "[profiles.far]: `provider = \"remote\"` signs through another server",
+    );
+}
+
+#[test]
 fn a_profile_may_not_set_timestamp() {
     refused(
         &changed(

@@ -31,6 +31,8 @@ mod output;
 pub mod pe;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
+#[cfg(feature = "remote")]
+pub mod remote;
 pub mod request;
 pub mod timestamp;
 #[cfg(feature = "certum")]

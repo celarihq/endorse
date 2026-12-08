@@ -32,10 +32,17 @@
 //! timestamp request. It may not give an input a `command`, set `module`
 //! or `env`, set a Certum `endpoint` or an Azure `endpoint` that isn't
 //! Microsoft's service, or use placeholders in `description`, `url`,
-//! `trusted_comment` or `timestamp.urls`. Those belong in the user's own
-//! file ([`UserConfig`]). Every such rule is in one function,
-//! `check_project_file`, apart from the Azure endpoint, which is checked
-//! again once its placeholders are filled.
+//! `trusted_comment` or `timestamp.urls`, or have a `[servers]` table.
+//! Those belong in the user's own file ([`UserConfig`]). Every such rule is
+//! in one function, `check_project_file`, apart from the Azure endpoint,
+//! which is checked again once its placeholders are filled.
+//!
+//! A project's file may name a signing server (`provider = "remote"`,
+//! `server = "https://…"`), since nothing secret follows the name there: a
+//! token or header for a server comes only from the user's own
+//! `[servers."URL"]`, and GitHub Actions' ID token is made out to the URL
+//! the profile names, so a file that points elsewhere gets a token only that
+//! other server could use.
 
 mod model;
 mod template;
@@ -48,14 +55,29 @@ use std::path::{Path, PathBuf};
 use endorse_core::DigestAlgorithm;
 use zeroize::Zeroizing;
 
-use model::{FileModel, InputModel, KeyModel, ModuleModel, ProfileModel, TimestampModel};
+use model::{
+    FileModel, InputModel, KeyModel, ModuleModel, ProfileModel, ServerModel, TimestampModel,
+};
 use template::Part;
 
 /// The file looked for in the current folder and those above it.
 pub const FILE_NAME: &str = "endorse.toml";
 
 /// Providers this version understands.
-const PROVIDERS: &[&str] = &["file", "pkcs11", "certum", "azure"];
+const PROVIDERS: &[&str] = &["file", "pkcs11", "certum", "azure", "remote"];
+
+/// Headers endorse sets itself on a signing server's requests, so a
+/// `[servers]` table may not.
+const OWN_HEADERS: &[&str] = &[
+    "Authorization",
+    "Host",
+    "Content-Length",
+    "Content-Type",
+    "Transfer-Encoding",
+    "Connection",
+    "Accept",
+    "Idempotency-Key",
+];
 
 /// The timestamp server a provider's profiles use by default, if it has
 /// one: Certum's for `certum`, and for `azure` the one Microsoft's
@@ -101,11 +123,26 @@ impl std::error::Error for Error {}
 /// [profiles.yubikey]
 /// module.windows = "C:/Program Files/Yubico/Yubico PIV Tool/bin/libykcs11.dll"
 /// ```
+///
+/// It also holds what to send each signing server a profile names: a
+/// `token`, and `headers` for a proxy in front of it. They go only to the
+/// server whose URL is the table's name, so a project's file can't send
+/// them anywhere else.
+///
+/// ```toml
+/// [servers."https://sign.example.com"]
+/// token = "${env.SIGN_TOKEN}"
+///
+/// [servers."https://sign.example.com".headers]
+/// CF-Access-Client-Id = "${env.CF_ACCESS_CLIENT_ID}"
+/// ```
 #[derive(Debug, Clone)]
 pub struct UserConfig {
     path: PathBuf,
     /// The `profiles` table as written, merged into a project's.
     profiles: toml::Table,
+    /// `[servers]`, by URL as written.
+    servers: BTreeMap<String, ServerModel>,
 }
 
 impl UserConfig {
@@ -143,7 +180,11 @@ impl UserConfig {
     pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
         let err = |e: toml::de::Error| Error(format!("{}: {e}", path.display()));
         // Typed first, so a typo gets its line number.
-        let _: model::UserFileModel = toml::from_str(text).map_err(err)?;
+        let typed: model::UserFileModel = toml::from_str(text).map_err(err)?;
+        for (url, server) in &typed.servers {
+            check_server_table(server)
+                .map_err(|e| Error(format!("{}: [servers.\"{url}\"]: {e}", path.display())))?;
+        }
         let mut table: toml::Table = toml::from_str(text).map_err(err)?;
         let profiles = match table.remove("profiles") {
             Some(toml::Value::Table(t)) => t,
@@ -152,6 +193,7 @@ impl UserConfig {
         Ok(Self {
             path: path.to_path_buf(),
             profiles,
+            servers: typed.servers,
         })
     }
 
@@ -172,6 +214,89 @@ fn merge(base: &mut toml::Table, over: &toml::Table) {
     }
 }
 
+/// Checks a `[servers."URL"]` table: its header names, and that its values'
+/// placeholders parse.
+fn check_server_table(server: &ServerModel) -> Result<(), String> {
+    for name in server.headers.keys() {
+        check_header_name(name)?;
+    }
+    let values = server
+        .token
+        .iter()
+        .map(|t| ("token", t))
+        .chain(server.headers.values().map(|v| ("headers", v)));
+    for (setting, value) in values {
+        template::parse(value).map_err(|e| format!("`{setting}`: {e}"))?;
+    }
+    Ok(())
+}
+
+/// A header a `[servers]` table may send: HTTP token characters, and none
+/// of those endorse sets itself.
+fn check_header_name(name: &str) -> Result<(), String> {
+    let token_char = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if name.is_empty() || !name.bytes().all(token_char) {
+        return Err(format!(
+            "the header name {name:?} isn't one HTTP allows: use letters, digits and - (no \
+             spaces)"
+        ));
+    }
+    if let Some(own) = OWN_HEADERS.iter().find(|h| h.eq_ignore_ascii_case(name)) {
+        return Err(format!(
+            "endorse sets the {own} header itself, so a [servers] table may not; the token goes \
+             in `token`"
+        ));
+    }
+    Ok(())
+}
+
+/// A profile's `server`, without a slash at the end: `https://`, or
+/// `http://` to this machine (`localhost`, `127.0.0.1` or `[::1]`), with
+/// no placeholders, user, query or fragment.
+fn server_url(written: &str) -> Result<String, String> {
+    let plain = plain_text(written)
+        .filter(|p| p == written)
+        .ok_or_else(|| {
+            format!("`server` is {written:?}; it takes no placeholders, only the server's URL")
+        })?;
+    let url = plain.strip_suffix('/').unwrap_or(&plain);
+    let bad = |why: &str| format!("`server` is {written:?}; {why}");
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| bad("give the server's URL, such as https://sign.example.com"))?;
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || b"?#@\\".contains(&b))
+    {
+        return Err(bad(
+            "give the server's URL, such as https://sign.example.com, with no user, query or \
+             fragment",
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().map(|h| format!("[{h}]")),
+        None => authority.split(':').next().map(str::to_string),
+    }
+    .unwrap_or_default()
+    .to_ascii_lowercase();
+    if host.is_empty() || host == "[]" {
+        return Err(bad("it has no host"));
+    }
+    match scheme {
+        "https" => {}
+        "http" if ["localhost", "127.0.0.1", "[::1]"].contains(&host.as_str()) => {}
+        _ => {
+            return Err(bad(
+                "it must start with https://, since the token goes there; http:// is only for a \
+                 server on this machine (localhost, 127.0.0.1 or [::1])",
+            ));
+        }
+    }
+    Ok(url.to_string())
+}
+
 /// What a project's file may not set, checked on the file as written,
 /// before a user's file is merged in. This is the whole trust boundary:
 /// reading a project's file must be safe in a job that holds signing
@@ -184,6 +309,15 @@ fn merge(base: &mut toml::Table, over: &toml::Table) {
 /// An Azure `endpoint` with placeholders can't be checked until they're
 /// filled; [`Profile::resolve`] checks it then.
 fn check_project_file(table: &toml::Table, path: &Path, user: &str) -> Result<(), Error> {
+    // A token or header value would go to whatever address this file names.
+    if table.contains_key("servers") {
+        return Err(Error(format!(
+            "{}: [servers] is only allowed in your own file ({user}): its tokens and headers are \
+             sent to the server each table names, so a repository mustn't be able to choose \
+             where they go",
+            path.display()
+        )));
+    }
     let Some(toml::Value::Table(profiles)) = table.get("profiles") else {
         return Ok(());
     };
@@ -374,6 +508,8 @@ pub struct Config {
     /// The profiles whose `endpoint` is this file's, not replaced by the
     /// user's: checked again once their placeholders are filled.
     project_endpoints: std::collections::BTreeSet<String>,
+    /// The user's `[servers]`, by URL as written.
+    servers: BTreeMap<String, ServerModel>,
 }
 
 impl Config {
@@ -404,14 +540,19 @@ impl Config {
         user: Option<&UserConfig>,
     ) -> Result<Self, Error> {
         let err = |e: toml::de::Error| Error(format!("{}: {e}", path.display()));
-        // Typed first, so a typo gets its line number.
-        let mut model: FileModel = toml::from_str(text).map_err(err)?;
-        let mut overridden = std::collections::BTreeSet::new();
-        let mut table: toml::Table = toml::from_str(text).map_err(err)?;
         let user_file = match user {
             Some(u) => u.path.display().to_string(),
             None => user_file_hint().to_string(),
         };
+        // `[servers]` is refused with its reason before the typed parse
+        // would call it unknown.
+        let mut table: toml::Table = toml::from_str(text).map_err(err)?;
+        if table.contains_key("servers") {
+            check_project_file(&table, path, &user_file)?;
+        }
+        // Typed first, so a typo gets its line number.
+        let mut model: FileModel = toml::from_str(text).map_err(err)?;
+        let mut overridden = std::collections::BTreeSet::new();
         check_project_file(&table, path, &user_file)?;
         let project_endpoints = match table.get("profiles") {
             Some(toml::Value::Table(profiles)) => profiles
@@ -457,6 +598,7 @@ impl Config {
             overridden,
             user_file,
             project_endpoints,
+            servers: user.map(|u| u.servers.clone()).unwrap_or_default(),
         }
         .checked()
     }
@@ -481,6 +623,7 @@ impl Config {
             user_file: path.display().to_string(),
             // No endpoint here is a project's, so none is checked again.
             project_endpoints: std::collections::BTreeSet::new(),
+            servers: BTreeMap::new(),
         }
         .checked()
     }
@@ -678,6 +821,16 @@ impl Config {
     fn error(&self, msg: String) -> Error {
         Error(format!("{}: {msg}", self.path.display()))
     }
+
+    /// The user's `[servers]` table for `server`, a slash at the end of
+    /// either aside.
+    fn server_table(&self, server: &str) -> Option<&ServerModel> {
+        let want = server.strip_suffix('/').unwrap_or(server);
+        self.servers
+            .iter()
+            .find(|(url, _)| url.strip_suffix('/').unwrap_or(url) == want)
+            .map(|(_, table)| table)
+    }
 }
 
 /// The folder relative paths in the file at `path` are taken from.
@@ -753,6 +906,18 @@ pub enum Provider {
         account: String,
         certificate_profile: String,
         login: AzureLogin,
+    },
+    /// A key on a signing server (endorse-server).
+    Remote {
+        /// The server's URL, without a slash at the end.
+        server: String,
+        /// The key's name on the server.
+        key: String,
+        /// From the user's `[servers."URL"]`; without it, endorse presents
+        /// GitHub Actions' ID token.
+        token: Option<Zeroizing<String>>,
+        /// From the user's `[servers."URL".headers]`.
+        headers: Vec<(String, Zeroizing<String>)>,
     },
 }
 
@@ -1169,7 +1334,23 @@ impl<'a> Profile<'a> {
         for v in m.env.values() {
             out.push(("env", v.as_str()));
         }
+        if let Some(table) = self.server_table() {
+            if let Some(token) = &table.token {
+                out.push(("servers.token", token.as_str()));
+            }
+            for v in table.headers.values() {
+                out.push(("servers.headers", v.as_str()));
+            }
+        }
         out
+    }
+
+    /// The user's `[servers]` table for a remote profile's server.
+    fn server_table(&self) -> Option<&'a ServerModel> {
+        if self.model.provider != "remote" {
+            return None;
+        }
+        self.config.server_table(self.model.server.as_deref()?)
     }
 
     /// Settings resolved only when needed: the login's one-time code.
@@ -1309,6 +1490,31 @@ impl<'a> Profile<'a> {
                     ));
                 }
             }
+            "remote" => {
+                let Some(server) = &m.server else {
+                    return Err(self.error(
+                        "the remote provider needs `server`, the signing server's URL, such as \
+                         https://sign.example.com",
+                    ));
+                };
+                server_url(server).map_err(|e| self.error(e))?;
+                match &m.key {
+                    None => {}
+                    Some(KeyModel::Text(name)) if plain_text(name).as_ref() == Some(name) => {}
+                    Some(_) => {
+                        return Err(self.error(
+                            "`key` is the key's name on the signing server: plain text, with no \
+                             placeholders",
+                        ));
+                    }
+                }
+                if session_of(m) == "agent" {
+                    return Err(self.error(
+                        "`session = \"agent\"` hands the key to an agent, but with the remote \
+                         provider the signing server holds the key; leave `session` out",
+                    ));
+                }
+            }
             _ => {}
         }
         let format = match m.format.as_deref() {
@@ -1330,10 +1536,11 @@ impl<'a> Profile<'a> {
                 )));
             }
         }
-        if format == Format::Minisign && provider != "file" {
+        if format == Format::Minisign && !matches!(provider, "file" | "remote") {
             return Err(self.error(format!(
                 "`format = \"{MINISIGN}\"` works only with the file provider for now (a minisign \
-                 secret key file), not {provider}"
+                 secret key file), not {provider}, or through a signing server (the remote \
+                 provider)"
             )));
         }
         // Settings that belong to the other format.
@@ -1402,9 +1609,13 @@ impl<'a> Profile<'a> {
             ),
             ("tenant_id", m.tenant_id.is_some(), &["azure"]),
             ("auth", m.auth.is_some(), &["azure"]),
+            ("server", m.server.is_some(), &["remote"]),
         ];
+        // A remote profile's `key` is the key's name on the server, checked
+        // above; the other providers' messages don't mention it.
         let stray: Vec<String> = specific
             .iter()
+            .filter(|(name, _, _)| !(provider == "remote" && *name == "key"))
             .filter(|(_, set, allowed)| *set && !allowed.contains(&provider))
             .map(|(name, _, allowed)| match allowed {
                 [one] => format!("`{name}` is for the {one} provider"),
@@ -1715,6 +1926,37 @@ impl<'a> Profile<'a> {
                     certificate_profile: required("certificate_profile", &m.certificate_profile)?
                         .to_string(),
                     login,
+                }
+            }
+            "remote" => {
+                let written = m
+                    .server
+                    .as_deref()
+                    .unwrap_or_else(|| unreachable!("checked: the remote provider needs a server"));
+                let server = server_url(written).map_err(|e| self.error(e))?;
+                let key = match &m.key {
+                    Some(KeyModel::Text(name)) => name.clone(),
+                    _ => self.name.to_string(),
+                };
+                let table = self.server_table();
+                Provider::Remote {
+                    server,
+                    key,
+                    token: table
+                        .and_then(|t| t.token.as_deref())
+                        .map(|v| values.expand("servers.token", v))
+                        .transpose()?,
+                    headers: table
+                        .map(|t| {
+                            t.headers
+                                .iter()
+                                .map(|(name, v)| {
+                                    Ok((name.clone(), values.expand("servers.headers", v)?))
+                                })
+                                .collect::<Result<_, Error>>()
+                        })
+                        .transpose()?
+                        .unwrap_or_default(),
                 }
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),

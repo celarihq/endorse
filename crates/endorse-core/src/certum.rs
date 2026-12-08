@@ -319,16 +319,16 @@ impl<W: Web> Session<W> {
     ) -> Request {
         let mut headers = vec![
             (
-                "Authorization",
+                "Authorization".into(),
                 Zeroizing::new(format!("Bearer {}", self.token.as_str())),
             ),
             (
-                "Accept",
+                "Accept".into(),
                 Zeroizing::new("multipart/form-data, application/json".to_string()),
             ),
         ];
         if let Some(ct) = content_type {
-            headers.push(("Content-Type", Zeroizing::new(ct.to_string())));
+            headers.push(("Content-Type".into(), Zeroizing::new(ct.to_string())));
         }
         Request {
             method,
@@ -387,7 +387,7 @@ impl<W: Web> Session<W> {
             method: Method::Post,
             url: login_url,
             headers: vec![(
-                "Content-Type",
+                "Content-Type".into(),
                 Zeroizing::new("application/x-www-form-urlencoded".to_string()),
             )],
             body: Zeroizing::new(form.as_bytes().to_vec()),
@@ -417,7 +417,10 @@ impl<W: Web> Session<W> {
         let response = self.send(&Request {
             method: Method::Post,
             url: token_url,
-            headers: vec![("Accept", Zeroizing::new("application/json".to_string()))],
+            headers: vec![(
+                "Accept".into(),
+                Zeroizing::new("application/json".to_string()),
+            )],
             body: Zeroizing::new(Vec::new()),
         })?;
         let json: Value = serde_json::from_slice(&response.body).map_err(|_| {
@@ -452,7 +455,7 @@ impl<W: Web> Session<W> {
         for _ in 0..MAX_REDIRECTS {
             if let Some(cookie) = jar.header() {
                 request.headers.retain(|(n, _)| *n != "Cookie");
-                request.headers.push(("Cookie", cookie));
+                request.headers.push(("Cookie".into(), cookie));
             }
             let response = self.send(&request)?;
             jar.store(&response);

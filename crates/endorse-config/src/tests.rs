@@ -2466,3 +2466,255 @@ fn a_trusted_table_is_otherwise_checked_as_usual() {
     };
     assert_eq!(key, &Path::new("/srv").join("keys/k.pem"));
 }
+
+// ---- Signing servers ----
+
+const REMOTE: &str = r#"
+[profiles.codesign]
+provider = "remote"
+server = "https://sign.example.com"
+description = "My App"
+"#;
+
+/// A remote profile's server, key, token and headers.
+fn remote_parts(r: &Resolved) -> (&str, &str, Option<&str>, Vec<(&str, &str)>) {
+    let Provider::Remote {
+        server,
+        key,
+        token,
+        headers,
+    } = &r.provider
+    else {
+        panic!("not a remote profile: {:?}", r.provider);
+    };
+    (
+        server,
+        key,
+        token.as_ref().map(|t| t.as_str()),
+        headers
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect(),
+    )
+}
+
+#[test]
+fn remote_profiles_resolve() {
+    let cfg = config(REMOTE).unwrap();
+    let r = resolve_plain(&cfg, "codesign", &[]).unwrap();
+    assert_eq!(
+        remote_parts(&r),
+        ("https://sign.example.com", "codesign", None, vec![])
+    );
+    assert_eq!(r.description.as_deref(), Some("My App"));
+    assert_eq!(r.format, Format::Authenticode);
+
+    let cfg = config(&format!("{REMOTE}key = \"release-key\"\n")).unwrap();
+    let r = resolve_plain(&cfg, "codesign", &[]).unwrap();
+    assert_eq!(remote_parts(&r).1, "release-key");
+
+    let minisign = "[profiles.mini]\nprovider = \"remote\"\nserver = \"https://s.test\"\n\
+                    format = \"minisign\"\npublic_key = \"keys/m.pub\"\n";
+    let r = resolve_plain(&config(minisign).unwrap(), "mini", &[]).unwrap();
+    assert_eq!(r.format, Format::Minisign);
+    assert_eq!(remote_parts(&r).1, "mini");
+}
+
+#[test]
+fn a_remote_servers_url_is_checked() {
+    for (server, resolved) in [
+        ("https://sign.example.com/", "https://sign.example.com"),
+        (
+            "https://sign.example.com:8443",
+            "https://sign.example.com:8443",
+        ),
+        ("https://example.com/sign/", "https://example.com/sign"),
+        ("http://localhost:8080", "http://localhost:8080"),
+        ("http://127.0.0.1:8080/", "http://127.0.0.1:8080"),
+        ("http://[::1]:8080", "http://[::1]:8080"),
+        ("http://LOCALHOST", "http://LOCALHOST"),
+    ] {
+        let text = REMOTE.replace("https://sign.example.com", server);
+        let r = resolve_plain(&config(&text).unwrap(), "codesign", &[])
+            .unwrap_or_else(|e| panic!("{server}: {e}"));
+        assert_eq!(remote_parts(&r).0, resolved);
+    }
+    for server in [
+        "http://sign.example.com",
+        "http://127.0.0.2",
+        "http://localhost.evil.test",
+        "ftp://sign.example.com",
+        "sign.example.com",
+        "https://",
+        "https://user@sign.example.com",
+        "https://sign.example.com/?x=1",
+        "https://sign example.com",
+        "https://${env.SERVER}",
+    ] {
+        let text = REMOTE.replace("https://sign.example.com", server);
+        let err = config(&text).unwrap_err().to_string();
+        assert!(err.contains("`server` is"), "{server}: {err}");
+    }
+    let err = config("[profiles.p]\nprovider = \"remote\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the remote provider needs `server`"), "{err}");
+    let err =
+        config("[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nserver = \"https://s.test\"\n")
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err.contains("`server` is for the remote provider, not file"),
+        "{err}"
+    );
+    let err = config(&format!("{REMOTE}key = \"${{env.KEY}}\"\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no placeholders"), "{err}");
+}
+
+#[test]
+fn a_projects_file_may_name_a_server_but_not_say_what_it_is_sent() {
+    // `provider = "remote"` and `server` aren't restricted settings.
+    Config::parse(REMOTE, Path::new("/project/endorse.toml")).unwrap();
+    let text =
+        format!("{REMOTE}\n[servers.\"https://sign.example.com\"]\ntoken = \"${{env.T}}\"\n");
+    let err = config(&text).unwrap_err().to_string();
+    assert!(
+        err.contains("[servers] is only allowed in your own file"),
+        "{err}"
+    );
+    assert!(
+        err.contains("a repository mustn't be able to choose where they go"),
+        "{err}"
+    );
+    let err = with_user(&text, "").unwrap_err().to_string();
+    assert!(err.contains(USER_PATH), "{err}");
+}
+
+const USER_SERVER: &str = r#"
+[servers."https://sign.example.com"]
+token = "${env.SIGN_TOKEN}"
+
+[servers."https://sign.example.com".headers]
+CF-Access-Client-Id = "${env.CF_ID}"
+CF-Access-Client-Secret = "secret-${input.cf_secret}"
+
+[servers."https://other.example.com"]
+token = "not this one"
+"#;
+
+#[test]
+fn the_users_server_table_applies_by_url() {
+    let vars = [
+        ("SIGN_TOKEN", "the-token"),
+        ("CF_ID", "client.access"),
+        ("CF_SECRET", "s3cret"),
+    ];
+    let project = format!("{REMOTE}\n[profiles.codesign.inputs.cf_secret]\nenv = \"CF_SECRET\"\n");
+    for (written, table) in [
+        ("https://sign.example.com", "https://sign.example.com"),
+        ("https://sign.example.com/", "https://sign.example.com"),
+        ("https://sign.example.com", "https://sign.example.com/"),
+    ] {
+        let text = project.replace("https://sign.example.com", written);
+        let user_text =
+            USER_SERVER.replace("\"https://sign.example.com\"", &format!("\"{table}\""));
+        let cfg = with_user(&text, &user_text).unwrap();
+        let r = resolve_plain(&cfg, "codesign", &vars).unwrap();
+        assert_eq!(
+            remote_parts(&r),
+            (
+                "https://sign.example.com",
+                "codesign",
+                Some("the-token"),
+                vec![
+                    ("CF-Access-Client-Id", "client.access"),
+                    ("CF-Access-Client-Secret", "secret-s3cret"),
+                ]
+            ),
+            "{written} {table}"
+        );
+    }
+
+    // Missing values are reported as a profile's are.
+    let cfg = with_user(&project, USER_SERVER).unwrap();
+    let err = resolve_plain(&cfg, "codesign", &[])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("set SIGN_TOKEN") && err.contains("set CF_ID"),
+        "{err}"
+    );
+    // An input the profile doesn't have is caught when loading.
+    let err = with_user(REMOTE, USER_SERVER).unwrap_err().to_string();
+    assert!(
+        err.contains("`servers.headers` uses ${input.cf_secret}"),
+        "{err}"
+    );
+
+    // Another server's table doesn't apply.
+    let text = REMOTE.replace("https://sign.example.com", "https://third.example.com");
+    let cfg = with_user(&text, USER_SERVER).unwrap();
+    let r = resolve_plain(&cfg, "codesign", &[]).unwrap();
+    assert_eq!(remote_parts(&r).2, None);
+    assert!(remote_parts(&r).3.is_empty());
+}
+
+#[test]
+fn a_server_tables_header_names_are_checked() {
+    for name in [
+        "Authorization",
+        "host",
+        "CONTENT-LENGTH",
+        "Content-Type",
+        "Transfer-Encoding",
+        "connection",
+        "Accept",
+        "idempotency-key",
+    ] {
+        let text = format!("[servers.\"https://s.test\".headers]\n\"{name}\" = \"x\"\n");
+        let err = UserConfig::parse(&text, Path::new("u.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sets the"), "{name}: {err}");
+        assert!(err.contains("[servers.\"https://s.test\"]"), "{err}");
+    }
+    for name in ["X Header", "", "X-Ä", "X:Y"] {
+        let text = format!("[servers.\"https://s.test\".headers]\n\"{name}\" = \"x\"\n");
+        let err = UserConfig::parse(&text, Path::new("u.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("isn't one HTTP allows"), "{name:?}: {err}");
+    }
+    let err = UserConfig::parse(
+        "[servers.\"https://s.test\"]\ntoken = \"${env.\"\n",
+        Path::new("u.toml"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("`token`"), "{err}");
+    let err = UserConfig::parse(
+        "[servers.\"https://s.test\"]\ntokn = \"x\"\n",
+        Path::new("u.toml"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("tokn"), "{err}");
+    UserConfig::parse(
+        "[servers.\"https://s.test\".headers]\n\"X-Custom_Header.1\" = \"x\"\n",
+        Path::new("u.toml"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_remote_profile_has_no_agent() {
+    let err = config(&format!("{REMOTE}session = \"agent\"\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("the signing server holds the key; leave `session` out"),
+        "{err}"
+    );
+}

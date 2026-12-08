@@ -88,6 +88,10 @@ pub(crate) struct ProfileModel {
     pub auth: Option<String>,
     /// `login` (each run) or `cache` (keep the token in the OS keystore).
     pub session: Option<String>,
+
+    // provider = "remote": `key` is the key's name on the server.
+    /// The signing server's URL.
+    pub server: Option<String>,
 }
 
 /// `key = "…"` (a file path, or for PKCS#11 a label), or `key = { label, id }`.
@@ -146,6 +150,20 @@ pub(crate) struct UserFileModel {
     #[allow(dead_code)]
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileModel>,
+    /// What to send each signing server, by its URL as profiles write it.
+    #[serde(default)]
+    pub servers: BTreeMap<String, ServerModel>,
+}
+
+/// `[servers."URL"]`, in a user's own file only.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServerModel {
+    /// A bearer token to present, in place of GitHub Actions' ID token.
+    pub token: Option<String>,
+    /// Sent with every request to the server, for a proxy in front of it.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 /// `timestamp = false`, or a `[profiles.X.timestamp]` table.

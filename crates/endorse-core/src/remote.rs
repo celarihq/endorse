@@ -1,0 +1,626 @@
+//! Signing through an endorse-server: the key stays on the server's
+//! machine, and this side sends it what each signature is made from.
+//!
+//! 1. `GET /v1/keys` lists the keys the caller may use; the named one's
+//!    type, public key and certificates are kept.
+//! 2. Each signature is a `POST /v1/keys/{name}/signatures` with one item:
+//!    the request itself ([`crate::request::Request`]), which the server
+//!    rebuilds and compares before it signs, never bare bytes. The server
+//!    answers with the signature, or with a ticket to check back on.
+//!
+//! The caller proves who it is with a bearer token: one it was given, or
+//! GitHub Actions' ID token made out to the server's URL, which only that
+//! server can use. Tokens and the configured header values are credentials:
+//! no error from here quotes one. HTTP goes through
+//! [`Web`](crate::web::Web), which the caller provides; every request goes
+//! to the server, or for GitHub's token to the runner's ID token URL.
+
+use std::borrow::Cow;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use base64ct::{Base64, Encoding};
+use der::Decode;
+use serde_json::{Map, Value, json};
+use x509_cert::Certificate;
+use zeroize::Zeroizing;
+
+use crate::request::Request as SignRequest;
+use crate::web::{Method, Request, Response, Web, percent_encode};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
+
+/// How long one signature may take, ticket and all, before it is withdrawn.
+const LIMIT_SECS: u64 = 30 * 60;
+/// GitHub's ID tokens last minutes; one older than this is fetched again.
+const TOKEN_AGE_SECS: u64 = 60;
+/// Tries again after `503 Service Unavailable`, with the same request.
+const MAX_UNAVAILABLE: usize = 5;
+/// The wait before checking a ticket again when the server doesn't say.
+const DEFAULT_WAIT_SECS: u64 = 2;
+/// The shortest and longest wait taken from the server.
+const MIN_WAIT_SECS: u64 = 1;
+const MAX_WAIT_SECS: u64 = 30;
+/// The most of a server's message an error quotes.
+const MAX_MESSAGE: usize = 500;
+
+/// The signing schemes by their names on the wire.
+const SCHEMES: [(&str, Scheme); 7] = [
+    (
+        "rsa-pkcs1-sha256",
+        Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256),
+    ),
+    (
+        "rsa-pkcs1-sha384",
+        Scheme::RsaPkcs1v15(DigestAlgorithm::Sha384),
+    ),
+    (
+        "rsa-pkcs1-sha512",
+        Scheme::RsaPkcs1v15(DigestAlgorithm::Sha512),
+    ),
+    ("ecdsa-sha256", Scheme::Ecdsa(DigestAlgorithm::Sha256)),
+    ("ecdsa-sha384", Scheme::Ecdsa(DigestAlgorithm::Sha384)),
+    ("ecdsa-sha512", Scheme::Ecdsa(DigestAlgorithm::Sha512)),
+    ("ed25519", Scheme::Ed25519),
+];
+
+/// The key types by their names on the wire.
+const ALGORITHMS: [(&str, KeyAlgorithm); 4] = [
+    ("rsa", KeyAlgorithm::Rsa),
+    ("ec-p256", KeyAlgorithm::EcP256),
+    ("ec-p384", KeyAlgorithm::EcP384),
+    ("ed25519", KeyAlgorithm::Ed25519),
+];
+
+pub struct RemoteOptions {
+    /// The server's URL, such as `https://sign.example.com`.
+    pub server: String,
+    /// The key's name on the server.
+    pub key: String,
+    pub token: TokenSource,
+    /// Sent with every request to the server, for a proxy in front of it.
+    pub headers: Vec<(String, Zeroizing<String>)>,
+}
+
+/// Where the bearer token comes from.
+pub enum TokenSource {
+    /// A token given to endorse, used as it is.
+    Fixed(Zeroizing<String>),
+    /// GitHub Actions' ID token, made out to the server's URL. The request
+    /// URL and token are the runner's `ACTIONS_ID_TOKEN_REQUEST_URL` and
+    /// `ACTIONS_ID_TOKEN_REQUEST_TOKEN`.
+    GitHubActions {
+        request_url: String,
+        request_token: Zeroizing<String>,
+    },
+}
+
+/// GitHub's token, and when it was fetched (seconds since 1970).
+struct Held {
+    token: Zeroizing<String>,
+    fetched_at: u64,
+}
+
+/// A key on a signing server, listed and ready to sign.
+pub struct RemoteKey<W> {
+    web: W,
+    /// Without a slash at the end.
+    server: String,
+    key: String,
+    source: TokenSource,
+    held: Mutex<Option<Held>>,
+    headers: Vec<(String, Zeroizing<String>)>,
+    algorithm: KeyAlgorithm,
+    public: Vec<u8>,
+    chain: Vec<Certificate>,
+    sleep: fn(Duration),
+    now: fn() -> u64,
+}
+
+impl<W: Web> RemoteKey<W> {
+    /// Finds the key among those the server lets the caller use.
+    pub fn open(web: W, options: &RemoteOptions) -> Result<Self, Error> {
+        Self::open_with(web, options, std::thread::sleep, now)
+    }
+
+    /// As [`open`](Self::open), waiting with `sleep` and telling the time
+    /// (seconds since 1970) with `now`.
+    pub fn open_with(
+        web: W,
+        options: &RemoteOptions,
+        sleep: fn(Duration),
+        now: fn() -> u64,
+    ) -> Result<Self, Error> {
+        let server = options
+            .server
+            .strip_suffix('/')
+            .unwrap_or(&options.server)
+            .to_string();
+        let source = match &options.token {
+            TokenSource::Fixed(token) => {
+                if token.is_empty() {
+                    return Err(Error::Provider(format!(
+                        "the token for the signing server at {server} is empty"
+                    )));
+                }
+                TokenSource::Fixed(token.clone())
+            }
+            TokenSource::GitHubActions {
+                request_url,
+                request_token,
+            } => TokenSource::GitHubActions {
+                request_url: request_url.clone(),
+                request_token: request_token.clone(),
+            },
+        };
+        let mut key = Self {
+            web,
+            server,
+            key: options.key.clone(),
+            source,
+            held: Mutex::new(None),
+            headers: options.headers.clone(),
+            algorithm: KeyAlgorithm::Rsa,
+            public: Vec::new(),
+            chain: Vec::new(),
+            sleep,
+            now,
+        };
+        key.find_key()?;
+        Ok(key)
+    }
+
+    /// Reads the key's type, public key and certificates from the list of
+    /// keys the server lets the caller use.
+    fn find_key(&mut self) -> Result<(), Error> {
+        let url = format!("{}/v1/keys", self.server);
+        let response = self.call(Method::Get, &url, None, None)?;
+        let reply = self.expect(&response, 200)?;
+        let keys = reply
+            .get("keys")
+            .and_then(Value::as_array)
+            .ok_or_else(|| self.unexpected("its list of keys"))?;
+        let names: Vec<&str> = keys
+            .iter()
+            .filter_map(|k| k.get("name").and_then(Value::as_str))
+            .collect();
+        let Some(entry) = keys
+            .iter()
+            .find(|k| k.get("name").and_then(Value::as_str) == Some(self.key.as_str()))
+        else {
+            let usable = if names.is_empty() {
+                "it lets you use none".to_string()
+            } else {
+                format!("the server lets you use: {}", names.join(", "))
+            };
+            return Err(Error::Provider(format!(
+                "the signing server at {} has no key \"{}\" for you; {usable}",
+                self.server, self.key
+            )));
+        };
+        let bad = || self.unexpected(&format!("the key \"{}\"", self.key));
+        let algorithm = entry
+            .get("algorithm")
+            .and_then(Value::as_str)
+            .and_then(|name| ALGORITHMS.iter().find(|(n, _)| *n == name))
+            .map(|(_, a)| *a)
+            .ok_or_else(|| {
+                Error::Provider(format!(
+                    "the signing server's key \"{}\" is of a type this version of endorse can't \
+                     use",
+                    self.key
+                ))
+            })?;
+        let public = entry
+            .get("public_key")
+            .and_then(Value::as_str)
+            .and_then(|b| Base64::decode_vec(b).ok())
+            .filter(|spki| KeyAlgorithm::of_spki(spki) == Some(algorithm))
+            .ok_or_else(bad)?;
+        let chain = entry
+            .get("certificates")
+            .and_then(Value::as_array)
+            .ok_or_else(bad)?
+            .iter()
+            .map(|der| {
+                der.as_str()
+                    .and_then(|b| Base64::decode_vec(b).ok())
+                    .and_then(|der| Certificate::from_der(&der).ok())
+                    .ok_or_else(bad)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.algorithm = algorithm;
+        self.public = public;
+        self.chain = chain;
+        Ok(())
+    }
+
+    fn held(&self) -> MutexGuard<'_, Option<Held>> {
+        // A panic while holding the lock leaves the token as it was.
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The token to present; for GitHub's, a fresh one when `fresh` or
+    /// when the one held is more than a minute old.
+    fn token(&self, fresh: bool) -> Result<Zeroizing<String>, Error> {
+        let (request_url, request_token) = match &self.source {
+            TokenSource::Fixed(token) => return Ok(token.clone()),
+            TokenSource::GitHubActions {
+                request_url,
+                request_token,
+            } => (request_url, request_token),
+        };
+        let now = (self.now)();
+        let mut held = self.held();
+        if let Some(h) = held.as_ref()
+            && !fresh
+            && now.saturating_sub(h.fetched_at) <= TOKEN_AGE_SECS
+        {
+            return Ok(h.token.clone());
+        }
+        let token =
+            crate::oidc::github_actions_token(&self.web, request_url, request_token, &self.server)?;
+        *held = Some(Held {
+            token: token.clone(),
+            fetched_at: now,
+        });
+        Ok(token)
+    }
+
+    /// Sends a request to the server. A `401` gets one more try with a
+    /// fresh GitHub token, and a `503` that says when to come back up to
+    /// [`MAX_UNAVAILABLE`] more; each with the same idempotency key, so the
+    /// server signs nothing twice.
+    fn call(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&[u8]>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Response, Error> {
+        let mut token = self.token(false)?;
+        let mut refreshed = false;
+        let mut unavailable = 0;
+        loop {
+            let request = self.request(method, url, &token, body, idempotency_key);
+            let response = self.web.send(&request).map_err(|e| {
+                Error::Provider(self.hide_secrets(&format!(
+                    "can't reach the signing server at {}: {e}",
+                    self.server
+                )))
+            })?;
+            match response.status {
+                401 if !refreshed && matches!(self.source, TokenSource::GitHubActions { .. }) => {
+                    refreshed = true;
+                    token = self.token(true)?;
+                }
+                503 if unavailable < MAX_UNAVAILABLE => match seconds(&response) {
+                    Some(secs) => {
+                        unavailable += 1;
+                        (self.sleep)(Duration::from_secs(secs));
+                    }
+                    None => return Ok(response),
+                },
+                _ => return Ok(response),
+            }
+        }
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        url: &str,
+        token: &str,
+        body: Option<&[u8]>,
+        idempotency_key: Option<&str>,
+    ) -> Request {
+        let mut headers: Vec<(Cow<'static, str>, Zeroizing<String>)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| (Cow::Owned(name.clone()), value.clone()))
+            .collect();
+        headers.push((
+            "Authorization".into(),
+            Zeroizing::new(format!("Bearer {token}")),
+        ));
+        headers.push(("Accept".into(), Zeroizing::new("application/json".into())));
+        if body.is_some() {
+            headers.push((
+                "Content-Type".into(),
+                Zeroizing::new("application/json".into()),
+            ));
+        }
+        if let Some(key) = idempotency_key {
+            headers.push(("Idempotency-Key".into(), Zeroizing::new(key.to_string())));
+        }
+        Request {
+            method,
+            url: Zeroizing::new(url.to_string()),
+            headers,
+            body: Zeroizing::new(body.map(<[u8]>::to_vec).unwrap_or_default()),
+        }
+    }
+
+    /// The server's JSON reply when its status is `ok`; else the server's
+    /// error. Anything that isn't the server's own JSON (a proxy's page, a
+    /// redirect) is never quoted.
+    fn expect(&self, response: &Response, ok: u16) -> Result<Map<String, Value>, Error> {
+        let not_ours = || {
+            Error::Provider(format!(
+                "the signing server at {} answered HTTP {} with something that isn't its own \
+                 reply; a proxy in front of it may have refused the request",
+                self.server, response.status
+            ))
+        };
+        let json = response.header("Content-Type").is_some_and(|t| {
+            t.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        });
+        let reply = match serde_json::from_slice(&response.body) {
+            Ok(Value::Object(reply)) if json => reply,
+            _ => return Err(not_ours()),
+        };
+        if response.status == ok {
+            return Ok(reply);
+        }
+        match reply.get("error").and_then(Value::as_str) {
+            Some(message) => Err(self.server_error(message)),
+            None => Err(not_ours()),
+        }
+    }
+
+    /// An error with the server's own message.
+    fn server_error(&self, message: &str) -> Error {
+        let message: String = message.chars().take(MAX_MESSAGE).collect();
+        Error::Provider(format!(
+            "the signing server: {}",
+            self.hide_secrets(&message)
+        ))
+    }
+
+    fn unexpected(&self, what: &str) -> Error {
+        Error::Provider(format!(
+            "the signing server at {} answered, but {what} isn't what endorse expects",
+            self.server
+        ))
+    }
+
+    /// `text` with the token and the configured header values taken out,
+    /// should a server or a proxy have repeated one.
+    fn hide_secrets(&self, text: &str) -> String {
+        let mut secrets: Vec<Zeroizing<String>> =
+            self.headers.iter().map(|(_, v)| v.clone()).collect();
+        match &self.source {
+            TokenSource::Fixed(token) => secrets.push(token.clone()),
+            TokenSource::GitHubActions { request_token, .. } => {
+                secrets.push(request_token.clone());
+                if let Some(h) = self.held().as_ref() {
+                    secrets.push(h.token.clone());
+                }
+            }
+        }
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        let mut out = text.to_string();
+        // Shorter values would mangle the message more than they hide.
+        for secret in secrets.iter().filter(|s| s.chars().count() >= 4) {
+            out = out.replace(secret.as_str(), "[hidden]");
+        }
+        out
+    }
+
+    /// The signature in a finished ticket's one item.
+    fn signature(&self, reply: &Map<String, Value>) -> Result<Vec<u8>, Error> {
+        let item = match reply
+            .get("items")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+        {
+            Some([item]) => item,
+            _ => return Err(self.unexpected("its finished ticket")),
+        };
+        match item.get("state").and_then(Value::as_str) {
+            Some("done") => item
+                .get("signature")
+                .and_then(Value::as_str)
+                .and_then(|b| Base64::decode_vec(b).ok())
+                .ok_or_else(|| self.unexpected("the signature")),
+            Some("failed") => Err(self.server_error(
+                item.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("signing failed"),
+            )),
+            _ => Err(self.unexpected("its finished ticket")),
+        }
+    }
+}
+
+impl<W: Web> KeySource for RemoteKey<W> {
+    fn public_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    fn key_algorithm(&self) -> KeyAlgorithm {
+        self.algorithm
+    }
+
+    fn certificates(&self) -> &[Certificate] {
+        &self.chain
+    }
+
+    fn sign(&self, _: Scheme, _: &[u8]) -> Result<Vec<u8>, Error> {
+        Err(Error::Provider(
+            "the signing server signs only requests it can check, not bare bytes".into(),
+        ))
+    }
+
+    fn sign_request(&self, scheme: Scheme, request: &SignRequest<'_>) -> Result<Vec<u8>, Error> {
+        if !scheme.fits(self.algorithm) {
+            return Err(scheme.unfit(self.algorithm));
+        }
+        let body = json!({ "items": [item(scheme, request)?] })
+            .to_string()
+            .into_bytes();
+        let idempotency_key = idempotency_key()?;
+        let mut name = String::new();
+        percent_encode(&self.key, &mut name);
+        let url = format!("{}/v1/keys/{name}/signatures", self.server);
+        let started = (self.now)();
+        let mut response = self.call(Method::Post, &url, Some(&body), Some(&idempotency_key))?;
+        loop {
+            if response.status == 200 {
+                let reply = self.expect(&response, 200)?;
+                return self.signature(&reply);
+            }
+            let reply = self.expect(&response, 202)?;
+            let ticket = reply
+                .get("ticket")
+                .and_then(Value::as_str)
+                .filter(|t| {
+                    !t.is_empty()
+                        && t.len() <= 128
+                        && t.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+                .ok_or_else(|| self.unexpected("its ticket"))?;
+            let ticket_url = format!("{}/v1/tickets/{ticket}", self.server);
+            if (self.now)().saturating_sub(started) >= LIMIT_SECS {
+                // What hasn't started is withdrawn; if that fails too, the
+                // server lets the ticket lapse on its own.
+                let _ = self.call(Method::Delete, &ticket_url, None, None);
+                return Err(Error::Provider(format!(
+                    "the signing server at {} didn't finish signing within {} minutes, so \
+                     endorse withdrew the request (ticket {ticket}); try again later, or ask \
+                     whoever runs the server",
+                    self.server,
+                    LIMIT_SECS / 60
+                )));
+            }
+            (self.sleep)(check_back(&reply, &response));
+            response = self.call(Method::Get, &ticket_url, None, None)?;
+        }
+    }
+}
+
+/// A request as the wire carries it, in one item.
+fn item(scheme: Scheme, request: &SignRequest<'_>) -> Result<Value, Error> {
+    let name = SCHEMES
+        .iter()
+        .find(|(_, s)| *s == scheme)
+        .map(|(name, _)| *name)
+        .ok_or_else(|| {
+            Error::Provider(format!(
+                "the signing server can't be asked for {scheme} signatures"
+            ))
+        })?;
+    Ok(match *request {
+        SignRequest::Authenticode {
+            content,
+            attributes,
+        } => json!({
+            "scheme": name,
+            "format": "authenticode",
+            "content": Base64::encode_string(content),
+            "attributes": Base64::encode_string(attributes),
+        }),
+        SignRequest::MinisignHash { hash } => json!({
+            "scheme": name,
+            "format": "minisign-hash",
+            "hash": Base64::encode_string(hash),
+        }),
+        SignRequest::MinisignGlobal {
+            hash,
+            signature,
+            trusted_comment,
+        } => json!({
+            "scheme": name,
+            "format": "minisign-global",
+            "hash": Base64::encode_string(hash),
+            "signature": Base64::encode_string(signature),
+            "trusted_comment": trusted_comment,
+        }),
+    })
+}
+
+/// 16 random bytes in hex, so a request sent again is known as the same.
+fn idempotency_key() -> Result<String, Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| Error::Provider(format!("no random numbers for a request's key: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// How long to wait before checking a ticket again: what the reply says,
+/// else its `Retry-After`, else two seconds, kept within 1 to 30 seconds.
+fn check_back(reply: &Map<String, Value>, response: &Response) -> Duration {
+    let secs = reply
+        .get("check_back")
+        .and_then(Value::as_u64)
+        .or_else(|| seconds(response))
+        .unwrap_or(DEFAULT_WAIT_SECS);
+    Duration::from_secs(secs.clamp(MIN_WAIT_SECS, MAX_WAIT_SECS))
+}
+
+/// A `Retry-After` of whole seconds, kept within 1 to 30.
+fn seconds(response: &Response) -> Option<u64> {
+    let value = response.header("Retry-After")?.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs = value.parse::<u64>().unwrap_or(MAX_WAIT_SECS);
+    Some(secs.clamp(MIN_WAIT_SECS, MAX_WAIT_SECS))
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(headers: &[(&str, &str)]) -> Response {
+        Response {
+            status: 202,
+            headers: headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            body: Zeroizing::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn waits_are_kept_within_bounds() {
+        let none = Map::new();
+        assert_eq!(check_back(&none, &response(&[])), Duration::from_secs(2));
+        assert_eq!(
+            check_back(&none, &response(&[("retry-after", "7")])),
+            Duration::from_secs(7)
+        );
+        let mut reply = Map::new();
+        reply.insert("check_back".into(), 0.into());
+        assert_eq!(
+            check_back(&reply, &response(&[("retry-after", "7")])),
+            Duration::from_secs(1)
+        );
+        reply.insert("check_back".into(), 600.into());
+        assert_eq!(check_back(&reply, &response(&[])), Duration::from_secs(30));
+        assert_eq!(seconds(&response(&[("Retry-After", "soon")])), None);
+        assert_eq!(
+            seconds(&response(&[("Retry-After", "99999999999999999999999")])),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn idempotency_keys_are_32_hex_characters() {
+        let a = idempotency_key().unwrap();
+        let b = idempotency_key().unwrap();
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+}

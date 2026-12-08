@@ -103,14 +103,21 @@ impl Web for ServiceWeb {
             Method::Get => {
                 let mut builder = self.agent.get(url);
                 for (name, value) in &request.headers {
-                    builder = builder.header(*name, value.as_str());
+                    builder = builder.header(name.as_ref(), value.as_str());
+                }
+                builder.call()
+            }
+            Method::Delete => {
+                let mut builder = self.agent.delete(url);
+                for (name, value) in &request.headers {
+                    builder = builder.header(name.as_ref(), value.as_str());
                 }
                 builder.call()
             }
             Method::Post => {
                 let mut builder = self.agent.post(url);
                 for (name, value) in &request.headers {
-                    builder = builder.header(*name, value.as_str());
+                    builder = builder.header(name.as_ref(), value.as_str());
                 }
                 builder.send(&request.body[..])
             }

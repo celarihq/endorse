@@ -847,10 +847,17 @@ fn plan_profiles(
                 .map(read_public_key)
                 .transpose()?,
         };
-        if *format == Format::Minisign && public.is_none() && matches!(r.provider, Provider::Agent)
+        let through = match r.provider {
+            Provider::Agent => Some("the agent"),
+            Provider::Remote { .. } => Some("a signing server"),
+            _ => None,
+        };
+        if *format == Format::Minisign
+            && public.is_none()
+            && let Some(through) = through
         {
             return Err(format!(
-                "profile \"{}\" signs through the agent, so this run never opens the minisign key \
+                "profile \"{}\" signs through {through}, so this run never opens the minisign key \
                  and can't learn its key ID; set `public_key` in the profile to the key's .pub \
                  file, or pass --public-key",
                 r.name
@@ -962,6 +969,14 @@ fn open_minisign_key(
             }
             LoadedKey::File(_) => Err(not_a_minisign_key(key)),
         },
+        Provider::Remote { .. } => {
+            let public = public_file.ok_or("checked: a remote profile names its public key")?;
+            let no_login = || Err("a signing server needs no login code".to_string());
+            let say = |m: &str| eprintln!("{m}");
+            let (key, _) =
+                open_provider(&resolved.provider, &no_login, &Notes::new(&say, verbose))?;
+            Ok((key, public))
+        }
         _ => Err(format!(
             "Minisign signs with a minisign key file for now; profile \"{}\" doesn't use the file \
              provider",

@@ -193,13 +193,16 @@ impl<W: Web> AzureKey<W> {
     fn api(&self, method: Method, url: String, accept: &str, body: Option<Vec<u8>>) -> Request {
         let mut headers = vec![
             (
-                "Authorization",
+                "Authorization".into(),
                 Zeroizing::new(format!("Bearer {}", self.token.as_str())),
             ),
-            ("Accept", Zeroizing::new(accept.to_string())),
+            ("Accept".into(), Zeroizing::new(accept.to_string())),
         ];
         if body.is_some() {
-            headers.push(("Content-Type", Zeroizing::new("application/json".into())));
+            headers.push((
+                "Content-Type".into(),
+                Zeroizing::new("application/json".into()),
+            ));
         }
         Request {
             method,
@@ -405,10 +408,10 @@ fn entra_token(
         url: Zeroizing::new(format!("{authority}/{tenant}/oauth2/v2.0/token")),
         headers: vec![
             (
-                "Content-Type",
+                "Content-Type".into(),
                 Zeroizing::new("application/x-www-form-urlencoded".into()),
             ),
-            ("Accept", Zeroizing::new("application/json".into())),
+            ("Accept".into(), Zeroizing::new("application/json".into())),
         ],
         body: Zeroizing::new(form.as_bytes().to_vec()),
     };

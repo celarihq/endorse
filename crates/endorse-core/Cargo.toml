@@ -16,6 +16,8 @@ pkcs11 = ["dep:cryptoki", "rustcrypto"]
 certum = ["dep:hmac", "dep:serde_json", "dep:sha1", "rustcrypto"]
 # Azure Artifact Signing, over an HTTP client the caller gives.
 azure = ["dep:base64ct", "dep:serde_json", "oidc", "rustcrypto"]
+# Signing through an endorse-server, over an HTTP client the caller gives.
+remote = ["dep:base64ct", "dep:serde_json", "oidc", "rustcrypto"]
 # Checking OpenID Connect ID tokens, and getting GitHub Actions' ID token.
 oidc = ["dep:base64ct", "dep:serde_json", "rustcrypto"]
 # Windows Installer files (MSI, MSP, MST), which are OLE compound files.
