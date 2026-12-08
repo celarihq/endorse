@@ -12,7 +12,7 @@ pub mod redact;
 pub mod session_cache;
 
 pub use open::{
-    LoadedKey, Opened, complete_chain, load_key_file, open_provider, remote_options,
+    LoadedKey, Opened, complete_chain, limited, load_key_file, open_provider, remote_options,
     timestamp_client, unix_now,
 };
 

@@ -23,7 +23,7 @@ pub(crate) type Owner = (String, String);
 /// An item of a ticket, as kept.
 pub(crate) struct Slot {
     pub scheme: Scheme,
-    /// Taken by the key's thread when it starts on the item.
+    /// Taken by the key's worker that starts on the item.
     pub request: Option<OwnedRequest>,
     /// What the audit log says about the item, whatever becomes of it.
     pub record: Map<String, Value>,
@@ -87,7 +87,7 @@ impl Ticket {
     }
 }
 
-/// An item a key's thread is to sign now.
+/// An item a key's worker is to sign now.
 pub(crate) struct Started {
     pub index: usize,
     pub scheme: Scheme,
@@ -241,15 +241,16 @@ impl Tickets {
     }
 
     /// The view of `owner`'s ticket `id`, once it has finished or `wait`
-    /// has passed. `average` gives a key's average time per signature.
-    /// `None` when there's no such ticket of theirs.
+    /// has passed. `pace` gives a key's average time per signature, once
+    /// measured, and how many it signs at once. `None` when there's no such
+    /// ticket of theirs.
     pub fn view(
         &self,
         owner: &Owner,
         id: &str,
         wait: Duration,
         now: &dyn Fn() -> u64,
-        average: &dyn Fn(&str) -> Option<Duration>,
+        pace: &dyn Fn(&str) -> (Option<Duration>, usize),
     ) -> Option<TicketView> {
         let deadline = Instant::now().checked_add(wait);
         let mut state = self.lock(now());
@@ -259,7 +260,7 @@ impl Tickets {
                 d.saturating_duration_since(Instant::now())
             });
             if ticket.finished_at.is_some() || left.is_zero() {
-                return Some(view_of(id, ticket, &state, average));
+                return Some(view_of(id, ticket, &state, pace));
             }
             state = self
                 .changed
@@ -290,7 +291,7 @@ fn view_of(
     id: &str,
     ticket: &Ticket,
     state: &State,
-    average: &dyn Fn(&str) -> Option<Duration>,
+    pace: &dyn Fn(&str) -> (Option<Duration>, usize),
 ) -> TicketView {
     let items: Vec<ItemState> = ticket
         .items
@@ -315,9 +316,12 @@ fn view_of(
             .map(Ticket::unfinished_items)
             .sum();
         let waiting = ahead + ticket.unfinished_items();
-        let secs = match average(&ticket.key) {
-            Some(each) => (each.as_secs_f64() * waiting as f64).ceil() as u64,
-            None => UNMEASURED_SECS.saturating_mul(waiting),
+        // The key's workers sign that many side by side.
+        let (average, workers) = pace(&ticket.key);
+        let workers = workers.max(1) as u64;
+        let secs = match average {
+            Some(each) => (each.as_secs_f64() * waiting as f64 / workers as f64).ceil() as u64,
+            None => UNMEASURED_SECS.saturating_mul(waiting).div_ceil(workers),
         };
         secs.clamp(1, MAX_HINT_SECS)
     });

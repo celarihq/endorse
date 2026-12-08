@@ -96,6 +96,30 @@ fn the_server_table_is_checked() {
 }
 
 #[test]
+fn the_servers_own_limit_is_checked() {
+    assert_eq!(parse(&config_text()).unwrap().concurrent, 16);
+    let with = |n: &str| {
+        changed(
+            "log = \"audit.jsonl\"\n",
+            &format!("log = \"audit.jsonl\"\nconcurrent = {n}\n"),
+        )
+    };
+    for n in [1, 40, 256] {
+        assert_eq!(parse(&with(&n.to_string())).unwrap().concurrent, n);
+    }
+    for n in ["0", "257", "-1"] {
+        refused(
+            &with(n),
+            &format!(
+                "[server]: `concurrent` is {n}; it must be 1 to 256, the signatures in progress \
+                 at once across all keys"
+            ),
+        );
+    }
+    refused(&with("\"4\""), "invalid type");
+}
+
+#[test]
 fn listeners_are_checked() {
     let listen = "[[listen]]\naddress = \"127.0.0.1:8080\"\ntls = \"off\"\n\
                   trusted_proxy = \"10.0.0.1\"\n";
@@ -428,13 +452,21 @@ fn a_cloud_key_may_be_paced_but_not_its_timestamps() {
     };
     assert_eq!(pacing.concurrent, Some(8));
 
-    // As in endorse.toml, only for the providers they pace.
+    // As in endorse.toml, only for the providers they pace; a key file
+    // takes `concurrent` alone.
     refused(
         &changed(
             "description = \"My App\"",
-            "description = \"My App\"\nconcurrent = 2",
+            "description = \"My App\"\nretries = 2",
         ),
-        "profile \"rsa\": `concurrent` is for the certum and azure providers, not file",
+        "profile \"rsa\": `retries` is for the certum and azure providers, not file",
+    );
+    assert!(
+        parse(&changed(
+            "description = \"My App\"",
+            "description = \"My App\"\nconcurrent = 2",
+        ))
+        .is_ok()
     );
     // The timestamp table's are the client's, as the rest of it is.
     refused(

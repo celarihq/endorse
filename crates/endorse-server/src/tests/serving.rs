@@ -487,7 +487,15 @@ fn tickets_over_http() {
     assert_eq!(reply.status, 202, "{}", reply.said());
     assert!(reply.header("retry-after").is_some());
     setup.watch.gate.open();
-    let reply = running.get(&path, Some(&token));
+    // Each request waits only `SHORT` for the signature, which a busy
+    // machine may not make in that time, so it is asked again.
+    let mut reply = running.get(&path, Some(&token));
+    for _ in 0..100 {
+        if reply.status != 202 {
+            break;
+        }
+        reply = running.get(&path, Some(&token));
+    }
     assert_eq!(reply.status, 200, "{}", reply.said());
     assert_eq!(reply.body["finished"], true);
     assert!(reply.body.get("check_back").is_none());

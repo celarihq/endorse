@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use endorse_config::{
     AzureLogin, CodeSource, Pacing, Provider, SessionMode, TimestampSettings, TokenChoice,
@@ -11,7 +12,7 @@ use endorse_core::backend::RustCrypto;
 use endorse_core::certum::{CertumKey, CertumOptions, Otp};
 use endorse_core::file_key::FileKey;
 use endorse_core::minisign;
-use endorse_core::pace::Limits;
+use endorse_core::pace::{Limits, Pacer};
 use endorse_core::pkcs11::{KeySelector, Pkcs11Key, Pkcs11Options, TokenSelector};
 use endorse_core::remote::{RemoteKey, RemoteOptions, TokenSource};
 use endorse_core::timestamp::Rfc3161;
@@ -123,9 +124,13 @@ pub fn open_provider(
             key,
             cert,
             password,
+            concurrent,
         } => Ok((
-            load_key_file(key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))?
-                .into_key_source(),
+            limited(
+                load_key_file(key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))?
+                    .into_key_source(),
+                *concurrent,
+            ),
             None,
         )),
         Provider::Pkcs11 {
@@ -376,6 +381,7 @@ pub fn remote_options(provider: &Provider) -> Result<RemoteOptions, String> {
         token,
         headers: headers.clone(),
         log_keys: log_keys.clone(),
+        gather_wait: endorse_core::remote::GATHER_WAIT,
     })
 }
 
@@ -384,6 +390,66 @@ pub fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// `key`, kept to at most `concurrent` signatures in progress at once when
+/// a key file's profile sets it; as it is when it doesn't.
+pub fn limited(key: Box<dyn KeySource>, concurrent: Option<u32>) -> Box<dyn KeySource> {
+    match concurrent {
+        Some(n) => Box::new(Limited {
+            inner: key,
+            pacer: Pacer::new(Limits {
+                concurrent: n as usize,
+                attempts: 1,
+                backoff: Duration::ZERO,
+                max_wait: Duration::ZERO,
+            }),
+        }),
+        None => key,
+    }
+}
+
+/// A key whose signatures wait for one of the pacer's places; everything
+/// else is the key's own.
+struct Limited {
+    inner: Box<dyn KeySource>,
+    pacer: Pacer,
+}
+
+impl KeySource for Limited {
+    fn public_key(&self) -> &[u8] {
+        self.inner.public_key()
+    }
+
+    fn key_algorithm(&self) -> endorse_core::KeyAlgorithm {
+        self.inner.key_algorithm()
+    }
+
+    fn certificates(&self) -> &[x509_cert::Certificate] {
+        self.inner.certificates()
+    }
+
+    fn sign(
+        &self,
+        scheme: endorse_core::Scheme,
+        message: &[u8],
+    ) -> Result<Vec<u8>, endorse_core::Error> {
+        let _place = self.pacer.enter();
+        self.inner.sign(scheme, message)
+    }
+
+    fn sign_request(
+        &self,
+        scheme: endorse_core::Scheme,
+        request: &endorse_core::request::Request<'_>,
+    ) -> Result<Vec<u8>, endorse_core::Error> {
+        let _place = self.pacer.enter();
+        self.inner.sign_request(scheme, request)
+    }
+
+    fn log_checkpoint(&self) -> Option<String> {
+        self.inner.log_checkpoint()
+    }
 }
 
 /// A provider's own `defaults`, with what the profile's pacing settings
@@ -534,6 +600,93 @@ mod tests {
         // Azure allows four, unless the profile caps it.
         assert!(two_at_once(limits_of(AZURE)));
         assert!(!two_at_once(limits_of(&format!("{AZURE}concurrent = 1\n"))));
+    }
+
+    /// A key that counts the signatures in progress, keeps the most seen,
+    /// and holds each until another arrives.
+    struct Busy {
+        inside: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        pairs: std::sync::Barrier,
+    }
+
+    impl KeySource for Busy {
+        fn public_key(&self) -> &[u8] {
+            b"public"
+        }
+        fn key_algorithm(&self) -> endorse_core::KeyAlgorithm {
+            endorse_core::KeyAlgorithm::Ed25519
+        }
+        fn certificates(&self) -> &[x509_cert::Certificate] {
+            &[]
+        }
+        fn sign(&self, _: endorse_core::Scheme, _: &[u8]) -> Result<Vec<u8>, endorse_core::Error> {
+            use std::sync::atomic::Ordering;
+            let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            // Two get in together, or this waits for ever.
+            self.pairs.wait();
+            std::thread::sleep(Duration::from_millis(5));
+            self.inside.fetch_sub(1, Ordering::SeqCst);
+            Ok(vec![1])
+        }
+        fn log_checkpoint(&self) -> Option<String> {
+            Some("checkpoint".into())
+        }
+    }
+
+    #[test]
+    fn a_key_files_concurrent_caps_its_signatures() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let busy = Arc::new(Busy {
+            inside: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+            pairs: std::sync::Barrier::new(2),
+        });
+        struct Shared(Arc<Busy>);
+        impl KeySource for Shared {
+            fn public_key(&self) -> &[u8] {
+                self.0.public_key()
+            }
+            fn key_algorithm(&self) -> endorse_core::KeyAlgorithm {
+                self.0.key_algorithm()
+            }
+            fn certificates(&self) -> &[x509_cert::Certificate] {
+                self.0.certificates()
+            }
+            fn sign(
+                &self,
+                scheme: endorse_core::Scheme,
+                message: &[u8],
+            ) -> Result<Vec<u8>, endorse_core::Error> {
+                self.0.sign(scheme, message)
+            }
+            fn log_checkpoint(&self) -> Option<String> {
+                self.0.log_checkpoint()
+            }
+        }
+        let key = limited(Box::new(Shared(busy.clone())), Some(2));
+        assert_eq!(key.public_key(), b"public");
+        assert_eq!(key.log_checkpoint().as_deref(), Some("checkpoint"));
+        let request = endorse_core::request::Request::MinisignHash { hash: &[0; 64] };
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    key.sign_request(endorse_core::Scheme::Ed25519, &request)
+                        .unwrap();
+                    key.sign(endorse_core::Scheme::Ed25519, b"m").unwrap();
+                });
+            }
+        });
+        // The barrier lets none through alone, so two were in at once, and
+        // the limit kept a third out.
+        assert_eq!(busy.most.load(Ordering::SeqCst), 2);
+
+        // Without the setting, the key is as it was.
+        let plain = limited(Box::new(Shared(busy)), None);
+        assert_eq!(plain.log_checkpoint().as_deref(), Some("checkpoint"));
     }
 
     #[test]

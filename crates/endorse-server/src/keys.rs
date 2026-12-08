@@ -1,26 +1,35 @@
-//! The keys: one thread for each, which opens it, keeps it, and signs the
-//! items of each ticket sent to it in turn. The key never leaves its
-//! thread, so its signatures are made one at a time.
+//! The keys: each is opened once and shared by a pool of worker threads,
+//! as many as the signatures it may have in progress at once. Submitting a
+//! ticket queues one job for each of its items on its key, first come first
+//! served, so several workers may sign items of one ticket side by side. A
+//! worker takes a job, then one of the server's places (`[server]
+//! concurrent`, across all keys), then the ticket's next waiting item; it
+//! signs it, writes its line to the audit log, and only then releases it.
+//!
+//! When a key's login has ended, the first worker to need it opens it again
+//! while the others wait for it, so one key never logs in twice at once.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use endorse_config::{Environment, Format};
+use endorse_config::{Environment, Format, Provider};
+use endorse_core::pace::{Limits, Pacer};
 use endorse_core::{DigestAlgorithm, KeySource, minisign};
-use endorse_keys::{Notes, Opened, open_provider, redact};
+use endorse_keys::{Notes, open_provider, redact};
 use serde_json::Value;
 use x509_cert::der::Encode;
 
 use crate::audit::{Log, hex};
 use crate::config::Settings;
-use crate::tickets::{SlotState, Tickets};
+use crate::tickets::{SlotState, Started, Tickets};
 use crate::{Error, Hooks, KeyInfo, Receipt};
 
 /// How many of a key's latest signatures its average is taken over.
 const MEASURED: usize = 8;
+/// The most workers a key file gets when its profile doesn't say.
+const MAX_FILE_WORKERS: usize = 64;
 
 /// What a request to a key is checked against, from when it was opened.
 #[derive(Clone)]
@@ -56,37 +65,106 @@ impl Stats {
     }
 }
 
-/// A running key thread.
+/// A key's jobs: a ticket ID for each item to sign, first come first
+/// served.
+#[derive(Default)]
+struct Queue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    jobs: VecDeque<String>,
+    /// Set when the server stops: the workers take nothing more.
+    closed: bool,
+}
+
+impl Queue {
+    /// Queues `count` jobs for ticket `id`; `false` once closed.
+    fn push(&self, id: &str, count: usize) -> bool {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return false;
+        }
+        state
+            .jobs
+            .extend(std::iter::repeat_n(id.to_string(), count));
+        drop(state);
+        self.ready.notify_all();
+        true
+    }
+
+    /// The next job, once there is one; `None` once closed.
+    fn pop(&self) -> Option<String> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(id) = state.jobs.pop_front() {
+                return Some(id);
+            }
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+        self.ready.notify_all();
+    }
+}
+
+/// A key's pool of workers.
 pub(crate) struct Handle {
     pub facts: Arc<Mutex<Facts>>,
     pub stats: Arc<Mutex<Stats>>,
-    /// Ticket IDs, first come first served. Dropped to stop the thread.
-    jobs: Option<Sender<String>>,
-    thread: Option<JoinHandle<()>>,
+    /// The signatures it may have in progress at once.
+    pub workers: usize,
+    queue: Arc<Queue>,
+    threads: Vec<JoinHandle<()>>,
 }
 
-/// What a key thread shares with the server.
+/// The opened key, as its workers share it.
+struct Shared {
+    /// `None` once its login has ended, or opening it again failed.
+    key: Option<Arc<dyn KeySource>>,
+    expires_at: Option<u64>,
+    /// The ticket whose item last failed to open the key, and why. The
+    /// ticket's other items fail with it rather than try again: opening a
+    /// key can be a login that spends a one-time code.
+    failed: Option<(String, String)>,
+}
+
+/// What a key's workers share with each other and with the server.
 struct Context {
     name: String,
     settings: Arc<Settings>,
     tickets: Arc<Tickets>,
     log: Arc<Log>,
+    facts: Arc<Mutex<Facts>>,
     stats: Arc<Mutex<Stats>>,
+    /// Held while the key is opened again, so its workers wait for that.
+    shared: Mutex<Shared>,
+    queue: Arc<Queue>,
+    /// The server's places, shared by every key.
+    places: Pacer,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
     notes: Arc<dyn Fn(&str) + Send + Sync>,
     hooks: Hooks,
 }
 
-/// The key threads, by key name. Dropping it stops them and waits.
+/// The keys' pools, by key name. Dropping it stops them and waits.
 pub(crate) struct Keys {
     handles: BTreeMap<String, Handle>,
+    closed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Keys {
-    /// Starts a thread for each key some `[[allow]]` names, one after
-    /// another: each opens its key before the next starts. Opening a
-    /// PKCS#11 key sets environment variables, which is only safe while no
-    /// other thread is busy.
+    /// Opens each key some `[[allow]]` names and starts its workers, one
+    /// key after another: each key is opened before the next key's workers
+    /// start. Opening a PKCS#11 key sets environment variables, which is
+    /// only safe while no other thread is busy.
     pub fn start(
         settings: &Arc<Settings>,
         tickets: &Arc<Tickets>,
@@ -96,50 +174,66 @@ impl Keys {
     ) -> Result<Self, Error> {
         let mut keys = Self {
             handles: BTreeMap::new(),
+            closed: hooks.closed.clone(),
         };
+        let places = Pacer::new(Limits {
+            concurrent: settings.concurrent,
+            attempts: 1,
+            backoff: Duration::ZERO,
+            max_wait: Duration::ZERO,
+        });
         for name in &settings.granted_keys {
+            let cant_open = |reason: String| {
+                Error(format!(
+                    "{}: can't open the key of profile \"{name}\": {reason}",
+                    settings.path.display()
+                ))
+            };
+            let opened = open_key(name, settings, hooks, &deps.notes).map_err(cant_open)?;
+            (deps.notes)(&format!("opened the key of profile \"{name}\""));
+            let facts = Arc::new(Mutex::new(opened.facts));
             let stats = Arc::new(Mutex::new(Stats::default()));
-            let context = Context {
+            let queue = Arc::new(Queue::default());
+            let context = Arc::new(Context {
                 name: name.clone(),
                 settings: settings.clone(),
                 tickets: tickets.clone(),
                 log: log.clone(),
+                facts: facts.clone(),
                 stats: stats.clone(),
+                shared: Mutex::new(Shared {
+                    key: Some(Arc::from(opened.key)),
+                    expires_at: opened.expires_at,
+                    failed: None,
+                }),
+                queue: queue.clone(),
+                places: places.clone(),
                 now: deps.now.clone(),
                 notes: deps.notes.clone(),
                 hooks: hooks.clone(),
+            });
+            let mut handle = Handle {
+                facts,
+                stats,
+                workers: opened.workers,
+                queue,
+                threads: Vec::with_capacity(opened.workers),
             };
-            let (ready, opened) = mpsc::sync_channel(1);
-            let (jobs, queue) = mpsc::channel();
-            let thread = std::thread::Builder::new()
-                .name(format!("key {name}"))
-                .spawn(move || serve(context, ready, queue))
-                .map_err(|e| Error(format!("starting a thread for key \"{name}\": {e}")))?;
-            match opened.recv() {
-                Ok(Ok(facts)) => {
-                    (deps.notes)(&format!("opened the key of profile \"{name}\""));
-                    keys.handles.insert(
-                        name.clone(),
-                        Handle {
-                            facts,
-                            stats,
-                            jobs: Some(jobs),
-                            thread: Some(thread),
-                        },
-                    );
-                }
-                result => {
-                    let _ = thread.join();
-                    let reason = match result {
-                        Ok(Err(e)) => e,
-                        _ => "its thread stopped".into(),
-                    };
-                    return Err(Error(format!(
-                        "{}: can't open the key of profile \"{name}\": {reason}",
-                        settings.path.display()
-                    )));
+            for i in 0..opened.workers {
+                let context = context.clone();
+                let spawned = std::thread::Builder::new()
+                    .name(format!("key {name} {}", i + 1))
+                    .spawn(move || work(&context));
+                match spawned {
+                    Ok(thread) => handle.threads.push(thread),
+                    Err(e) => {
+                        // The handle stops the workers already started.
+                        keys.handles.insert(name.clone(), handle);
+                        return Err(Error(format!("starting a thread for key \"{name}\": {e}")));
+                    }
                 }
             }
+            keys.handles.insert(name.clone(), handle);
         }
         Ok(keys)
     }
@@ -152,23 +246,27 @@ impl Keys {
         self.handles.iter()
     }
 
-    /// Queues ticket `id` on key `name`; `false` if its thread has stopped.
-    pub fn send(&self, name: &str, id: &str) -> bool {
+    /// Queues a job for each of the `items` of ticket `id` on key `name`;
+    /// `false` if its workers have stopped.
+    pub fn send(&self, name: &str, id: &str, items: usize) -> bool {
         self.handles
             .get(name)
-            .and_then(|h| h.jobs.as_ref())
-            .is_some_and(|jobs| jobs.send(id.to_string()).is_ok())
+            .is_some_and(|h| h.queue.push(id, items))
     }
 }
 
 impl Drop for Keys {
     fn drop(&mut self) {
-        // Every queue is closed first, so the threads stop side by side.
-        for handle in self.handles.values_mut() {
-            handle.jobs = None;
+        // Every queue is closed first, so the pools stop side by side, each
+        // worker once the item in hand is finished.
+        for handle in self.handles.values() {
+            handle.queue.close();
+        }
+        if let Some(closed) = &self.closed {
+            closed();
         }
         for handle in self.handles.values_mut() {
-            if let Some(thread) = handle.thread.take() {
+            for thread in handle.threads.drain(..) {
                 let _ = thread.join();
             }
         }
@@ -179,92 +277,122 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A key thread: opens the key, says so on `ready`, then signs the tickets
-/// queued on `jobs` until the queue closes.
-fn serve(
-    context: Context,
-    ready: mpsc::SyncSender<Result<Arc<Mutex<Facts>>, String>>,
-    jobs: Receiver<String>,
-) {
-    let (mut key, mut expires_at, facts) = match open(&context) {
-        Ok(((key, expires_at), facts)) => (Some(key), expires_at, Arc::new(Mutex::new(facts))),
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
-    if ready.send(Ok(facts.clone())).is_err() {
-        return;
-    }
+/// A worker: takes the key's jobs until its queue closes. Each job is one
+/// item; one whose ticket has nothing left waiting (withdrawn, or failed
+/// with the others) is skipped.
+fn work(context: &Context) {
     let now = || (context.now)();
-    for id in jobs {
-        if expires_at.is_some_and(|t| now() >= t) {
-            // The login has ended: the next job opens the key again.
-            key = None;
-        }
-        if key.is_none() {
-            match open(&context) {
-                Ok(((opened, ends), new_facts)) => {
-                    *lock(&facts) = new_facts;
-                    key = Some(opened);
-                    expires_at = ends;
-                }
-                Err(e) => {
-                    // This job fails; the next one tries again.
-                    let message = format!("the key couldn't be opened again: {e}");
-                    for ended in context.tickets.fail_waiting(&id, &message, now()) {
-                        write_ended(&context, ended.record, Err(&message));
-                    }
-                    continue;
+    while let Some(id) = context.queue.pop() {
+        // Asked for with the job in hand, so a worker with nothing to do
+        // never keeps a place from another key's.
+        let _place = context.places.enter();
+        let Some(started) = context.tickets.start_next(&id, now()) else {
+            continue;
+        };
+        match key_for(context, &id) {
+            Ok(key) => sign_item(context, key.as_ref(), &id, started),
+            Err(message) => {
+                // This item fails, and so does the rest of its ticket; the
+                // next ticket's item tries again.
+                write_ended(context, started.record, Err(&message));
+                context.tickets.finish(
+                    &id,
+                    started.index,
+                    SlotState::Failed(message.clone()),
+                    now(),
+                );
+                for ended in context.tickets.fail_waiting(&id, &message, now()) {
+                    write_ended(context, ended.record, Err(&message));
                 }
             }
-        }
-        if let Some(key) = key.as_deref() {
-            sign_ticket(&context, key, &id);
         }
     }
 }
 
-/// Signs the waiting items of ticket `id`, one after another.
-fn sign_ticket(context: &Context, key: &dyn KeySource, id: &str) {
-    let now = || (context.now)();
-    while let Some(started) = context.tickets.start_next(id, now()) {
-        let began = Instant::now();
-        let result = key.sign_request(started.scheme, &started.request.as_request());
-        let mut took = began.elapsed();
-        if let Some(measure) = &context.hooks.measure {
-            took = measure(took);
-        }
-        // Logged before the caller can see it, so whatever a caller has
-        // been given is in the log; a signature that can't be logged is
-        // never given.
-        let outcome = match result {
-            Ok(signature) => {
-                lock(&context.stats).record(took);
-                if let Some(receipt) = write_ended(context, started.record, Ok(&signature)) {
-                    SlotState::Done(signature, receipt)
-                } else {
-                    (context.notes)(&format!(
-                        "key \"{}\": a signature for ticket {id}, item {}, was made but \
-                         couldn't be recorded in the audit log, so it wasn't released",
-                        context.name,
-                        started.index + 1
-                    ));
-                    SlotState::Failed(
-                        "the signature couldn't be recorded in the audit log, so it isn't \
-                         released"
-                            .into(),
-                    )
-                }
-            }
-            Err(e) => {
-                let message = e.to_string();
-                write_ended(context, started.record, Err(&message));
-                SlotState::Failed(message)
-            }
-        };
-        context.tickets.finish(id, started.index, outcome, now());
+/// The key, opened again first if its login has ended. The lock is held
+/// while it opens, so the other workers wait for it rather than log in too.
+fn key_for(context: &Context, id: &str) -> Result<Arc<dyn KeySource>, String> {
+    let mut shared = lock(&context.shared);
+    if shared.expires_at.is_some_and(|t| (context.now)() >= t) {
+        shared.key = None;
+        shared.expires_at = None;
     }
+    if let Some(key) = &shared.key {
+        return Ok(key.clone());
+    }
+    if let Some((ticket, message)) = &shared.failed
+        && ticket == id
+    {
+        return Err(message.clone());
+    }
+    match open_key(
+        &context.name,
+        &context.settings,
+        &context.hooks,
+        &context.notes,
+    ) {
+        Ok(opened) => {
+            *lock(&context.facts) = opened.facts;
+            let key: Arc<dyn KeySource> = Arc::from(opened.key);
+            shared.key = Some(key.clone());
+            shared.expires_at = opened.expires_at;
+            shared.failed = None;
+            Ok(key)
+        }
+        Err(e) => {
+            let message = format!("the key couldn't be opened again: {e}");
+            shared.failed = Some((id.to_string(), message.clone()));
+            Err(message)
+        }
+    }
+}
+
+/// Signs item `started` of ticket `id`, writes its line, and finishes it.
+fn sign_item(context: &Context, key: &dyn KeySource, id: &str, started: Started) {
+    let now = || (context.now)();
+    let began = Instant::now();
+    // A key source that panics fails its item and the worker lives on: a
+    // lost worker would leave the item being signed for ever, and the pool
+    // one short.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        key.sign_request(started.scheme, &started.request.as_request())
+    }))
+    .unwrap_or_else(|_| {
+        Err(endorse_core::Error::Provider(
+            "the key's code stopped unexpectedly while signing".into(),
+        ))
+    });
+    let mut took = began.elapsed();
+    if let Some(measure) = &context.hooks.measure {
+        took = measure(took);
+    }
+    // Logged before the caller can see it, so whatever a caller has been
+    // given is in the log; a signature that can't be logged is never given.
+    let outcome = match result {
+        Ok(signature) => {
+            lock(&context.stats).record(took);
+            if let Some(receipt) = write_ended(context, started.record, Ok(&signature)) {
+                SlotState::Done(signature, receipt)
+            } else {
+                (context.notes)(&format!(
+                    "key \"{}\": a signature for ticket {id}, item {}, was made but couldn't be \
+                     recorded in the audit log, so it wasn't released",
+                    context.name,
+                    started.index + 1
+                ));
+                SlotState::Failed(
+                    "the signature couldn't be recorded in the audit log, so it isn't released"
+                        .into(),
+                )
+            }
+        }
+        Err(e) => {
+            let message = e.to_string();
+            write_ended(context, started.record, Err(&message));
+            SlotState::Failed(message)
+        }
+    };
+    context.tickets.finish(id, started.index, outcome, now());
 }
 
 /// Writes the log line for an item that was signed or failed, and gives
@@ -289,13 +417,26 @@ fn write_ended(
     context.log.write(record, &*context.notes)
 }
 
-/// Opens the key of profile `context.name`, prompting for nothing and
-/// reading inputs from the process's environment, each value recorded so
-/// that no message shows it.
-fn open(context: &Context) -> Result<(Opened, Facts), String> {
-    let name = context.name.as_str();
-    let profile = context
-        .settings
+/// A key just opened.
+struct Opening {
+    key: Box<dyn KeySource>,
+    /// When its login ends, in seconds since 1970.
+    expires_at: Option<u64>,
+    facts: Facts,
+    /// The signatures it may have in progress at once.
+    workers: usize,
+}
+
+/// Opens the key of profile `name`, prompting for nothing and reading
+/// inputs from the process's environment, each value recorded so that no
+/// message shows it.
+fn open_key(
+    name: &str,
+    settings: &Settings,
+    hooks: &Hooks,
+    notes: &Arc<dyn Fn(&str) + Send + Sync>,
+) -> Result<Opening, String> {
+    let profile = settings
         .profiles
         .profile(Some(name))
         .map_err(|e| e.to_string())?;
@@ -308,14 +449,13 @@ fn open(context: &Context) -> Result<(Opened, Facts), String> {
     };
     let resolved = profile.resolve_key(&env).map_err(|e| e.to_string())?;
     let login_code = || profile.login_code(&env).map_err(|e| e.to_string());
-    let notes = &context.notes;
     let say = |message: &str| notes(&format!("key \"{name}\": {message}"));
     let (key, mut expires_at) =
         open_provider(&resolved.provider, &login_code, &Notes::new(&say, false))?;
-    if let Some(opened) = &context.hooks.opened {
+    if let Some(opened) = &hooks.opened {
         expires_at = opened(expires_at)?;
     }
-    let key = match &context.hooks.wrap {
+    let key = match &hooks.wrap {
         Some(wrap) => wrap(key),
         None => key,
     };
@@ -350,7 +490,37 @@ fn open(context: &Context) -> Result<(Opened, Facts), String> {
         url: resolved.url.clone(),
         serial,
     };
-    Ok(((key, expires_at), facts))
+    Ok(Opening {
+        key,
+        expires_at,
+        facts,
+        workers: workers_for(&resolved.provider, cpus()),
+    })
+}
+
+/// The machine's processors, as far as it says.
+fn cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// How many signatures a key may have in progress at once: a cloud key's
+/// `concurrent`, or its provider's own limit; a key file's `concurrent`,
+/// or one for each of the machine's `cpus`, up to 64; a token, one.
+pub(crate) fn workers_for(provider: &Provider, cpus: usize) -> usize {
+    let set = |concurrent: Option<u32>| concurrent.map(|n| n as usize);
+    match provider {
+        Provider::Certum { pacing, .. } => {
+            set(pacing.concurrent).unwrap_or(endorse_core::certum::LIMITS.concurrent)
+        }
+        Provider::Azure { pacing, .. } => {
+            set(pacing.concurrent).unwrap_or(endorse_core::azure::LIMITS.concurrent)
+        }
+        Provider::File { concurrent, .. } => {
+            set(*concurrent).unwrap_or_else(|| cpus.min(MAX_FILE_WORKERS))
+        }
+        Provider::Pkcs11 { .. } | Provider::Agent | Provider::Remote { .. } => 1,
+    }
+    .max(1)
 }
 
 /// The format a request is for.

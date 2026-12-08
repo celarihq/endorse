@@ -936,6 +936,9 @@ pub enum Provider {
         key: PathBuf,
         cert: Option<PathBuf>,
         password: Option<Zeroizing<String>>,
+        /// Signatures in progress at once with the key; `None` sets no
+        /// limit of its own.
+        concurrent: Option<u32>,
     },
     /// A key on a PKCS#11 token.
     Pkcs11 {
@@ -1763,6 +1766,12 @@ impl<'a> Profile<'a> {
                 )));
             }
         }
+        if provider == "pkcs11" && m.concurrent.is_some() {
+            return Err(self.error(
+                "`concurrent` is for the certum, azure and file providers, not pkcs11: a token \
+                 signs one at a time, so leave it out",
+            ));
+        }
         // Settings that belong to other providers.
         let specific: &[(&str, bool, &[&str])] = &[
             ("key", m.key.is_some(), &["file", "pkcs11"]),
@@ -1795,7 +1804,11 @@ impl<'a> Profile<'a> {
             ("auth", m.auth.is_some(), &["azure"]),
             ("server", m.server.is_some(), &["remote"]),
             ("log_key", m.log_key.is_some(), &["remote"]),
-            ("concurrent", m.concurrent.is_some(), &["certum", "azure"]),
+            (
+                "concurrent",
+                m.concurrent.is_some(),
+                &["certum", "azure", "file"],
+            ),
             ("retries", m.retries.is_some(), &["certum", "azure"]),
             ("retry_wait", m.retry_wait.is_some(), &["certum", "azure"]),
             ("max_wait", m.max_wait.is_some(), &["certum", "azure"]),
@@ -2020,6 +2033,7 @@ impl<'a> Profile<'a> {
                     .as_deref()
                     .map(|v| values.expand("password", v))
                     .transpose()?,
+                concurrent: m.concurrent,
             },
             "pkcs11" => {
                 let module = m

@@ -3,10 +3,14 @@
 //!
 //! 1. `GET /v1/keys` lists the keys the caller may use; the named one's
 //!    type, public key and certificates are kept.
-//! 2. Each signature is a `POST /v1/keys/{name}/signatures` with one item:
-//!    the request itself ([`crate::request::Request`]), which the server
+//! 2. Signatures go in a `POST /v1/keys/{name}/signatures`, each item the
+//!    request itself ([`crate::request::Request`]), which the server
 //!    rebuilds and compares before it signs, never bare bytes. The server
-//!    answers with the signature, or with a ticket to check back on.
+//!    answers with the signatures, or with a ticket to check back on.
+//!    Signatures asked for together, from several threads, go as one list
+//!    of up to 64: the first waits a moment ([`GATHER_WAIT`]) for the
+//!    others, sends them, and hands each caller its own result, checked by
+//!    itself. Those asked for while a list is in flight form the next.
 //!
 //! Before a signature is used, the proof that comes with it is checked: the
 //! server's audit log line for it, the line's place in the log's Merkle
@@ -26,8 +30,9 @@
 //! to the server, or for GitHub's token to the runner's ID token URL.
 
 use std::borrow::Cow;
-use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use base64ct::{Base64, Encoding};
 use der::Decode;
@@ -42,6 +47,11 @@ use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 
 /// How long one signature may take, ticket and all, before it is withdrawn.
 const LIMIT_SECS: u64 = 30 * 60;
+/// How long the first of the signatures asked for together waits for the
+/// others before they go as one list.
+pub const GATHER_WAIT: Duration = Duration::from_millis(5);
+/// The most items the server takes in one request.
+const MAX_ITEMS: usize = 64;
 /// GitHub's ID tokens last minutes; one older than this is fetched again.
 const TOKEN_AGE_SECS: u64 = 60;
 /// Tries again after `503 Service Unavailable`, with the same request.
@@ -97,6 +107,9 @@ pub struct RemoteOptions {
     /// profile pins none. With them, every signature must come with a proof
     /// that it is in the log, under a checkpoint signed by every one.
     pub log_keys: Vec<Verifier>,
+    /// How long the first of the signatures asked for together waits for
+    /// the others; [`GATHER_WAIT`] unless a test needs longer.
+    pub gather_wait: Duration,
 }
 
 /// Where the bearer token comes from.
@@ -143,6 +156,11 @@ pub struct RemoteKey<W> {
     /// The checkpoint, with its size, of the largest log a signature was
     /// proved to be in.
     checkpoint: Mutex<Option<(u64, String)>>,
+    gather_wait: Duration,
+    /// The signatures asked for and not yet sent.
+    gathering: Mutex<Gathering>,
+    /// What the gatherer's moment is waited on; nothing cuts it short.
+    moment: Condvar,
 }
 
 impl<W: Web> RemoteKey<W> {
@@ -167,6 +185,9 @@ impl<W: Web> RemoteKey<W> {
             chain: Vec::new(),
             log_keys: options.log_keys.clone(),
             checkpoint: Mutex::new(None),
+            gather_wait: options.gather_wait,
+            gathering: Mutex::new(Gathering::default()),
+            moment: Condvar::new(),
         };
         key.find_key()?;
         Ok(key)
@@ -463,17 +484,25 @@ impl<W: Web> Client<W> {
 }
 
 impl<W: Web> RemoteKey<W> {
-    /// The signature in a finished ticket's one item.
-    fn signature(&self, reply: &Map<String, Value>) -> Result<Vec<u8>, Error> {
+    /// Each item's signature in a finished ticket of `sent` items, in
+    /// order; an error for all of them when the ticket holds another
+    /// number of items.
+    fn signatures(
+        &self,
+        reply: &Map<String, Value>,
+        sent: usize,
+    ) -> Result<Vec<Result<Vec<u8>, Error>>, Error> {
+        match reply.get("items").and_then(Value::as_array) {
+            Some(items) if items.len() == sent => {
+                Ok(items.iter().map(|item| self.signature(item)).collect())
+            }
+            _ => Err(self.client.unexpected("its finished ticket")),
+        }
+    }
+
+    /// The signature in one item of a finished ticket.
+    fn signature(&self, item: &Value) -> Result<Vec<u8>, Error> {
         let client = &self.client;
-        let item = match reply
-            .get("items")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-        {
-            Some([item]) => item,
-            _ => return Err(client.unexpected("its finished ticket")),
-        };
         match item.get("state").and_then(Value::as_str) {
             Some("done") => {
                 let signature = item
@@ -620,9 +649,171 @@ impl<W: Web> KeySource for RemoteKey<W> {
         if !scheme.fits(self.algorithm) {
             return Err(scheme.unfit(self.algorithm));
         }
-        let body = json!({ "items": [item(scheme, request)?] })
-            .to_string()
-            .into_bytes();
+        let call = Arc::new(Call {
+            item: item(scheme, request)?,
+            state: Mutex::new(CallState::Waiting),
+            changed: Condvar::new(),
+        });
+        let lead = {
+            let mut gathering = lock(&self.gathering);
+            gathering.waiting.push_back(call.clone());
+            !std::mem::replace(&mut gathering.gatherer, true)
+        };
+        if lead {
+            self.gather(true);
+        }
+        loop {
+            let mut state = lock(&call.state);
+            while matches!(*state, CallState::Waiting) {
+                state = call.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            match std::mem::replace(&mut *state, CallState::Waiting) {
+                CallState::Done(result) => return result,
+                // More than a list was waiting, and this call heads the
+                // rest: it sends them now.
+                CallState::Lead | CallState::Waiting => {
+                    drop(state);
+                    self.gather(false);
+                }
+            }
+        }
+    }
+
+    fn log_checkpoint(&self) -> Option<String> {
+        let held = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        held.as_ref().map(|(_, note)| note.clone())
+    }
+}
+
+/// One caller's item, waiting to be sent in a list, and then its result.
+struct Call {
+    item: Value,
+    state: Mutex<CallState>,
+    changed: Condvar,
+}
+
+enum CallState {
+    Waiting,
+    /// This caller is to send the next list, without waiting.
+    Lead,
+    Done(Result<Vec<u8>, Error>),
+}
+
+impl Call {
+    fn finish(&self, result: Result<Vec<u8>, Error>) {
+        *lock(&self.state) = CallState::Done(result);
+        self.changed.notify_all();
+    }
+}
+
+/// The calls waiting to be sent, and whether one of them is gathering
+/// the next list.
+#[derive(Default)]
+struct Gathering {
+    waiting: VecDeque<Arc<Call>>,
+    gatherer: bool,
+}
+
+/// The calls of a list in flight. Should the caller sending it panic,
+/// each call not yet given its result gets an error rather than waiting
+/// for ever.
+struct InFlight(Vec<Arc<Call>>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        for call in &self.0 {
+            let mut state = lock(&call.state);
+            if !matches!(*state, CallState::Done(_)) {
+                *state = CallState::Done(Err(Error::Provider(
+                    "endorse stopped while it was sending this signature's request to the \
+                     signing server"
+                        .into(),
+                )));
+                drop(state);
+                call.changed.notify_all();
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `error` again, for another caller of the same list.
+fn copy_error(error: &Error) -> Error {
+    match error {
+        Error::Io { .. } => Error::Provider(error.to_string()),
+        Error::Pe(m) => Error::Pe(m.clone()),
+        Error::Msi(m) => Error::Msi(m.clone()),
+        Error::Unsupported(m) => Error::Unsupported(m.clone()),
+        Error::Key(m) => Error::Key(m.clone()),
+        Error::DigestLength { expected, actual } => Error::DigestLength {
+            expected: *expected,
+            actual: *actual,
+        },
+        Error::Provider(m) => Error::Provider(m.clone()),
+        Error::BadSignature(m) => Error::BadSignature(m.clone()),
+        Error::Encoding(m) => Error::Encoding(m.clone()),
+        Error::Malformed(m) => Error::Malformed(m.clone()),
+        Error::Timestamp(m) => Error::Timestamp(m.clone()),
+        Error::Token(m) => Error::Token(m.clone()),
+    }
+}
+
+impl<W: Web> RemoteKey<W> {
+    /// Gathers the calls waiting, up to [`MAX_ITEMS`] in the order they
+    /// came, after a moment's wait for more when `wait`; sends them as one
+    /// list and gives each call its own result. Calls that arrive while the
+    /// list is in flight form the next one.
+    fn gather(&self, wait: bool) {
+        let mut gathering = lock(&self.gathering);
+        if wait {
+            // A real wait, not the injected sleep: it is too short to count
+            // as one of the waits a ticket makes.
+            let deadline = Instant::now() + self.gather_wait;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                gathering = self
+                    .moment
+                    .wait_timeout(gathering, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        let count = gathering.waiting.len().min(MAX_ITEMS);
+        let list = InFlight(gathering.waiting.drain(..count).collect());
+        match gathering.waiting.front() {
+            // The rest go next, at once; they have waited already.
+            Some(next) => {
+                *lock(&next.state) = CallState::Lead;
+                next.changed.notify_all();
+            }
+            None => gathering.gatherer = false,
+        }
+        drop(gathering);
+        let items: Vec<&Value> = list.0.iter().map(|call| &call.item).collect();
+        match self.send_list(&items) {
+            Ok(results) => {
+                for (call, result) in list.0.iter().zip(results) {
+                    call.finish(result);
+                }
+            }
+            Err(error) => {
+                for call in &list.0 {
+                    call.finish(Err(copy_error(&error)));
+                }
+            }
+        }
+    }
+
+    /// Sends `items` as one request and follows its ticket until it
+    /// finishes: each item's result, or the error that ended the request.
+    fn send_list(&self, items: &[&Value]) -> Result<Vec<Result<Vec<u8>, Error>>, Error> {
+        let body = json!({ "items": items }).to_string().into_bytes();
         let idempotency_key = idempotency_key()?;
         let client = &self.client;
         let mut name = String::new();
@@ -633,7 +824,7 @@ impl<W: Web> KeySource for RemoteKey<W> {
         loop {
             if response.status == 200 {
                 let reply = client.expect(&response, 200)?;
-                return self.signature(&reply);
+                return self.signatures(&reply, items.len());
             }
             let reply = client.expect(&response, 202)?;
             let ticket = reply
@@ -662,11 +853,6 @@ impl<W: Web> KeySource for RemoteKey<W> {
             (client.sleep)(check_back(&reply, &response));
             response = client.call(Method::Get, &ticket_url, None, None)?;
         }
-    }
-
-    fn log_checkpoint(&self) -> Option<String> {
-        let held = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        held.as_ref().map(|(_, note)| note.clone())
     }
 }
 

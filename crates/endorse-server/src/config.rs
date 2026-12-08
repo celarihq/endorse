@@ -16,6 +16,9 @@ use crate::{Error, Listen};
 
 /// GitHub Actions' issuer, whose workloads must name a repository by number.
 pub(crate) const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
+/// Signatures in progress at once across all keys, unless `[server]` says.
+const DEFAULT_CONCURRENT: usize = 16;
+const MAX_CONCURRENT: usize = 256;
 
 /// The file as written. Every table refuses keys it doesn't know, so a
 /// setting this version doesn't enforce is an error with its line.
@@ -56,6 +59,7 @@ struct AnchorModel {
 struct ServerModel {
     url: String,
     log: String,
+    concurrent: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +166,8 @@ pub(crate) struct Settings {
     pub path: PathBuf,
     pub url: String,
     pub log: PathBuf,
+    /// Signatures in progress at once across all keys.
+    pub concurrent: usize,
     /// The files each checkpoint is copied to, besides `<log>.checkpoint`.
     pub anchors: Vec<PathBuf>,
     pub listen: Vec<Listen>,
@@ -222,6 +228,21 @@ impl Settings {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let log = dir.join(&file.server.log);
+        let concurrent = match file.server.concurrent {
+            None => DEFAULT_CONCURRENT,
+            Some(n) => usize::try_from(n)
+                .ok()
+                .filter(|n| (1..=MAX_CONCURRENT).contains(n))
+                .ok_or_else(|| {
+                    err(
+                        "[server]",
+                        format!(
+                            "`concurrent` is {n}; it must be 1 to {MAX_CONCURRENT}, the signatures \
+                             in progress at once across all keys"
+                        ),
+                    )
+                })?,
+        };
 
         // [[anchors]]
         let mut anchors: Vec<PathBuf> = Vec::new();
@@ -591,6 +612,7 @@ impl Settings {
             path: path.to_path_buf(),
             url,
             log,
+            concurrent,
             anchors,
             listen,
             issuers,

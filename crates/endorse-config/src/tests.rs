@@ -94,6 +94,7 @@ fn file_parts(r: &Resolved) -> (&Path, Option<&Path>, Option<&str>) {
         key,
         cert,
         password,
+        ..
     } = &r.provider
     else {
         panic!("not a file profile: {:?}", r.provider);
@@ -2972,7 +2973,6 @@ fn provider_pacing_can_come_from_the_user_file() {
 #[test]
 fn provider_pacing_is_for_certum_and_azure_only() {
     for (setting, value) in [
-        ("concurrent", "2"),
         ("retries", "2"),
         ("retry_wait", "\"1s\""),
         ("max_wait", "\"1s\""),
@@ -2999,6 +2999,58 @@ fn provider_pacing_is_for_certum_and_azure_only() {
             );
         }
     }
+}
+
+#[test]
+fn a_key_file_may_set_concurrent_but_a_token_may_not() {
+    let file = "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n";
+    let cfg = config(file).unwrap();
+    let r = resolve_plain(&cfg, "p", &[]).unwrap();
+    assert!(matches!(
+        r.provider,
+        Provider::File {
+            concurrent: None,
+            ..
+        }
+    ));
+    let cfg = config(&format!("{file}concurrent = 3\n")).unwrap();
+    let r = resolve_plain(&cfg, "p", &[]).unwrap();
+    assert!(matches!(
+        r.provider,
+        Provider::File {
+            concurrent: Some(3),
+            ..
+        }
+    ));
+    for (value, expected) in [
+        ("0", "`concurrent` is 0; it must be 1 to 64"),
+        ("65", "`concurrent` is 65; it must be 1 to 64"),
+    ] {
+        let err = config(&format!("{file}concurrent = {value}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{err}");
+    }
+
+    let err = with_user(
+        "[profiles.p]\nprovider = \"pkcs11\"\nconcurrent = 2\n",
+        "[profiles.p]\nmodule = \"/m.so\"\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("`concurrent` is for the certum, azure and file providers, not pkcs11: a token signs one at a time"),
+        "{err}"
+    );
+    let err = config(
+        "[profiles.p]\nprovider = \"remote\"\nserver = \"https://s.test\"\nconcurrent = 2\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("`concurrent` is for the certum, azure and file providers, not remote"),
+        "{err}"
+    );
 }
 
 #[test]

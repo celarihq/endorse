@@ -7,6 +7,7 @@ mod common;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use base64ct::{Base64, Encoding};
@@ -14,7 +15,9 @@ use common::{Locked, LockedCell, test_key};
 use der::Encode;
 use endorse_core::authenticode::{self, SignOptions, Signature, Subject};
 use endorse_core::backend::RustCrypto;
-use endorse_core::remote::{Outcome, RemoteKey, RemoteLog, RemoteOptions, TokenSource};
+use endorse_core::remote::{
+    GATHER_WAIT, Outcome, RemoteKey, RemoteLog, RemoteOptions, TokenSource,
+};
 use endorse_core::tlog::{self, Algorithm, Checkpoint, Signer, Tree, Verifier};
 use endorse_core::web::{Method, Request, Response, Web};
 use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
@@ -69,6 +72,8 @@ struct Logged {
     url: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// When it arrived.
+    at: std::time::Instant,
 }
 
 impl Logged {
@@ -88,10 +93,25 @@ struct Fake {
     log: Locked<Vec<Logged>>,
     /// GitHub tokens handed out.
     github_tokens: LockedCell<usize>,
-    /// The request last sent for signing, to sign once it is "finished".
-    pending: Locked<Option<Value>>,
+    /// The items last sent for signing, to sign once they are "finished".
+    pending: Locked<Vec<Value>>,
     /// An audit log whose proofs come with each signature, if any.
     audit: Option<FakeLog>,
+    /// The item of a finished list that is reported failed, if any.
+    fail_index: LockedCell<Option<usize>>,
+    /// The item of a finished list whose proof alone is spoilt as the
+    /// log says; without, every item's is.
+    spoil_index: LockedCell<Option<usize>>,
+    /// A finished list is answered with one item too few.
+    short: LockedCell<bool>,
+    /// The first request for signatures is held until a second arrives.
+    hold_first: bool,
+    /// Signing requests that have arrived, and their count told.
+    posts: Mutex<usize>,
+    posted: Condvar,
+    turn: Mutex<()>,
+    /// Panics on a request for signatures, as a broken client would.
+    panics: bool,
 }
 
 /// What the fake log gets wrong in its proofs.
@@ -159,7 +179,11 @@ impl FakeLog {
 
     /// Records `signature` and gives the proof of it, spoilt as told.
     fn record(&self, signature: &str) -> Option<Value> {
-        let spoil = self.spoil.get();
+        self.record_spoilt(signature, self.spoil.get())
+    }
+
+    /// Records `signature` and gives the proof of it, spoilt by `spoil`.
+    fn record_spoilt(&self, signature: &str, spoil: Spoil) -> Option<Value> {
         if spoil == Spoil::NoProof {
             return None;
         }
@@ -232,8 +256,47 @@ impl Fake {
             never_finishes: false,
             log: Locked::new(Vec::new()),
             github_tokens: LockedCell::new(0),
-            pending: Locked::new(None),
+            pending: Locked::new(Vec::new()),
             audit: None,
+            fail_index: LockedCell::new(None),
+            spoil_index: LockedCell::new(None),
+            short: LockedCell::new(false),
+            hold_first: false,
+            posts: Mutex::new(0),
+            posted: Condvar::new(),
+            turn: Mutex::new(()),
+            panics: false,
+        }
+    }
+
+    /// The items of each request for signatures, in the order sent.
+    fn lists(&self) -> Vec<Vec<Value>> {
+        self.log
+            .borrow()
+            .iter()
+            .filter(|l| l.method == Method::Post)
+            .map(|l| {
+                let body: Value = serde_json::from_slice(&l.body).unwrap();
+                body["items"].as_array().unwrap().clone()
+            })
+            .collect()
+    }
+
+    /// Counts a request for signatures; the first, when held, waits for a
+    /// second, and fails the test if none comes.
+    fn arrived(&self) {
+        let mut posts = self.posts.lock().unwrap();
+        *posts += 1;
+        self.posted.notify_all();
+        if self.hold_first && *posts == 1 {
+            let (posts, waited) = self
+                .posted
+                .wait_timeout_while(posts, Duration::from_secs(10), |n| *n < 2)
+                .unwrap();
+            assert!(
+                !waited.timed_out(),
+                "no second request came while the first was held ({posts})"
+            );
         }
     }
 
@@ -276,19 +339,40 @@ impl Fake {
         json_response(200, &[], json!({ "keys": keys }))
     }
 
-    /// The finished ticket for the pending item.
+    /// The finished ticket for the pending items.
     fn done(&self) -> Response {
-        let item = self.pending.borrow().clone().expect("a request to sign");
-        assert_eq!(item["scheme"], "rsa-pkcs1-sha256");
-        assert_eq!(item["format"], "authenticode");
-        let attributes = Base64::decode_vec(item["attributes"].as_str().unwrap()).unwrap();
-        let signature = test_key()
-            .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), &attributes)
-            .unwrap();
-        let signature = Base64::encode_string(&signature);
-        let mut done = json!({"state": "done", "signature": signature});
-        if let Some(log) = self.audit.as_ref().and_then(|a| a.record(&signature)) {
-            done["log"] = log;
+        let pending = self.pending.borrow().clone();
+        assert!(!pending.is_empty(), "a request to sign");
+        let mut items: Vec<Value> = pending
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                if self.fail_index.get() == Some(i) {
+                    return json!({"state": "failed", "message": "the token was unplugged"});
+                }
+                assert_eq!(item["scheme"], "rsa-pkcs1-sha256");
+                assert_eq!(item["format"], "authenticode");
+                let attributes = Base64::decode_vec(item["attributes"].as_str().unwrap()).unwrap();
+                let signature = test_key()
+                    .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), &attributes)
+                    .unwrap();
+                let signature = Base64::encode_string(&signature);
+                let mut done = json!({"state": "done", "signature": signature});
+                let proof = self
+                    .audit
+                    .as_ref()
+                    .and_then(|a| match self.spoil_index.get() {
+                        Some(only) if only != i => a.record_spoilt(&signature, Spoil::Nothing),
+                        _ => a.record(&signature),
+                    });
+                if let Some(log) = proof {
+                    done["log"] = log;
+                }
+                done
+            })
+            .collect();
+        if self.short.get() {
+            items.pop();
         }
         json_response(
             200,
@@ -296,7 +380,7 @@ impl Fake {
             json!({
                 "ticket": TICKET,
                 "finished": true,
-                "items": [done],
+                "items": items,
             }),
         )
     }
@@ -310,20 +394,24 @@ impl Fake {
         };
         match answer {
             Answer::Done => self.done(),
-            Answer::Failed(message) => json_response(
-                200,
-                &[],
-                json!({
-                    "ticket": TICKET,
-                    "finished": true,
-                    "items": [{"state": "failed", "message": message}],
-                }),
-            ),
+            Answer::Failed(message) => {
+                let failed = json!({"state": "failed", "message": message});
+                json_response(
+                    200,
+                    &[],
+                    json!({
+                        "ticket": TICKET,
+                        "finished": true,
+                        "items": vec![failed; self.pending.borrow().len()],
+                    }),
+                )
+            }
             Answer::Waiting(check_back, retry_after) => {
+                let waiting = json!({"state": "waiting"});
                 let mut body = json!({
                     "ticket": TICKET,
                     "finished": false,
-                    "items": [{"state": "waiting"}],
+                    "items": vec![waiting; self.pending.borrow().len()],
                 });
                 if let Some(c) = check_back {
                     body["check_back"] = c.into();
@@ -374,6 +462,7 @@ impl Web for Fake {
                 .map(|(n, v)| (n.to_string(), v.to_string()))
                 .collect(),
             body: request.body.to_vec(),
+            at: std::time::Instant::now(),
         };
         self.log.borrow_mut().push(logged);
         if request.url.starts_with(GITHUB) {
@@ -386,11 +475,14 @@ impl Web for Fake {
         Ok(match (request.method, path) {
             (Method::Get, "/v1/keys") => self.keys(),
             (Method::Post, "/v1/keys/codesign/signatures") => {
+                assert!(!self.panics, "the test's web client broke");
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
-                let [item] = body["items"].as_array().unwrap().as_slice() else {
-                    panic!("one item")
-                };
-                *self.pending.borrow_mut() = Some(item.clone());
+                let items = body["items"].as_array().unwrap().clone();
+                assert!((1..=64).contains(&items.len()), "{}", items.len());
+                self.arrived();
+                // Each request is answered with its own items.
+                let _turn = self.turn.lock().unwrap();
+                *self.pending.borrow_mut() = items;
                 self.answer()
             }
             (Method::Get, p) if p == format!("/v1/tickets/{TICKET}") => self.answer(),
@@ -414,6 +506,7 @@ fn options(token: TokenSource) -> RemoteOptions {
             Zeroizing::new(HEADER_VALUE.into()),
         )],
         log_keys: Vec::new(),
+        gather_wait: GATHER_WAIT,
     }
 }
 
@@ -937,6 +1030,316 @@ fn the_largest_checkpoint_is_kept() {
     assert_eq!(key.log_checkpoint(), Some(note));
 }
 
+// ---- Signatures asked for together ----
+
+const SCHEME: Scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+/// Long enough that callers started a little apart all join one list.
+const LONG_GATHER: Duration = Duration::from_millis(800);
+/// The gap between callers, so they arrive in a known order.
+const STAGGER: Duration = Duration::from_millis(20);
+
+/// Caller `n`'s own signed attributes.
+fn attributes(n: usize) -> Vec<u8> {
+    format!("the attributes of caller {n}").into_bytes()
+}
+
+/// The signature caller `n` should get.
+fn expected(n: usize) -> Vec<u8> {
+    test_key().sign(SCHEME, &attributes(n)).unwrap()
+}
+
+fn open_gathering(fake: &Fake, token: TokenSource, wait: Duration) -> RemoteKey<&Fake> {
+    let options = RemoteOptions {
+        gather_wait: wait,
+        ..options(token)
+    };
+    RemoteKey::open_with(fake, &options, sleep, now).unwrap()
+}
+
+/// `n` callers of `key` on threads of their own, each started `stagger`
+/// after the one before; each one's result, or its panic as an error.
+fn sign_together(
+    key: &RemoteKey<&Fake>,
+    n: usize,
+    stagger: Duration,
+) -> Vec<Result<Vec<u8>, String>> {
+    std::thread::scope(|s| {
+        let callers: Vec<_> = (0..n)
+            .map(|i| {
+                s.spawn(move || {
+                    std::thread::sleep(stagger * i as u32);
+                    let attributes = attributes(i);
+                    key.sign_request(
+                        SCHEME,
+                        &endorse_core::request::Request::Authenticode {
+                            content: b"content",
+                            attributes: &attributes,
+                        },
+                    )
+                })
+            })
+            .collect();
+        callers
+            .into_iter()
+            .map(|caller| match caller.join() {
+                Ok(result) => result.map_err(|e| e.to_string()),
+                Err(_) => Err("the caller panicked".into()),
+            })
+            .collect()
+    })
+}
+
+/// The attributes each item of `list` carries.
+fn sent_attributes(list: &[Value]) -> Vec<Vec<u8>> {
+    list.iter()
+        .map(|item| Base64::decode_vec(item["attributes"].as_str().unwrap()).unwrap())
+        .collect()
+}
+
+#[test]
+fn calls_that_arrive_together_go_as_one_list() {
+    let fake = Fake::new(&[]);
+    let key = open_gathering(&fake, fixed(), LONG_GATHER);
+    let results = sign_together(&key, 5, STAGGER);
+    for (i, result) in results.into_iter().enumerate() {
+        assert_eq!(result.unwrap(), expected(i), "caller {i}");
+    }
+    let lists = fake.lists();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(
+        sent_attributes(&lists[0]),
+        (0..5).map(attributes).collect::<Vec<_>>()
+    );
+    // The gathering moment is no wait of the kind a ticket makes.
+    assert!(slept().is_empty());
+}
+
+#[test]
+fn more_than_64_go_as_two_lists_without_another_wait() {
+    let fake = Fake::new(&[]);
+    let key = open_gathering(&fake, fixed(), LONG_GATHER);
+    let results = sign_together(&key, 70, Duration::ZERO);
+    for (i, result) in results.into_iter().enumerate() {
+        assert_eq!(result.unwrap(), expected(i), "caller {i}");
+    }
+    let lists = fake.lists();
+    let mut sizes: Vec<usize> = lists.iter().map(Vec::len).collect();
+    sizes.sort();
+    assert_eq!(sizes, [6, 64]);
+    let mut all: Vec<Vec<u8>> = lists.iter().flat_map(|l| sent_attributes(l)).collect();
+    all.sort();
+    let mut asked: Vec<Vec<u8>> = (0..70).map(attributes).collect();
+    asked.sort();
+    assert_eq!(all, asked);
+    // The rest went at once, not after a gathering moment of their own.
+    let log = fake.log.borrow();
+    let posts: Vec<std::time::Instant> = log
+        .iter()
+        .filter(|l| l.method == Method::Post)
+        .map(|l| l.at)
+        .collect();
+    let apart = posts[1]
+        .duration_since(posts[0])
+        .max(posts[0].duration_since(posts[1]));
+    assert!(apart < LONG_GATHER / 2, "{apart:?}");
+}
+
+#[test]
+fn calls_while_a_list_is_in_flight_go_as_the_next() {
+    // The first request is held until a second comes, so the second must
+    // go without waiting for the first to finish.
+    let fake = Fake {
+        hold_first: true,
+        ..Fake::new(&[])
+    };
+    let key = open_gathering(&fake, fixed(), GATHER_WAIT);
+    std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            let attributes = attributes(0);
+            key.sign_request(
+                SCHEME,
+                &endorse_core::request::Request::Authenticode {
+                    content: b"content",
+                    attributes: &attributes,
+                },
+            )
+        });
+        drop(
+            fake.posted
+                .wait_while(fake.posts.lock().unwrap(), |n| *n == 0)
+                .unwrap(),
+        );
+        let attributes = attributes(1);
+        let second = key
+            .sign_request(
+                SCHEME,
+                &endorse_core::request::Request::Authenticode {
+                    content: b"content",
+                    attributes: &attributes,
+                },
+            )
+            .unwrap();
+        assert_eq!(second, expected(1));
+        assert_eq!(first.join().unwrap().unwrap(), expected(0));
+    });
+    let lists = fake.lists();
+    assert_eq!(lists.len(), 2);
+    assert!(lists.iter().all(|l| l.len() == 1));
+}
+
+#[test]
+fn a_failed_item_fails_only_its_caller() {
+    let fake = Fake::new(&[]);
+    fake.fail_index.set(Some(1));
+    let key = open_gathering(&fake, fixed(), LONG_GATHER);
+    let results = sign_together(&key, 3, STAGGER);
+    assert_eq!(results[0].as_ref().unwrap(), &expected(0));
+    assert_eq!(
+        results[1].as_ref().unwrap_err(),
+        "the signing server: the token was unplugged"
+    );
+    assert_eq!(results[2].as_ref().unwrap(), &expected(2));
+    assert_eq!(fake.lists().len(), 1);
+}
+
+#[test]
+fn an_answer_with_the_wrong_number_of_items_fails_every_caller() {
+    let fake = Fake::new(&[]);
+    fake.short.set(true);
+    let key = open_gathering(&fake, fixed(), LONG_GATHER);
+    let results = sign_together(&key, 3, STAGGER);
+    let errors: Vec<&String> = results.iter().map(|r| r.as_ref().unwrap_err()).collect();
+    assert!(
+        errors[0].contains("its finished ticket isn't what endorse expects"),
+        "{}",
+        errors[0]
+    );
+    assert!(errors.iter().all(|e| *e == errors[0]), "{errors:?}");
+}
+
+#[test]
+fn a_proof_that_doesnt_hold_fails_only_its_caller() {
+    let fake = Fake::with_log();
+    let log = fake.audit.as_ref().unwrap();
+    log.spoil.set(Spoil::FlippedProof);
+    fake.spoil_index.set(Some(1));
+    let options = RemoteOptions {
+        gather_wait: LONG_GATHER,
+        log_keys: log.keys(),
+        ..options(fixed())
+    };
+    let key = RemoteKey::open_with(&fake, &options, sleep, now).unwrap();
+    let results = sign_together(&key, 3, STAGGER);
+    assert_eq!(results[0].as_ref().unwrap(), &expected(0));
+    let err = results[1].as_ref().unwrap_err();
+    assert!(
+        err.contains("doesn't prove the signature was recorded in its audit log"),
+        "{err}"
+    );
+    assert_eq!(results[2].as_ref().unwrap(), &expected(2));
+    // The largest checkpoint checked is kept: the log's five lines and
+    // the list's three.
+    let note = key.log_checkpoint().unwrap();
+    let text = tlog::open_note(&note, &[&log.key()]).unwrap();
+    assert_eq!(Checkpoint::parse(text).unwrap().size, 8);
+}
+
+#[test]
+fn a_refused_request_fails_every_caller_alike() {
+    let fake = Fake::new(&[Answer::Refused(403, None, "you may not sign with the key")]);
+    let key = open_gathering(&fake, fixed(), LONG_GATHER);
+    for result in sign_together(&key, 3, STAGGER) {
+        assert_eq!(
+            result.unwrap_err(),
+            "the signing server: you may not sign with the key"
+        );
+    }
+    assert_eq!(fake.lists().len(), 1);
+}
+
+#[test]
+fn a_list_that_never_finishes_is_withdrawn_once() {
+    let mut fake = Fake::new(&[]);
+    fake.never_finishes = true;
+    let key = open_gathering(&fake, fixed(), LONG_GATHER);
+    let results = sign_together(&key, 3, STAGGER);
+    let errors: Vec<String> = results.into_iter().map(Result::unwrap_err).collect();
+    assert!(errors[0].contains("within 30 minutes"), "{}", errors[0]);
+    assert!(errors.iter().all(|e| *e == errors[0]), "{errors:?}");
+    let deletes = fake
+        .server_requests()
+        .into_iter()
+        .filter(|(m, _)| *m == Method::Delete)
+        .count();
+    assert_eq!(deletes, 1);
+}
+
+#[test]
+fn a_refused_token_and_a_busy_server_are_handled_once_for_a_list() {
+    let fake = Fake::new(&[Answer::Refused(401, None, "token refused: expired")]);
+    let key = open_gathering(&fake, github(), LONG_GATHER);
+    for (i, result) in sign_together(&key, 3, STAGGER).into_iter().enumerate() {
+        assert_eq!(result.unwrap(), expected(i));
+    }
+    assert_eq!(fake.github_tokens.get(), 2);
+    let lists = fake.lists();
+    assert_eq!(lists.len(), 2);
+    assert!(lists.iter().all(|l| l.len() == 3));
+    let log = fake.log.borrow();
+    let keys: Vec<&str> = log
+        .iter()
+        .filter(|l| l.method == Method::Post)
+        .map(|l| l.header("Idempotency-Key").unwrap())
+        .collect();
+    assert_eq!(keys[0], keys[1]);
+    drop(log);
+
+    let fake = Fake::new(&[Answer::Refused(503, Some("2"), "busy")]);
+    let key = open_gathering(&fake, fixed(), LONG_GATHER);
+    for (i, result) in sign_together(&key, 3, STAGGER).into_iter().enumerate() {
+        assert_eq!(result.unwrap(), expected(i));
+    }
+    let lists = fake.lists();
+    assert_eq!(lists.len(), 2);
+    assert!(lists.iter().all(|l| l.len() == 3));
+}
+
+#[test]
+fn no_secret_reaches_any_callers_error() {
+    let echo = format!("you sent {FIXED_TOKEN} and {HEADER_VALUE}");
+    for answer in [
+        Answer::Failed(echo.clone()),
+        Answer::Refused(403, None, echo.clone().leak()),
+    ] {
+        let fake = Fake::new(&[answer]);
+        let key = open_gathering(&fake, fixed(), LONG_GATHER);
+        for result in sign_together(&key, 3, STAGGER) {
+            assert_eq!(
+                result.unwrap_err(),
+                "the signing server: you sent [hidden] and [hidden]"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_gatherer_that_panics_leaves_no_caller_waiting() {
+    let fake = Fake {
+        panics: true,
+        ..Fake::new(&[])
+    };
+    let key = open_gathering(&fake, fixed(), LONG_GATHER);
+    let results = sign_together(&key, 3, STAGGER);
+    // The first caller gathered the list and panicked with the web client.
+    assert_eq!(results[0].as_ref().unwrap_err(), "the caller panicked");
+    for result in &results[1..] {
+        assert_eq!(
+            result.as_ref().unwrap_err(),
+            "endorse stopped while it was sending this signature's request to the signing server"
+        );
+    }
+}
+
 // ---- Asking about the log ----
 
 /// A tree of `lines` lines; with `changed`, that line is another.
@@ -1099,6 +1502,7 @@ impl Web for LogServer {
                 .map(|(n, v)| (n.to_string(), v.to_string()))
                 .collect(),
             body: request.body.to_vec(),
+            at: std::time::Instant::now(),
         });
         if request.url.starts_with(GITHUB) {
             let n = self.github_tokens.get() + 1;

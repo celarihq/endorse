@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use endorse_core::minisign::{self, PublicKey};
-use endorse_core::remote::{RemoteKey, RemoteOptions, TokenSource};
+use endorse_core::remote::{GATHER_WAIT, RemoteKey, RemoteOptions, TokenSource};
 use endorse_keys::http::ServiceWeb;
 
 use super::serving::{LONG, Running, SHORT, config};
@@ -17,6 +17,7 @@ fn options(running: &Running, key: &str) -> RemoteOptions {
         token: TokenSource::Fixed(Zeroizing::new(rs256())),
         headers: Vec::new(),
         log_keys: Vec::new(),
+        gather_wait: GATHER_WAIT,
     }
 }
 
@@ -120,6 +121,49 @@ fn the_client_checks_the_proof_against_the_logs_keys() {
         "{err}"
     );
     assert_eq!(key.log_checkpoint(), None);
+}
+
+#[test]
+fn signatures_asked_for_together_go_as_lists() {
+    use endorse_core::tlog::Signer;
+
+    let setup = Setup::new("client-lists");
+    let text = config().replacen(
+        &format!("cert = '{FIXTURES}/ec256.pem'\n"),
+        &format!("cert = '{FIXTURES}/ec256.pem'\nconcurrent = 4\n"),
+        1,
+    );
+    let running = Running::start(&setup, &text, LONG);
+    let key_file = crate::audit::beside(&setup.log_path(), "key");
+    let log_keys: Vec<_> = std::fs::read_to_string(key_file)
+        .unwrap()
+        .lines()
+        .map(|l| Signer::parse(l).unwrap().verifier())
+        .collect();
+    let options = RemoteOptions {
+        log_keys,
+        gather_wait: Duration::from_millis(500),
+        ..options(&running, "ec")
+    };
+    let key = RemoteKey::open(ServiceWeb::new(), &options).unwrap();
+    // authenticode::sign checks each signature against the certificate,
+    // and the key each proof against both of the log's keys.
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| sign_authenticode(&key, None).unwrap());
+        }
+    });
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 8);
+    assert!(key.log_checkpoint().is_some());
+    drop(running);
+    // A ticket for each request the server was sent.
+    let tickets: std::collections::BTreeSet<String> = setup
+        .log_lines()
+        .iter()
+        .filter(|l| l["event"] == "signed")
+        .map(|l| l["ticket"].as_str().unwrap().to_string())
+        .collect();
+    assert!(tickets.len() < 8, "{} requests", tickets.len());
 }
 
 /// The most a request holds, each item answered with its own checkpoint:

@@ -7,6 +7,7 @@ mod client;
 mod config;
 mod keys;
 mod log;
+mod pool;
 mod serving;
 mod signing;
 mod tickets;
@@ -69,7 +70,8 @@ pub fn with_kid(token: &str, kid: &str) -> String {
 
 /// A server's configuration: three file keys (RSA with a password and a
 /// fixed description, EC, and Minisign) granted to `release-ci` through
-/// the group `release`.
+/// the group `release`. The Minisign key signs one item at a time, as the
+/// tests of tickets, hints and withdrawal expect.
 pub fn config_text() -> String {
     let fx = FIXTURES;
     format!(
@@ -109,6 +111,7 @@ cert = '{fx}/ec256.pem'
 provider = "file"
 format = "minisign"
 key = '{fx}/minisign-nopw.key'
+concurrent = 1
 
 [[allow]]
 who = ["release"]
@@ -170,10 +173,20 @@ impl Gate {
 
     /// Waits until a signature is held at the gate.
     pub fn wait_for_one_held(&self) {
+        self.wait_for_held(1);
+    }
+
+    /// Waits until `count` signatures are held at the gate.
+    pub fn wait_for_held(&self, count: usize) {
         let mut state = self.state.lock().unwrap();
-        while state.1 == 0 {
+        while state.1 < count {
             state = self.changed.wait(state).unwrap();
         }
+    }
+
+    /// How many signatures are held at the gate now.
+    pub fn held(&self) -> usize {
+        self.state.lock().unwrap().1
     }
 
     fn pass(&self) {
@@ -199,13 +212,40 @@ pub struct Watch {
     pub signed: AtomicUsize,
     pub gate: Gate,
     pub fail: AtomicBool,
+    /// Makes signing panic, as a fault in a key's own code would.
+    pub panics: AtomicBool,
     /// How many times a key was opened, by any thread.
     pub opens: AtomicUsize,
     pub open_fails: AtomicBool,
     /// When not zero, when each key's login is said to end.
     pub expires_at: AtomicU64,
+    /// When not zero, how many milliseconds each opening takes.
+    pub open_ms: AtomicU64,
     /// Makes the audit log's writes fail.
     pub log_fails: AtomicBool,
+    /// Signatures in progress now, with every key, and the most there
+    /// have been at once.
+    pub inside: AtomicUsize,
+    pub most: AtomicUsize,
+    /// Set once the keys' queues have closed, as the server stops.
+    pub closed: AtomicBool,
+}
+
+/// Counts a signature in progress until dropped.
+struct Inside<'a>(&'a Watch);
+
+impl<'a> Inside<'a> {
+    fn enter(watch: &'a Watch) -> Self {
+        let now = watch.inside.fetch_add(1, Ordering::SeqCst) + 1;
+        watch.most.fetch_max(now, Ordering::SeqCst);
+        Self(watch)
+    }
+}
+
+impl Drop for Inside<'_> {
+    fn drop(&mut self) {
+        self.0.inside.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl KeySource for Watched {
@@ -222,7 +262,11 @@ impl KeySource for Watched {
         panic!("the server signs requests")
     }
     fn sign_request(&self, scheme: Scheme, request: &Request<'_>) -> Result<Vec<u8>, CoreError> {
+        let _inside = Inside::enter(&self.watch);
         self.watch.gate.pass();
+        if self.watch.panics.load(Ordering::SeqCst) {
+            panic!("the test made the key panic");
+        }
         if self.watch.fail.load(Ordering::SeqCst) {
             return Err(CoreError::Provider("the token was unplugged".into()));
         }
@@ -342,6 +386,10 @@ impl Setup {
                 let watch = self.watch.clone();
                 Arc::new(move |reported| {
                     watch.opens.fetch_add(1, Ordering::SeqCst);
+                    match watch.open_ms.load(Ordering::SeqCst) {
+                        0 => {}
+                        ms => std::thread::sleep(Duration::from_millis(ms)),
+                    }
                     if watch.open_fails.load(Ordering::SeqCst) {
                         return Err("the card was taken out".into());
                     }
@@ -356,6 +404,10 @@ impl Setup {
                 Arc::new(move || watch.log_fails.load(Ordering::SeqCst))
             }),
             anchor: Some(self.anchor.clone()),
+            closed: Some({
+                let watch = self.watch.clone();
+                Arc::new(move || watch.closed.store(true, Ordering::SeqCst))
+            }),
         };
         Server::start_with(&self.config_path(), deps, hooks)
     }

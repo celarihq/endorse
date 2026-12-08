@@ -411,6 +411,9 @@ fn a_log_with_only_its_ed25519_key_gains_an_ml_dsa_key() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+    // The anchors' thread writes its checkpoint through a `.new` file of
+    // its own; once it has caught up, none is left by anyone.
+    server.wait_for_anchors();
     let left: Vec<String> = std::fs::read_dir(&setup.dir.0)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

@@ -8,8 +8,8 @@
 //! groups of them, the use of keys; policies can refuse it. A signing
 //! request is checked as endorse's agent checks one, rebuilt and compared
 //! ([`endorse_core::request::check`]), and against the key's profile,
-//! before anything is queued; then each key's thread signs its tickets in
-//! turn. Everything signed, failed or refused is written to an audit log
+//! before anything is queued; then each key's workers sign the queued
+//! items, up to the key's limit at once. Everything signed, failed or refused is written to an audit log
 //! whose lines are chained by hash ([`verify`]) and held in a Merkle tree,
 //! whose checkpoints the server signs and copies to its anchors. Each
 //! signature goes out with the proof that its line is in the log
@@ -116,7 +116,7 @@ pub struct Deps {
 /// Ways for tests to watch and slow down a key; none in a real server.
 #[derive(Clone, Default)]
 pub(crate) struct Hooks {
-    /// Wraps each key once it is opened, in its own thread.
+    /// Wraps each key once it is opened, before its workers share it.
     #[allow(clippy::type_complexity)]
     pub wrap: Option<Arc<dyn Fn(Box<dyn KeySource>) -> Box<dyn KeySource> + Send + Sync>>,
     /// Says how long a signature took, given how long it really took.
@@ -129,6 +129,8 @@ pub(crate) struct Hooks {
     pub fail_log_writes: Option<audit::FailWrites>,
     /// An anchor after the configured ones.
     pub anchor: Option<Arc<dyn Anchor + Sync>>,
+    /// Told when the keys' queues have closed, as the server stops.
+    pub closed: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Why a request was refused.
@@ -315,7 +317,7 @@ pub struct Server {
     log: Arc<Log>,
     keys: Keys,
     /// Kept only to be dropped, which stops the anchors' thread. Last, so
-    /// the key threads have stopped, and written what they will, before the
+    /// the keys' workers have stopped, and written what they will, before the
     /// anchors are given the last checkpoint.
     _anchoring: Anchoring,
 }
@@ -519,6 +521,7 @@ impl Server {
         }
 
         let owner = owner_of(who);
+        let count = slots.len();
         let fingerprint = fingerprint(&slots);
         let ticket = Ticket::new(owner.clone(), key, idempotency_key, fingerprint, slots);
         let (id, new) = match self.tickets.add(id, ticket, MAX_WAITING, self.now()) {
@@ -537,8 +540,8 @@ impl Server {
                 ));
             }
         };
-        if new && !self.keys.send(key, &id) {
-            let message = "the key's thread has stopped";
+        if new && !self.keys.send(key, &id, count) {
+            let message = "the key's workers have stopped";
             for ended in self.tickets.fail_waiting(&id, message, self.now()) {
                 let mut record = ended.record;
                 record.insert("time".into(), self.now().into());
@@ -568,13 +571,13 @@ impl Server {
 
     fn view(&self, owner: &Owner, id: &str, wait: Duration) -> Result<TicketView, Refusal> {
         let now = || (self.deps.now)();
-        let average = |key: &str| {
-            self.keys
-                .get(key)
-                .and_then(|handle| lock(&handle.stats).average())
+        let pace = |key: &str| {
+            self.keys.get(key).map_or((None, 1), |handle| {
+                (lock(&handle.stats).average(), handle.workers)
+            })
         };
         self.tickets
-            .view(owner, id, wait, &now, &average)
+            .view(owner, id, wait, &now, &pace)
             .ok_or_else(not_found)
     }
 
@@ -802,7 +805,7 @@ impl KeySource for Described<'_> {
 
     fn sign(&self, _: Scheme, _: &[u8]) -> Result<Vec<u8>, endorse_core::Error> {
         Err(endorse_core::Error::Provider(
-            "a request is only checked here; the key's thread signs it".into(),
+            "a request is only checked here; the key's workers sign it".into(),
         ))
     }
 }

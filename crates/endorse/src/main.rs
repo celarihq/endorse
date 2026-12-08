@@ -25,8 +25,8 @@ use endorse_core::timestamp::{Rfc3161, Timestamper};
 use endorse_core::tlog;
 use endorse_keys::http::{Http, ServiceWeb};
 use endorse_keys::{
-    LoadedKey, Notes, Opened, complete_chain, load_key_file, open_provider, remote_options,
-    session_cache, timestamp_client, unix_now,
+    LoadedKey, Notes, Opened, complete_chain, limited, load_key_file, open_provider,
+    remote_options, session_cache, timestamp_client, unix_now,
 };
 use zeroize::Zeroizing;
 
@@ -1060,10 +1060,11 @@ fn open_minisign_key(
             key,
             cert,
             password,
+            concurrent,
         } => match load_key_file(key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))? {
             LoadedKey::Minisign(secret) => {
                 let public = public_file.unwrap_or_else(|| secret.public());
-                Ok((Box::new(secret), public))
+                Ok((limited(Box::new(secret), *concurrent), public))
             }
             LoadedKey::File(_) => Err(not_a_minisign_key(key)),
         },
