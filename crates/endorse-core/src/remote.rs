@@ -8,6 +8,11 @@
 //!    rebuilds and compares before it signs, never bare bytes. The server
 //!    answers with the signature, or with a ticket to check back on.
 //!
+//! Before a signature is used, the proof that comes with it is checked: the
+//! server's audit log line for it, the line's place in the log's Merkle
+//! tree, and the checkpoint the tree's root is signed in ([`crate::tlog`]),
+//! with the profile's `log_key` when it has one.
+//!
 //! The caller proves who it is with a bearer token: one it was given, or
 //! GitHub Actions' ID token made out to the server's URL, which only that
 //! server can use. Tokens and the configured header values are credentials:
@@ -26,6 +31,7 @@ use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use crate::request::Request as SignRequest;
+use crate::tlog::{self, Checkpoint, Hash, Verifier};
 use crate::web::{Method, Request, Response, Web, percent_encode};
 use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 
@@ -42,6 +48,9 @@ const MIN_WAIT_SECS: u64 = 1;
 const MAX_WAIT_SECS: u64 = 30;
 /// The most of a server's message an error quotes.
 const MAX_MESSAGE: usize = 500;
+/// The most hashes an inclusion proof may hold: one per level of a tree of
+/// up to 2^64 lines.
+const MAX_PROOF: usize = 64;
 
 /// The signing schemes by their names on the wire.
 const SCHEMES: [(&str, Scheme); 7] = [
@@ -79,6 +88,9 @@ pub struct RemoteOptions {
     pub token: TokenSource,
     /// Sent with every request to the server, for a proxy in front of it.
     pub headers: Vec<(String, Zeroizing<String>)>,
+    /// The server's audit log key. With it, every signature must come with
+    /// a proof that it is in the log, under a checkpoint signed by this key.
+    pub log_key: Option<Verifier>,
 }
 
 /// Where the bearer token comes from.
@@ -112,6 +124,10 @@ pub struct RemoteKey<W> {
     algorithm: KeyAlgorithm,
     public: Vec<u8>,
     chain: Vec<Certificate>,
+    log_key: Option<Verifier>,
+    /// The checkpoint, with its size, of the largest log a signature was
+    /// proved to be in.
+    checkpoint: Mutex<Option<(u64, String)>>,
     sleep: fn(Duration),
     now: fn() -> u64,
 }
@@ -162,6 +178,8 @@ impl<W: Web> RemoteKey<W> {
             algorithm: KeyAlgorithm::Rsa,
             public: Vec::new(),
             chain: Vec::new(),
+            log_key: options.log_key.clone(),
+            checkpoint: Mutex::new(None),
             sleep,
             now,
         };
@@ -419,11 +437,15 @@ impl<W: Web> RemoteKey<W> {
             _ => return Err(self.unexpected("its finished ticket")),
         };
         match item.get("state").and_then(Value::as_str) {
-            Some("done") => item
-                .get("signature")
-                .and_then(Value::as_str)
-                .and_then(|b| Base64::decode_vec(b).ok())
-                .ok_or_else(|| self.unexpected("the signature")),
+            Some("done") => {
+                let signature = item
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .and_then(|b| Base64::decode_vec(b).ok())
+                    .ok_or_else(|| self.unexpected("the signature"))?;
+                self.check_recorded(item, &signature)?;
+                Ok(signature)
+            }
             Some("failed") => Err(self.server_error(
                 item.get("message")
                     .and_then(Value::as_str)
@@ -431,6 +453,122 @@ impl<W: Web> RemoteKey<W> {
             )),
             _ => Err(self.unexpected("its finished ticket")),
         }
+    }
+
+    /// Checks the proof in a done item's `log` that `signature` was written
+    /// to the server's audit log: its line records this signature, and the
+    /// line is in the tree whose root the checkpoint signs. Then keeps the
+    /// checkpoint, if it covers more of the log than the one held. With no
+    /// `log_key`, the checkpoint's signature can't be checked, and an item
+    /// with no proof is taken as servers before the log had proofs sent it.
+    fn check_recorded(&self, item: &Value, signature: &[u8]) -> Result<(), Error> {
+        let not_proved = |why: &str| {
+            Error::Provider(self.hide_secrets(&format!(
+                "the signing server's answer doesn't prove the signature was recorded in its \
+                 audit log: {why}"
+            )))
+        };
+        let Some(log) = item.get("log") else {
+            return match self.log_key {
+                Some(_) => Err(not_proved(
+                    "the server gave no proof, and the profile's `log_key` asks for one",
+                )),
+                None => Ok(()),
+            };
+        };
+        let field = |name: &str| {
+            log.get(name)
+                .ok_or_else(|| not_proved(&format!("it has no `{name}`")))
+        };
+        let index = field("index")?
+            .as_u64()
+            .ok_or_else(|| not_proved("`index` isn't a whole number"))?;
+        let size = field("size")?
+            .as_u64()
+            .ok_or_else(|| not_proved("`size` isn't a whole number"))?;
+        let line = field("line")?
+            .as_str()
+            .ok_or_else(|| not_proved("`line` isn't text"))?;
+        let note = field("checkpoint")?
+            .as_str()
+            .ok_or_else(|| not_proved("`checkpoint` isn't text"))?;
+        let proof = field("proof")?
+            .as_array()
+            .ok_or_else(|| not_proved("`proof` isn't a list"))?;
+        if proof.len() > MAX_PROOF {
+            return Err(not_proved(&format!(
+                "its proof has {} hashes, more than any log could need",
+                proof.len()
+            )));
+        }
+        let proof = proof
+            .iter()
+            .map(|hash| {
+                hash.as_str()
+                    .and_then(|b| Base64::decode_vec(b).ok())
+                    .and_then(|b| Hash::try_from(b).ok())
+                    .ok_or_else(|| not_proved("a hash in its proof isn't 32 bytes in base64"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let record = match serde_json::from_str(line) {
+            Ok(Value::Object(record)) => record,
+            _ => return Err(not_proved("its log line isn't a JSON object")),
+        };
+        if record.get("event").and_then(Value::as_str) != Some("signed") {
+            return Err(not_proved("its log line doesn't record a signature"));
+        }
+        let logged = record
+            .get("signature")
+            .and_then(Value::as_str)
+            .and_then(|b| Base64::decode_vec(b).ok());
+        if logged.as_deref() != Some(signature) {
+            return Err(not_proved("its log line records another signature"));
+        }
+
+        let text = match &self.log_key {
+            Some(key) => tlog::open_note(note, &[key])
+                .map_err(|e| not_proved(&format!("its checkpoint: {e}")))?,
+            None => {
+                tlog::split_note(note)
+                    .map_err(|e| not_proved(&format!("its checkpoint: {e}")))?
+                    .0
+            }
+        };
+        let checkpoint =
+            Checkpoint::parse(text).map_err(|e| not_proved(&format!("its checkpoint: {e}")))?;
+        if let Some(key) = &self.log_key
+            && checkpoint.origin != key.name()
+        {
+            return Err(not_proved(&format!(
+                "its checkpoint is for the log {:?}, not {:?} as the profile's `log_key` says",
+                checkpoint.origin,
+                key.name()
+            )));
+        }
+        if checkpoint.size != size {
+            return Err(not_proved(&format!(
+                "its checkpoint is for {} lines, but its proof for {size}",
+                checkpoint.size
+            )));
+        }
+        if !tlog::verify_inclusion(
+            index,
+            size,
+            &tlog::leaf_hash(line.as_bytes()),
+            &proof,
+            &checkpoint.root,
+        ) {
+            return Err(not_proved(&format!(
+                "its proof doesn't place its log line at line {} of the checkpoint's tree",
+                index.saturating_add(1)
+            )));
+        }
+        let mut held = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        if held.as_ref().is_none_or(|(held_size, _)| size > *held_size) {
+            *held = Some((size, note.to_string()));
+        }
+        Ok(())
     }
 }
 
@@ -498,6 +636,11 @@ impl<W: Web> KeySource for RemoteKey<W> {
             (self.sleep)(check_back(&reply, &response));
             response = self.call(Method::Get, &ticket_url, None, None)?;
         }
+    }
+
+    fn log_checkpoint(&self) -> Option<String> {
+        let held = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
+        held.as_ref().map(|(_, note)| note.clone())
     }
 }
 

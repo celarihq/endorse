@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+use base64ct::{Base64, Encoding};
 use endorse_core::DigestAlgorithm;
 use endorse_core::backend::{CryptoBackend, RustCrypto};
+use endorse_core::tlog::{self, Tree};
 
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_endorse-server"))
@@ -70,7 +72,17 @@ fn check_log_counts_a_whole_log_and_finds_a_break() {
     std::fs::write(&path, lines.join("\n") + "\n").unwrap();
     let out = run(&["check-log", shown]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out), format!("{shown}: 3 lines, chained\n"));
+    let mut tree = Tree::new();
+    for line in &lines {
+        tree.push(tlog::leaf_hash(line.as_bytes()));
+    }
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{shown}: 3 lines, chained; the root of their tree is {}\n",
+            Base64::encode_string(&tree.root())
+        )
+    );
 
     lines[1] = lines[1].replace("refused", "signed");
     std::fs::write(&path, lines.join("\n") + "\n").unwrap();

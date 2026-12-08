@@ -58,7 +58,7 @@ fn a_ticket_can_be_checked_on_later() {
     assert!(
         done.items
             .iter()
-            .all(|i| matches!(i, ItemState::Done { signature } if signature.len() == 64))
+            .all(|i| matches!(i, ItemState::Done { signature, .. } if signature.len() == 64))
     );
 }
 

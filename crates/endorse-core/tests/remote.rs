@@ -15,6 +15,7 @@ use der::Encode;
 use endorse_core::authenticode::{self, SignOptions, Signature, Subject};
 use endorse_core::backend::RustCrypto;
 use endorse_core::remote::{RemoteKey, RemoteOptions, TokenSource};
+use endorse_core::tlog::{self, Checkpoint, Signer, Tree, Verifier};
 use endorse_core::web::{Method, Request, Response, Web};
 use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 use serde_json::{Value, json};
@@ -89,6 +90,110 @@ struct Fake {
     github_tokens: Cell<usize>,
     /// The request last sent for signing, to sign once it is "finished".
     pending: RefCell<Option<Value>>,
+    /// An audit log whose proofs come with each signature, if any.
+    audit: Option<FakeLog>,
+}
+
+/// What the fake log gets wrong in its proofs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Spoil {
+    Nothing,
+    OtherSignature,
+    NotSigned,
+    FlippedProof,
+    WrongIndex,
+    SizeDiffers,
+    OtherKey,
+    OtherOrigin,
+    NoProof,
+}
+
+/// The log's name, and its key's.
+const ORIGIN: &str = "sign.example.test";
+
+/// The server's audit log, as far as proofs go: a tree, and a key that
+/// signs its checkpoints.
+struct FakeLog {
+    signer: Signer,
+    tree: RefCell<Tree>,
+    spoil: Cell<Spoil>,
+}
+
+impl FakeLog {
+    /// A log that already has a few lines.
+    fn new() -> Self {
+        let mut tree = Tree::new();
+        for i in 0..5 {
+            tree.push(tlog::leaf_hash(
+                format!("{{\"event\":\"refused\",\"n\":{i}}}").as_bytes(),
+            ));
+        }
+        Self {
+            signer: Signer::from_seed(ORIGIN, &[5; 32]).unwrap(),
+            tree: RefCell::new(tree),
+            spoil: Cell::new(Spoil::Nothing),
+        }
+    }
+
+    fn key(&self) -> Verifier {
+        self.signer.verifier()
+    }
+
+    /// Records `signature` and gives the proof of it, spoilt as told.
+    fn record(&self, signature: &str) -> Option<Value> {
+        let spoil = self.spoil.get();
+        if spoil == Spoil::NoProof {
+            return None;
+        }
+        let logged = match spoil {
+            Spoil::OtherSignature => Base64::encode_string(&[1; 256]),
+            _ => signature.to_string(),
+        };
+        let event = if spoil == Spoil::NotSigned {
+            "failed"
+        } else {
+            "signed"
+        };
+        let line = json!({"event": event, "signature": logged, "prev": "0".repeat(64)}).to_string();
+        let mut tree = self.tree.borrow_mut();
+        tree.push(tlog::leaf_hash(line.as_bytes()));
+        let size = tree.size();
+        let mut index = size - 1;
+        let mut proof = tree.inclusion_proof(index, size).unwrap();
+        match spoil {
+            Spoil::FlippedProof => proof[1][7] ^= 0x10,
+            Spoil::WrongIndex => index -= 1,
+            _ => {}
+        }
+        let checkpoint = Checkpoint {
+            origin: if spoil == Spoil::OtherOrigin {
+                "other.example".into()
+            } else {
+                ORIGIN.into()
+            },
+            size: if spoil == Spoil::SizeDiffers {
+                size + 1
+            } else {
+                size
+            },
+            root: tree.root(),
+        };
+        let other = Signer::from_seed(ORIGIN, &[6; 32]).unwrap();
+        let signer = if spoil == Spoil::OtherKey {
+            &other
+        } else {
+            &self.signer
+        };
+        let note = tlog::sign_note(&checkpoint.to_text(), &[signer]).unwrap();
+        let proof: Vec<String> = proof.iter().map(|h| Base64::encode_string(h)).collect();
+        Some(json!({
+            "index": index,
+            "size": size,
+            "line": line,
+            "proof": proof,
+            "checkpoint": note,
+        }))
+    }
 }
 
 fn json_response(status: u16, extra: &[(&str, &str)], body: Value) -> Response {
@@ -110,6 +215,14 @@ impl Fake {
             log: RefCell::new(Vec::new()),
             github_tokens: Cell::new(0),
             pending: RefCell::new(None),
+            audit: None,
+        }
+    }
+
+    fn with_log() -> Self {
+        Self {
+            audit: Some(FakeLog::new()),
+            ..Self::new(&[])
         }
     }
 
@@ -154,13 +267,18 @@ impl Fake {
         let signature = test_key()
             .sign(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256), &attributes)
             .unwrap();
+        let signature = Base64::encode_string(&signature);
+        let mut done = json!({"state": "done", "signature": signature});
+        if let Some(log) = self.audit.as_ref().and_then(|a| a.record(&signature)) {
+            done["log"] = log;
+        }
         json_response(
             200,
             &[],
             json!({
                 "ticket": TICKET,
                 "finished": true,
-                "items": [{"state": "done", "signature": Base64::encode_string(&signature)}],
+                "items": [done],
             }),
         )
     }
@@ -277,6 +395,7 @@ fn options(token: TokenSource) -> RemoteOptions {
             "CF-Access-Client-Secret".into(),
             Zeroizing::new(HEADER_VALUE.into()),
         )],
+        log_key: None,
     }
 }
 
@@ -589,4 +708,167 @@ fn headers_go_with_every_request_and_secrets_stay_out_of_errors() {
     for secret in [RUNNER_TOKEN, "github-token-1", HEADER_VALUE] {
         assert!(!err.contains(secret), "{err}");
     }
+}
+
+fn open_pinned(fake: &Fake, key: Option<Verifier>) -> RemoteKey<&Fake> {
+    let options = RemoteOptions {
+        log_key: key,
+        ..options(fixed())
+    };
+    RemoteKey::open_with(fake, &options, sleep, now).unwrap()
+}
+
+#[test]
+fn a_proof_that_the_signature_was_logged_is_checked() {
+    for pinned in [false, true] {
+        let fake = Fake::with_log();
+        let log = fake.audit.as_ref().unwrap();
+        let key = open_pinned(&fake, pinned.then(|| log.key()));
+        assert_eq!(key.log_checkpoint(), None);
+        sign(&key).unwrap();
+        let note = key.log_checkpoint().unwrap();
+        let text = tlog::open_note(&note, &[&log.key()]).unwrap();
+        assert_eq!(Checkpoint::parse(text).unwrap().size, 6);
+    }
+
+    // A server that sends no proof is taken as one from before proofs,
+    // unless the profile names the log's key.
+    let fake = Fake::new(&[]);
+    sign(&open_pinned(&fake, None)).unwrap();
+}
+
+#[test]
+fn a_proof_that_doesnt_hold_is_refused() {
+    let other_key = Signer::from_seed(ORIGIN, &[6; 32]).unwrap().verifier();
+    for (spoil, pinned, expected) in [
+        (
+            Spoil::OtherSignature,
+            false,
+            "its log line records another signature",
+        ),
+        (
+            Spoil::NotSigned,
+            false,
+            "its log line doesn't record a signature",
+        ),
+        (
+            Spoil::FlippedProof,
+            false,
+            "its proof doesn't place its log line at line 6",
+        ),
+        (
+            Spoil::WrongIndex,
+            true,
+            "its proof doesn't place its log line at line 5",
+        ),
+        (
+            Spoil::SizeDiffers,
+            false,
+            "its checkpoint is for 7 lines, but its proof for 6",
+        ),
+        (
+            Spoil::OtherKey,
+            true,
+            "its checkpoint: the note isn't signed by the key sign.example.test+",
+        ),
+        (
+            Spoil::OtherOrigin,
+            true,
+            "its checkpoint is for the log \"other.example\", not \"sign.example.test\"",
+        ),
+        (Spoil::NoProof, true, "the server gave no proof"),
+    ] {
+        let fake = Fake::with_log();
+        let log = fake.audit.as_ref().unwrap();
+        log.spoil.set(spoil);
+        let key = open_pinned(&fake, pinned.then(|| log.key()));
+        let err = sign(&key).unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "the signing server's answer doesn't prove the signature was recorded in its \
+                 audit log: "
+            ),
+            "{spoil:?}: {err}"
+        );
+        assert!(err.contains(expected), "{spoil:?}: {err}");
+        assert_eq!(key.log_checkpoint(), None, "{spoil:?}");
+    }
+
+    // The log's own key, when the profile pins another.
+    let fake = Fake::with_log();
+    let key = open_pinned(&fake, Some(other_key.clone()));
+    let err = sign(&key).unwrap_err().to_string();
+    assert!(
+        err.contains(&format!(
+            "its checkpoint: the note isn't signed by the key {}",
+            other_key.to_text()
+        )),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_proof_with_too_many_or_wrong_hashes_is_refused() {
+    let item = |proof: Value| {
+        json!({"state": "done", "signature": "AAAA", "log": {
+            "index": 0, "size": 1, "line": "{}", "proof": proof, "checkpoint": "x",
+        }})
+    };
+    for (proof, expected) in [
+        (
+            json!(vec![Base64::encode_string(&[0; 32]); 65]),
+            "its proof has 65 hashes",
+        ),
+        (
+            json!([Base64::encode_string(&[0; 31])]),
+            "isn't 32 bytes in base64",
+        ),
+        (json!(["not base64"]), "isn't 32 bytes in base64"),
+    ] {
+        let fake = FakeItem(item(proof));
+        let key = RemoteKey::open_with(&fake, &options(fixed()), sleep, now).unwrap();
+        let err = sign(&key).unwrap_err().to_string();
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
+/// Answers every signing request with one item, as given.
+struct FakeItem(Value);
+
+impl Web for FakeItem {
+    fn send(&self, request: &Request) -> Result<Response, String> {
+        if request.method == Method::Get {
+            return Fake::new(&[]).send(request);
+        }
+        Ok(json_response(
+            200,
+            &[],
+            json!({"ticket": TICKET, "finished": true, "items": [self.0]}),
+        ))
+    }
+}
+
+#[test]
+fn the_largest_checkpoint_is_kept() {
+    let fake = Fake::with_log();
+    let log = fake.audit.as_ref().unwrap();
+    let key = open_pinned(&fake, Some(log.key()));
+    for _ in 0..3 {
+        sign(&key).unwrap();
+    }
+    let note = key.log_checkpoint().unwrap();
+    let text = tlog::open_note(&note, &[&log.key()]).unwrap();
+    assert_eq!(Checkpoint::parse(text).unwrap().size, 8);
+
+    // A proof under an older checkpoint still holds, but the newer one is
+    // kept.
+    *log.tree.borrow_mut() = {
+        let mut tree = Tree::new();
+        for i in 0..2 {
+            tree.push(tlog::leaf_hash(format!("{{\"n\":{i}}}").as_bytes()));
+        }
+        tree
+    };
+    sign(&key).unwrap();
+    assert_eq!(key.log_checkpoint(), Some(note));
 }

@@ -2483,6 +2483,7 @@ fn remote_parts(r: &Resolved) -> (&str, &str, Option<&str>, Vec<(&str, &str)>) {
         key,
         token,
         headers,
+        ..
     } = &r.provider
     else {
         panic!("not a remote profile: {:?}", r.provider);
@@ -2590,6 +2591,57 @@ fn a_projects_file_may_name_a_server_but_not_say_what_it_is_sent() {
     );
     let err = with_user(&text, "").unwrap_err().to_string();
     assert!(err.contains(USER_PATH), "{err}");
+}
+
+/// A log key as endorse-server says it: the test key of
+/// endorse-core's tlog fixture.
+const LOG_KEY: &str = "endorse-test-log+fc218395+AQhciiFegXzFgjJuMQQw80zIbKMZfHU1ua6gUA+t5DgC";
+
+#[test]
+fn a_remote_profiles_log_key_is_checked_as_the_file_is_read() {
+    let text = format!("{REMOTE}log_key = \"{LOG_KEY}\"\n");
+    // Public, so a project's file may set it.
+    let cfg = Config::parse(&text, Path::new("/project/endorse.toml")).unwrap();
+    let r = resolve_plain(&cfg, "codesign", &[]).unwrap();
+    let Provider::Remote { log_key, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    let log_key = log_key.as_ref().unwrap();
+    assert_eq!(log_key.to_text(), LOG_KEY);
+    assert_eq!(log_key.name(), "endorse-test-log");
+
+    let r = resolve_plain(&config(REMOTE).unwrap(), "codesign", &[]).unwrap();
+    assert!(matches!(
+        &r.provider,
+        Provider::Remote { log_key: None, .. }
+    ));
+
+    for bad in [
+        "",
+        "endorse-test-log",
+        &LOG_KEY.replace("fc218395", "fc218396"),
+        &LOG_KEY[..LOG_KEY.len() - 2],
+        "${env.LOG_KEY}",
+    ] {
+        let err = config(&format!("{REMOTE}log_key = \"{bad}\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!(
+                "`log_key` is {bad:?}, which isn't the server's audit log key"
+            )),
+            "{bad}: {err}"
+        );
+    }
+    let err = config(&format!(
+        "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nlog_key = \"{LOG_KEY}\"\n"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("`log_key` is for the remote provider, not file"),
+        "{err}"
+    );
 }
 
 const USER_SERVER: &str = r#"

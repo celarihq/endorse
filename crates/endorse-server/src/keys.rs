@@ -17,7 +17,7 @@ use x509_cert::der::Encode;
 use crate::audit::{Log, hex};
 use crate::config::Settings;
 use crate::tickets::{SlotState, Tickets};
-use crate::{Error, Hooks, KeyInfo};
+use crate::{Error, Hooks, KeyInfo, Receipt};
 
 /// How many of a key's latest signatures its average is taken over.
 const MEASURED: usize = 8;
@@ -241,8 +241,8 @@ fn sign_ticket(context: &Context, key: &dyn KeySource, id: &str) {
         let outcome = match result {
             Ok(signature) => {
                 lock(&context.stats).record(took);
-                if write_ended(context, started.record, Ok(&signature)) {
-                    SlotState::Done(signature)
+                if let Some(receipt) = write_ended(context, started.record, Ok(&signature)) {
+                    SlotState::Done(signature, receipt)
                 } else {
                     (context.notes)(&format!(
                         "key \"{}\": a signature for ticket {id}, item {}, was made but \
@@ -267,13 +267,13 @@ fn sign_ticket(context: &Context, key: &dyn KeySource, id: &str) {
     }
 }
 
-/// Writes the log line for an item that was signed or failed; `false` if
-/// it couldn't be.
+/// Writes the log line for an item that was signed or failed, and gives
+/// the proof that it is in the log; `None` if it couldn't be written.
 fn write_ended(
     context: &Context,
     mut record: serde_json::Map<String, Value>,
     outcome: Result<&[u8], &str>,
-) -> bool {
+) -> Option<Receipt> {
     use base64ct::{Base64, Encoding};
     record.insert("time".into(), Value::from((context.now)()));
     match outcome {

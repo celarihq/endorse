@@ -17,7 +17,10 @@ certum = ["dep:hmac", "dep:serde_json", "dep:sha1", "rustcrypto"]
 # Azure Artifact Signing, over an HTTP client the caller gives.
 azure = ["dep:base64ct", "dep:serde_json", "oidc", "rustcrypto"]
 # Signing through an endorse-server, over an HTTP client the caller gives.
-remote = ["dep:base64ct", "dep:serde_json", "oidc", "rustcrypto"]
+remote = ["dep:base64ct", "dep:serde_json", "oidc", "rustcrypto", "tlog"]
+# Transparency logs: Merkle trees, checkpoints and signed notes, as Go's
+# golang.org/x/mod/sumdb keeps them.
+tlog = ["dep:base64ct", "dep:curve25519-dalek", "dep:ed25519-dalek", "dep:sha2"]
 # Checking OpenID Connect ID tokens, and getting GitHub Actions' ID token.
 oidc = ["dep:base64ct", "dep:serde_json", "rustcrypto"]
 # Windows Installer files (MSI, MSP, MST), which are OLE compound files.
@@ -66,5 +69,8 @@ workspace = true
 [dev-dependencies]
 # An independent Minisign verifier, to check our signatures against.
 minisign-verify = "0.3.0"
+# Reads tlog.json, the fixture Go wrote; already a dependency of the remote
+# client.
+serde_json = "1.0.154"
 # Only to set a storage's class ID in a test; already in the tree through cfb.
 uuid = "1.29.3"

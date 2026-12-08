@@ -3192,6 +3192,11 @@ mod through_a_server {
     /// picks, holding the RSA test key as `codesign`; its tokens must be
     /// made out to `audience`. It serves until the tests end.
     fn start_server(p: &Project, audience: &str) -> SocketAddr {
+        start_server_with_key(p, audience).0
+    }
+
+    /// As [`start_server`], with the server's audit log key.
+    fn start_server_with_key(p: &Project, audience: &str) -> (SocketAddr, String) {
         let dir = p.0.join("server");
         fs::create_dir_all(&dir).unwrap();
         let keys = p.0.join("keys");
@@ -3247,6 +3252,7 @@ keys = ["codesign", "other"]
             notes: Arc::new(|_| {}),
         };
         let server = Arc::new(Server::start(&config, deps).unwrap());
+        let log_key = server.log_key();
         let (bound, address) = mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -3260,7 +3266,7 @@ keys = ["codesign", "other"]
                 listening.run().await;
             });
         });
-        address.recv().unwrap()
+        (address.recv().unwrap(), log_key)
     }
 
     /// A project whose `codesign` profile signs through the server at
@@ -3373,5 +3379,121 @@ keys = ["codesign", "other"]
                 && err.contains("user-config.toml"),
             "{err}"
         );
+    }
+
+    const CHECKPOINT_SAID: &str = " recorded these signatures in its audit log; keep this \
+                                   checkpoint to check the log against later:\n";
+
+    /// The checkpoint printed after `CHECKPOINT_SAID`: its lines up to and
+    /// including the first signature line.
+    fn printed_checkpoint(err: &str) -> &str {
+        let (_, rest) = err.split_once(CHECKPOINT_SAID).unwrap();
+        let mut end = 0;
+        for line in rest.split_inclusive('\n') {
+            end += line.len();
+            if line.starts_with('\u{2014}') {
+                break;
+            }
+        }
+        &rest[..end]
+    }
+
+    /// A project like [`project`]'s, whose profile names `log_key`.
+    fn pinned_project(name: &str, address: SocketAddr, log_key: &str) -> Project {
+        let p = project(name, address, None);
+        let toml = fs::read_to_string(p.0.join("endorse.toml")).unwrap();
+        fs::write(
+            p.0.join("endorse.toml"),
+            format!("{toml}log_key = \"{log_key}\"\n"),
+        )
+        .unwrap();
+        p
+    }
+
+    #[test]
+    fn the_logs_checkpoint_is_shown_once_after_signing() {
+        use endorse_core::tlog::{Checkpoint, Verifier, open_note};
+
+        let p = Project::new("remote-checkpoint-server", "");
+        let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
+        let p = project("remote-checkpoint", address, None);
+        let second = p.0.join("build").join("out").join("second.exe");
+        fs::copy(p.app(), &second).unwrap();
+        let token = token();
+        let out = p.run(
+            &["sign", "--no-timestamp", "app.exe", "second.exe"],
+            &[("TEST_SIGN_TOKEN", &token)],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert_eq!(err.matches(CHECKPOINT_SAID).count(), 1, "{err}");
+        assert!(
+            err.starts_with(&format!("http://{address}{CHECKPOINT_SAID}")),
+            "{err}"
+        );
+        assert!(!err.contains("log_key"), "{err}");
+        let note = printed_checkpoint(&err);
+        let key = Verifier::parse(&log_key).unwrap();
+        let checkpoint = Checkpoint::parse(open_note(note, &[&key]).unwrap()).unwrap();
+        assert_eq!(checkpoint.origin, "sign.example.com");
+        assert_eq!(checkpoint.size, 2);
+
+        // Under -v, that its signature wasn't checked, and where the key is.
+        fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), p.app()).unwrap();
+        let out = p.run(
+            &["-v", "sign", "--no-timestamp", "app.exe"],
+            &[("TEST_SIGN_TOKEN", &token)],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!(
+                "the checkpoint's signature wasn't checked, since profile \"codesign\" has no \
+                 `log_key`; GET http://{address}/v1/log gives the log's key\n"
+            )),
+            "{err}"
+        );
+        let note = printed_checkpoint(&err);
+        let checkpoint = Checkpoint::parse(open_note(note, &[&key]).unwrap()).unwrap();
+        assert_eq!(checkpoint.size, 3);
+    }
+
+    #[test]
+    fn a_profile_with_the_logs_key_checks_it() {
+        let p = Project::new("remote-log-key-server", "");
+        let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
+
+        let p = pinned_project("remote-log-key", address, &log_key);
+        let out = p.run(
+            &["-v", "sign", "--no-timestamp", "app.exe"],
+            &[("TEST_SIGN_TOKEN", &token())],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(p.is_signed());
+        let err = stderr(&out);
+        assert_eq!(err.matches(CHECKPOINT_SAID).count(), 1, "{err}");
+        assert!(!err.contains("wasn't checked"), "{err}");
+
+        // Another log's key: nothing is signed or shown.
+        let other = endorse_core::tlog::Signer::from_seed("sign.example.com", &[3; 32])
+            .unwrap()
+            .verifier()
+            .to_text();
+        let p = pinned_project("remote-wrong-log-key", address, &other);
+        let out = p.run(
+            &["sign", "--no-timestamp", "app.exe"],
+            &[("TEST_SIGN_TOKEN", &token())],
+        );
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(
+            err.contains(
+                "the signing server's answer doesn't prove the signature was recorded in its \
+                 audit log: its checkpoint: the note isn't signed by the key"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains(CHECKPOINT_SAID), "{err}");
+        assert!(!p.is_signed());
     }
 }

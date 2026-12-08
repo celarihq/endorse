@@ -10,7 +10,7 @@ publish.workspace = true
 base64ct = { version = "1.8.3", features = ["alloc"] }
 clap = { version = "4.6.10", features = ["derive"] }
 endorse-config.workspace = true
-endorse-core = { workspace = true, features = ["azure", "certum", "minisign", "oidc", "pkcs11"] }
+endorse-core = { workspace = true, features = ["azure", "certum", "minisign", "oidc", "pkcs11", "tlog"] }
 endorse-keys.workspace = true
 getrandom = "0.4.3"
 http-body-util = "0.1.5"

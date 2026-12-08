@@ -9,6 +9,10 @@
 //! | `POST /v1/keys/{name}/signatures` | a new ticket |
 //! | `GET /v1/tickets/{id}` | the ticket, once finished or after a wait |
 //! | `DELETE /v1/tickets/{id}` | the ticket, its waiting items withdrawn |
+//! | `GET /v1/log` | the audit log's public key and latest checkpoint |
+//!
+//! A signed item comes with `log`: its audit log line, the line's place in
+//! the log's tree, the inclusion proof and the checkpoint it is under.
 //!
 //! Every call into the core runs on a blocking thread: checking a token can
 //! fetch an issuer's keys, and a submission waits for its signatures.
@@ -263,6 +267,7 @@ enum Route {
     Keys,
     Sign(String),
     Ticket(String),
+    Log,
 }
 
 impl Route {
@@ -271,6 +276,7 @@ impl Route {
         Some(match parts.as_slice() {
             ["health"] => Self::Health,
             ["keys"] => Self::Keys,
+            ["log"] => Self::Log,
             ["keys", name, "signatures"] => Self::Sign(decode(name)?),
             ["tickets", id] => Self::Ticket(decode(id)?),
             _ => return None,
@@ -279,7 +285,7 @@ impl Route {
 
     fn methods(&self) -> &'static [Method] {
         match self {
-            Self::Health | Self::Keys => &[Method::GET],
+            Self::Health | Self::Keys | Self::Log => &[Method::GET],
             Self::Sign(_) => &[Method::POST],
             Self::Ticket(_) => &[Method::GET, Method::DELETE],
         }
@@ -360,6 +366,15 @@ impl Shared {
                 let keys = self.blocking(move |server| server.keys(&who)).await?;
                 let keys: Vec<Value> = keys.iter().filter_map(key_json).collect();
                 Ok(json(StatusCode::OK, &json!({ "keys": keys })))
+            }
+            Route::Log => {
+                let (key, checkpoint) = self
+                    .blocking(|server| (server.log_key(), server.log_checkpoint()))
+                    .await?;
+                Ok(json(
+                    StatusCode::OK,
+                    &json!({ "key": key, "checkpoint": checkpoint }),
+                ))
             }
             Route::Sign(key) => {
                 let idempotency_key = idempotency_key(&parts.headers)?;
@@ -646,9 +661,22 @@ fn ticket(view: TicketView) -> Answer {
         .iter()
         .map(|item| match item {
             ItemState::Waiting => json!({ "state": "waiting" }),
-            ItemState::Done { signature } => json!({
+            // The line goes as it is in the log, already through
+            // `redact::text`: any change would spoil its proof.
+            ItemState::Done { signature, receipt } => json!({
                 "state": "done",
                 "signature": Base64::encode_string(signature),
+                "log": {
+                    "index": receipt.index,
+                    "size": receipt.size,
+                    "line": receipt.line,
+                    "proof": receipt
+                        .proof
+                        .iter()
+                        .map(|hash| Base64::encode_string(hash))
+                        .collect::<Vec<_>>(),
+                    "checkpoint": receipt.checkpoint,
+                },
             }),
             ItemState::Failed { message } => json!({
                 "state": "failed",

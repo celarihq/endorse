@@ -4,6 +4,10 @@ rust = { version = "1.100.1", components = "clippy,rustfmt", targets = "i686-pc-
 # 0.12, not 2.x: its Ed25519 signatures are deterministic, so endorse's can be
 # compared with them byte for byte. 2.0.0 adds random noise to each signature.
 minisign = "0.12"
+# The reference for the audit log's Merkle tree and signed notes: its
+# golang.org/x/mod/sumdb makes tlog.json (see tests/fixtures/make.sh and
+# tests/fixtures/tlog). Only for making fixtures; the build doesn't use it.
+go = "1.27.4"
 
 [tasks.check]
 description = "Format check, lints and tests"

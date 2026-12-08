@@ -10,7 +10,11 @@
 //! ([`endorse_core::request::check`]), and against the key's profile,
 //! before anything is queued; then each key's thread signs its tickets in
 //! turn. Everything signed, failed or refused is written to an audit log
-//! whose lines are chained by hash ([`verify`]).
+//! whose lines are chained by hash ([`verify`]) and held in a Merkle tree,
+//! whose checkpoints the server signs and copies to its anchors. Each
+//! signature goes out with the proof that its line is in the log
+//! ([`Receipt`]), and the log is checked against its checkpoints at start
+//! and by [`check_log`].
 //!
 //! Nothing here prints: messages go to the sink the caller gives in
 //! [`Deps`], and no secret (a token, a PIN, a password) reaches one, an
@@ -18,6 +22,7 @@
 //! recorded as they are read, and everything the server says, logs or
 //! answers goes through [`endorse_keys::redact::text`] on its way out.
 
+mod anchors;
 mod audit;
 mod config;
 pub mod http;
@@ -37,16 +42,18 @@ use std::time::Duration;
 use endorse_config::Format;
 use endorse_core::backend::{CryptoBackend, RustCrypto};
 use endorse_core::request::{self, Checked, Request};
+use endorse_core::tlog::Hash;
 use endorse_core::web::Web;
 use endorse_core::{KeyAlgorithm, KeySource, Scheme};
 use endorse_keys::redact;
 use serde_json::{Map, Value};
 use x509_cert::Certificate;
 
-pub use audit::verify;
+pub use audit::{LogCheck, check_log, verify};
 pub use identity::Principal;
 
-use audit::{Log, hex};
+use anchors::{Anchor, Anchoring, FileAnchor, Queue};
+use audit::{Log, beside, hex};
 use config::{Settings, Strictness};
 use identity::Issuers;
 use keys::{Facts, Keys, lock};
@@ -120,6 +127,8 @@ pub(crate) struct Hooks {
     pub opened: Option<Arc<dyn Fn(Option<u64>) -> Result<Option<u64>, String> + Send + Sync>>,
     /// Makes the audit log's writes fail while it says so.
     pub fail_log_writes: Option<audit::FailWrites>,
+    /// An anchor after the configured ones.
+    pub anchor: Option<Arc<dyn Anchor + Sync>>,
 }
 
 /// Why a request was refused.
@@ -259,8 +268,30 @@ pub struct TicketView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemState {
     Waiting,
-    Done { signature: Vec<u8> },
-    Failed { message: String },
+    Done {
+        signature: Vec<u8>,
+        receipt: Receipt,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// The proof that a signature was written to the audit log: its line, and
+/// the line's place in the log's tree under a checkpoint signed when it
+/// was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    /// The line's place in the log, from 0.
+    pub index: u64,
+    /// The number of lines the checkpoint covers: `index + 1`.
+    pub size: u64,
+    /// The line, without its line break.
+    pub line: String,
+    /// The inclusion proof of the line in the tree of `size` lines.
+    pub proof: Vec<Hash>,
+    /// The checkpoint, as a signed note.
+    pub checkpoint: String,
 }
 
 /// The signing server.
@@ -271,6 +302,10 @@ pub struct Server {
     tickets: Arc<Tickets>,
     log: Arc<Log>,
     keys: Keys,
+    /// Kept only to be dropped, which stops the anchors' thread. Last, so
+    /// the key threads have stopped, and written what they will, before the
+    /// anchors are given the last checkpoint.
+    _anchoring: Anchoring,
 }
 
 impl Server {
@@ -290,7 +325,33 @@ impl Server {
 
     fn open(config_path: &Path, deps: Deps, hooks: Hooks) -> Result<Server, Error> {
         let settings = Arc::new(Settings::load(config_path)?);
-        let log = Arc::new(Log::open(&settings.log, hooks.fail_log_writes.clone())?);
+        let mut anchors: Vec<Box<dyn Anchor>> =
+            vec![Box::new(FileAnchor(beside(&settings.log, "checkpoint")))];
+        for path in &settings.anchors {
+            anchors.push(Box::new(FileAnchor(path.clone())));
+        }
+        if let Some(anchor) = &hooks.anchor {
+            anchors.push(Box::new(anchor.clone()));
+        }
+        let (queue, receiver) = Queue::new();
+        let anchoring_queue = queue.handle();
+        let log = Arc::new(Log::open(
+            &settings.log,
+            &settings.url,
+            &anchors,
+            queue,
+            hooks.fail_log_writes.clone(),
+            &*deps.notes,
+        )?);
+        let anchoring = Anchoring::start(
+            anchors,
+            &anchoring_queue,
+            receiver,
+            log.clone(),
+            deps.now.clone(),
+            deps.notes.clone(),
+        )?;
+        (deps.notes)(&format!("the audit log's public key: {}", log.public_key()));
         let tickets = Arc::new(Tickets::new());
         let keys = Keys::start(&settings, &tickets, &log, &deps, &hooks)?;
         Ok(Server {
@@ -300,7 +361,25 @@ impl Server {
             tickets,
             log,
             keys,
+            _anchoring: anchoring,
         })
+    }
+
+    /// The audit log's public key, which opens its checkpoints, as Go's
+    /// `sumdb/note` writes it.
+    pub fn log_key(&self) -> String {
+        self.log.public_key()
+    }
+
+    /// The audit log's latest checkpoint, as a signed note.
+    pub fn log_checkpoint(&self) -> String {
+        self.log.checkpoint()
+    }
+
+    /// Waits until the anchors have been given the latest checkpoint.
+    #[cfg(test)]
+    pub(crate) fn wait_for_anchors(&self) {
+        self.log.wait_for_anchors();
     }
 
     /// The addresses to serve on.

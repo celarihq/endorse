@@ -21,6 +21,7 @@ use endorse_core::authenticode::{self, SignOptions};
 use endorse_core::backend::RustCrypto;
 use endorse_core::minisign;
 use endorse_core::timestamp::{Rfc3161, Timestamper};
+use endorse_core::tlog;
 use endorse_keys::http::Http;
 use endorse_keys::{
     LoadedKey, Notes, Opened, complete_chain, load_key_file, open_provider, session_cache,
@@ -372,6 +373,7 @@ struct AuthenticodePlan {
     append: bool,
     /// The profile it comes from, for messages; `None` with --key.
     profile: Option<String>,
+    server: Option<SigningServer>,
 }
 
 struct MinisignPlan {
@@ -379,6 +381,32 @@ struct MinisignPlan {
     /// The key ID and public key the signatures name.
     public: minisign::PublicKey,
     options: minisign::SignOptions,
+    server: Option<SigningServer>,
+}
+
+/// The signing server a step's key is on, whose audit log records its
+/// signatures.
+struct SigningServer {
+    url: String,
+    profile: String,
+    /// Whether the profile names the log's key, which every checkpoint is
+    /// then checked with.
+    log_key: bool,
+}
+
+impl SigningServer {
+    fn of(resolved: &Resolved) -> Option<Self> {
+        match &resolved.provider {
+            Provider::Remote {
+                server, log_key, ..
+            } => Some(Self {
+                url: server.clone(),
+                profile: resolved.name.clone(),
+                log_key: log_key.is_some(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Refuses flags for a format the run has no step in, before anything is
@@ -770,6 +798,7 @@ fn plan_key(cli: &Cli, args: &SignArgs, step: &Step<'_>) -> Result<Plan, String>
                         trusted_comment: args.trusted_comment.clone(),
                         untrusted_comment: None,
                     },
+                    server: None,
                 }),
             })
         }
@@ -912,6 +941,7 @@ fn plan_profiles(
                     .or_else(|| r.trusted_comment.clone()),
                 untrusted_comment: None,
             },
+            server: SigningServer::of(r),
         }),
     })
 }
@@ -1044,6 +1074,7 @@ fn authenticode_plan(
         timestamp,
         append,
         profile: profile.map(|p| p.name.clone()),
+        server: profile.and_then(SigningServer::of),
     }
 }
 
@@ -1155,7 +1186,7 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
         .iter()
         .map(|c| c.as_ref().map(|t| t as &dyn Timestamper))
         .collect();
-    for (file, todo) in args.files.iter().zip(&todo) {
+    let signed = args.files.iter().zip(&todo).try_for_each(|(file, todo)| {
         sign_one(
             cli,
             args,
@@ -1164,9 +1195,57 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
             file,
             *todo,
             authenticode_in_run,
-        )?;
+        )
+    });
+    // Also after a failure: what was signed before it is in the log.
+    show_checkpoints(cli, &plan);
+    signed
+}
+
+/// For each signing server this run signed through, the checkpoint of its
+/// audit log that the signatures were proved to be in, printed whole so it
+/// can be kept and the log checked against it later.
+fn show_checkpoints(cli: &Cli, plan: &Plan) {
+    let steps = plan
+        .authenticode
+        .iter()
+        .map(|a| (a.key.as_ref(), a.server.as_ref()))
+        .chain(
+            plan.minisign
+                .iter()
+                .map(|m| (m.key.as_ref(), m.server.as_ref())),
+        );
+    // One for each server: the one that covers the most of its log.
+    let mut latest: Vec<(&SigningServer, String, u64)> = Vec::new();
+    for (key, server) in steps {
+        let (Some(server), Some(note)) = (server, key.log_checkpoint()) else {
+            continue;
+        };
+        let size = tlog::split_note(&note)
+            .ok()
+            .and_then(|(text, _)| tlog::Checkpoint::parse(text).ok())
+            .map_or(0, |c| c.size);
+        match latest.iter_mut().find(|(s, _, _)| s.url == server.url) {
+            Some(held) if held.2 >= size => {}
+            Some(held) => *held = (server, note, size),
+            None => latest.push((server, note, size)),
+        }
     }
-    Ok(())
+    for (server, note, _) in latest {
+        eprintln!(
+            "{} recorded these signatures in its audit log; keep this checkpoint to check the \
+             log against later:",
+            server.url
+        );
+        eprint!("{note}");
+        if cli.verbose && !server.log_key {
+            eprintln!(
+                "the checkpoint's signature wasn't checked, since profile \"{}\" has no \
+                 `log_key`; GET {}/v1/log gives the log's key",
+                server.profile, server.url
+            );
+        }
+    }
 }
 
 /// Whether two steps' timestamp settings name the same servers, tried the

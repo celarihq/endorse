@@ -400,6 +400,58 @@ fn a_profile_may_not_set_if_signed() {
 }
 
 #[test]
+fn anchors_are_files_of_their_own() {
+    let with = |anchors: &str| format!("{}\n{anchors}", config_text());
+    let anchor = |path: &str| format!("[[anchors]]\ntype = \"file\"\npath = \"{path}\"\n");
+
+    let settings = parse(&with(&format!(
+        "{}{}",
+        anchor("/mnt/backup/endorse.checkpoint"),
+        anchor("copies/endorse.checkpoint")
+    )))
+    .unwrap();
+    assert_eq!(
+        settings.anchors,
+        [
+            // A path from the root stays as it is.
+            Path::new("/mnt/backup/endorse.checkpoint").to_path_buf(),
+            Path::new("/srv").join("copies/endorse.checkpoint"),
+        ]
+    );
+    assert!(parse(&config_text()).unwrap().anchors.is_empty());
+
+    refused(
+        &with("[[anchors]]\ntype = \"s3\"\npath = \"x\"\n"),
+        "[[anchors]] number 1: `type` is \"s3\"; only \"file\" is supported yet",
+    );
+    for anchors in ["[[anchors]]\ntype = \"file\"\n".to_string(), anchor("")] {
+        refused(
+            &with(&anchors),
+            "[[anchors]] number 1: `path` is missing or empty",
+        );
+    }
+    refused(
+        &with(&format!(
+            "{}{}",
+            anchor("a.checkpoint"),
+            anchor("a.checkpoint")
+        )),
+        "[[anchors]] number 2: `path` is /srv",
+    );
+    for (path, what) in [
+        ("audit.jsonl", "the audit log itself"),
+        ("audit.jsonl.checkpoint", "the log's own checkpoint file"),
+        ("audit.jsonl.key", "the log's key file"),
+    ] {
+        refused(&with(&anchor(path)), &format!("which is {what}"));
+    }
+    refused(
+        &with("[[anchors]]\ntype = \"file\"\npath = \"x\"\nfsync = true\n"),
+        "unknown field `fsync`",
+    );
+}
+
+#[test]
 fn a_profile_may_not_set_trusted_comment() {
     refused(
         &changed(

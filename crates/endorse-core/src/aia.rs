@@ -154,6 +154,10 @@ impl KeySource for WithChain {
     ) -> Result<Vec<u8>, Error> {
         self.key.sign_request(scheme, request)
     }
+
+    fn log_checkpoint(&self) -> Option<String> {
+        self.key.log_checkpoint()
+    }
 }
 
 fn subject(cert: &Certificate) -> String {

@@ -5,6 +5,7 @@
 #   sh make.sh            everything
 #   sh make.sh minisign   only the Minisign fixtures (needs only mise's minisign)
 #   sh make.sh oidc       only the OIDC fixtures (needs only OpenSSL)
+#   sh make.sh tlog       only tlog.json (needs only Go)
 set -eu
 # Git Bash would otherwise rewrite "/CN=..." and linker options as paths.
 export MSYS_NO_PATHCONV=1
@@ -118,6 +119,19 @@ oidc_fixtures() {
 }
 if [ "${1:-}" = oidc ]; then
     oidc_fixtures
+    exit 0
+fi
+
+# --- tlog: Merkle tree roots and proofs over 1000 small entries, and a
+# checkpoint signed with a test key, all made by Go's golang.org/x/mod/sumdb
+# (the program and its pinned module are in tlog/), so endorse's tree and
+# notes are checked against code it didn't write. Made at the end of a full
+# run, or alone with `sh make.sh tlog`. ---
+tlog_fixtures() {
+    (cd tlog && go run . ../tlog.json)
+}
+if [ "${1:-}" = tlog ]; then
+    tlog_fixtures
     exit 0
 fi
 
@@ -333,3 +347,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$tmpw/make-msi.ps1" -Ou
 # Last, so a full run makes them too.
 minisign_fixtures
 oidc_fixtures
+tlog_fixtures

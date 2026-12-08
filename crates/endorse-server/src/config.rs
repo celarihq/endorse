@@ -11,6 +11,7 @@ use endorse_config::Config;
 use serde::Deserialize;
 use serde::de::{self, Visitor};
 
+use crate::audit::beside;
 use crate::{Error, Listen};
 
 /// GitHub Actions' issuer, whose workloads must name a repository by number.
@@ -38,6 +39,16 @@ struct FileModel {
     profiles: toml::Table,
     #[serde(default)]
     allow: Vec<AllowModel>,
+    #[serde(default)]
+    anchors: Vec<AnchorModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnchorModel {
+    #[serde(rename = "type")]
+    kind: String,
+    path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -151,6 +162,8 @@ pub(crate) struct Settings {
     pub path: PathBuf,
     pub url: String,
     pub log: PathBuf,
+    /// The files each checkpoint is copied to, besides `<log>.checkpoint`.
+    pub anchors: Vec<PathBuf>,
     pub listen: Vec<Listen>,
     /// Issuer name to URL.
     pub issuers: BTreeMap<String, String>,
@@ -209,6 +222,53 @@ impl Settings {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let log = dir.join(&file.server.log);
+
+        // [[anchors]]
+        let mut anchors: Vec<PathBuf> = Vec::new();
+        let own = [
+            (log.clone(), "the audit log itself"),
+            (beside(&log, "checkpoint"), "the log's own checkpoint file"),
+            (beside(&log, "key"), "the log's key file"),
+        ];
+        for (i, a) in file.anchors.iter().enumerate() {
+            let table = format!("[[anchors]] number {}", i + 1);
+            if a.kind != "file" {
+                return Err(err(
+                    &table,
+                    format!("`type` is {:?}; only \"file\" is supported yet", a.kind),
+                ));
+            }
+            let path = match a.path.as_deref() {
+                None | Some("") => {
+                    return Err(err(
+                        &table,
+                        "`path` is missing or empty; name the file each checkpoint is copied to"
+                            .into(),
+                    ));
+                }
+                Some(path) => dir.join(path),
+            };
+            if let Some((_, what)) = own.iter().find(|(p, _)| *p == path) {
+                return Err(err(
+                    &table,
+                    format!(
+                        "`path` is {}, which is {what}; an anchor must be a file of its own, \
+                         best on another disk or machine",
+                        path.display()
+                    ),
+                ));
+            }
+            if anchors.contains(&path) {
+                return Err(err(
+                    &table,
+                    format!(
+                        "`path` is {}, as an anchor before it; name each file once",
+                        path.display()
+                    ),
+                ));
+            }
+            anchors.push(path);
+        }
 
         // [[listen]]
         if file.listen.is_empty() {
@@ -531,6 +591,7 @@ impl Settings {
             path: path.to_path_buf(),
             url,
             log,
+            anchors,
             listen,
             issuers,
             workloads,

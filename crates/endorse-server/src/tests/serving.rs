@@ -793,6 +793,64 @@ fn values_filled_in_are_hidden_everywhere() {
 }
 
 #[test]
+fn a_signature_comes_with_the_proof_that_it_is_logged() {
+    use endorse_core::tlog::{self, Checkpoint, Verifier};
+
+    let setup = Setup::new("http-log");
+    let running = Running::start(&setup, &config(), LONG);
+    let token = rs256();
+    let sign = "/v1/keys/mini/signatures";
+    for byte in 1..=2 {
+        let reply = running.post(sign, &token, &[], &json!({ "items": [hash_item(byte)] }));
+        assert_eq!(reply.status, 200, "{}", reply.said());
+    }
+    let reply = running.post(sign, &token, &[], &json!({ "items": [hash_item(3)] }));
+    assert_eq!(reply.status, 200, "{}", reply.said());
+    let item = &reply.body["items"][0];
+    let log = &item["log"];
+    assert_eq!(log["index"], 2);
+    assert_eq!(log["size"], 3);
+
+    // The log's key, for anyone the server knows.
+    let answer = running.get("/v1/log", Some(&token));
+    assert_eq!(answer.status, 200, "{}", answer.said());
+    let key = Verifier::parse(answer.body["key"].as_str().unwrap()).unwrap();
+    assert_eq!(key.name(), "sign.example.com");
+    let latest = answer.body["checkpoint"].as_str().unwrap();
+    assert_eq!(latest, log["checkpoint"]);
+
+    let line = log["line"].as_str().unwrap();
+    let logged: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(logged["event"], "signed");
+    assert_eq!(logged["signature"], item["signature"]);
+    let text = tlog::open_note(log["checkpoint"].as_str().unwrap(), &[&key]).unwrap();
+    let checkpoint = Checkpoint::parse(text).unwrap();
+    assert_eq!(checkpoint.size, 3);
+    let proof: Vec<[u8; 32]> = log["proof"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| unb64(h).try_into().unwrap())
+        .collect();
+    assert!(tlog::verify_inclusion(
+        2,
+        3,
+        &tlog::leaf_hash(line.as_bytes()),
+        &proof,
+        &checkpoint.root
+    ));
+    assert_eq!(setup.log_text().lines().nth(2), Some(line));
+
+    // It needs a token, and takes only GET.
+    let answer = running.get("/v1/log", None);
+    assert_eq!(answer.status, 401, "{}", answer.said());
+    assert!(answer.body.get("key").is_none());
+    let answer = running.send("POST", "/v1/log", Some(&token), &[], None);
+    assert_eq!(answer.status, 405, "{}", answer.said());
+    assert_eq!(answer.header("allow"), Some("GET"));
+}
+
+#[test]
 fn listening_is_noted() {
     let setup = Setup::new("http-notes");
     let running = Running::start(&setup, &config(), LONG);

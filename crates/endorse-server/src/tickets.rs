@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use endorse_core::Scheme;
 use serde_json::{Map, Value};
 
-use crate::{ItemState, OwnedRequest, TicketView};
+use crate::{ItemState, OwnedRequest, Receipt, TicketView};
 
 /// How long a finished ticket is kept, in seconds.
 const KEEP_SECS: u64 = 10 * 60;
@@ -33,7 +33,8 @@ pub(crate) struct Slot {
 pub(crate) enum SlotState {
     Waiting,
     Signing,
-    Done(Vec<u8>),
+    /// The signature, and the proof that the log has its line.
+    Done(Vec<u8>, Receipt),
     Failed(String),
 }
 
@@ -296,8 +297,9 @@ fn view_of(
         .iter()
         .map(|s| match &s.state {
             SlotState::Waiting | SlotState::Signing => ItemState::Waiting,
-            SlotState::Done(signature) => ItemState::Done {
+            SlotState::Done(signature, receipt) => ItemState::Done {
                 signature: signature.clone(),
+                receipt: receipt.clone(),
             },
             SlotState::Failed(message) => ItemState::Failed {
                 message: message.clone(),

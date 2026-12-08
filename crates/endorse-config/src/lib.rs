@@ -423,6 +423,17 @@ fn first_placeholder(value: &str) -> Option<String> {
         })
 }
 
+/// A remote profile's `log_key`: the server's audit log key, as
+/// `endorse-server` says it at start and `GET /v1/log` gives it.
+fn log_key(text: &str) -> Result<endorse_core::tlog::Verifier, String> {
+    endorse_core::tlog::Verifier::parse(text).map_err(|e| {
+        format!(
+            "`log_key` is {text:?}, which isn't the server's audit log key, as endorse-server \
+             says it at start and GET /v1/log gives it ({e})"
+        )
+    })
+}
+
 /// `value` with `$$` made `$`, when it has no placeholders (and parses).
 fn plain_text(value: &str) -> Option<String> {
     template::parse(value)
@@ -918,6 +929,9 @@ pub enum Provider {
         token: Option<Zeroizing<String>>,
         /// From the user's `[servers."URL".headers]`.
         headers: Vec<(String, Zeroizing<String>)>,
+        /// The server's audit log key: with it, every signature must come
+        /// with a proof that it is in the log, signed with this key.
+        log_key: Option<endorse_core::tlog::Verifier>,
     },
 }
 
@@ -1514,6 +1528,9 @@ impl<'a> Profile<'a> {
                          provider the signing server holds the key; leave `session` out",
                     ));
                 }
+                if let Some(text) = &m.log_key {
+                    log_key(text).map_err(|e| self.error(e))?;
+                }
             }
             _ => {}
         }
@@ -1610,6 +1627,7 @@ impl<'a> Profile<'a> {
             ("tenant_id", m.tenant_id.is_some(), &["azure"]),
             ("auth", m.auth.is_some(), &["azure"]),
             ("server", m.server.is_some(), &["remote"]),
+            ("log_key", m.log_key.is_some(), &["remote"]),
         ];
         // A remote profile's `key` is the key's name on the server, checked
         // above; the other providers' messages don't mention it.
@@ -1957,6 +1975,12 @@ impl<'a> Profile<'a> {
                         })
                         .transpose()?
                         .unwrap_or_default(),
+                    log_key: m
+                        .log_key
+                        .as_deref()
+                        .map(log_key)
+                        .transpose()
+                        .map_err(|e| self.error(e))?,
                 }
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),

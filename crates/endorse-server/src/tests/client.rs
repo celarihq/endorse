@@ -16,6 +16,7 @@ fn options(running: &Running, key: &str) -> RemoteOptions {
         key: key.into(),
         token: TokenSource::Fixed(Zeroizing::new(rs256())),
         headers: Vec::new(),
+        log_key: None,
     }
 }
 
@@ -78,6 +79,44 @@ fn the_client_signs_every_kind_of_request() {
         err.ends_with("the server lets you use: ec, mini, rsa"),
         "{err}"
     );
+}
+
+#[test]
+fn the_client_checks_the_proof_against_the_logs_key() {
+    use endorse_core::tlog::{self, Signer};
+
+    let setup = Setup::new("client-log");
+    let running = Running::start(&setup, &config(), LONG);
+    let key_file = crate::audit::beside(&setup.log_path(), "key");
+    let log_key = Signer::parse(std::fs::read_to_string(key_file).unwrap().trim())
+        .unwrap()
+        .verifier();
+    let pinned = RemoteOptions {
+        log_key: Some(log_key.clone()),
+        ..options(&running, "ec")
+    };
+    let key = RemoteKey::open(ServiceWeb::new(), &pinned).unwrap();
+    assert_eq!(key.log_checkpoint(), None);
+    sign_authenticode(&key, None).unwrap();
+    sign_authenticode(&key, None).unwrap();
+    let note = key.log_checkpoint().unwrap();
+    let text = tlog::open_note(&note, &[&log_key]).unwrap();
+    assert!(text.starts_with("sign.example.com\n2\n"), "{text}");
+
+    let other = Signer::from_seed("sign.example.com", &[3; 32])
+        .unwrap()
+        .verifier();
+    let wrong = RemoteOptions {
+        log_key: Some(other),
+        ..options(&running, "ec")
+    };
+    let key = RemoteKey::open(ServiceWeb::new(), &wrong).unwrap();
+    let err = sign_authenticode(&key, None).unwrap_err().to_string();
+    assert!(
+        err.contains("doesn't prove the signature was recorded in its audit log"),
+        "{err}"
+    );
+    assert_eq!(key.log_checkpoint(), None);
 }
 
 /// The client's waits, counted; each is a moment, not what was asked.

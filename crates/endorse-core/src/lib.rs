@@ -35,6 +35,8 @@ pub mod pkcs11;
 pub mod remote;
 pub mod request;
 pub mod timestamp;
+#[cfg(feature = "tlog")]
+pub mod tlog;
 #[cfg(feature = "certum")]
 pub mod totp;
 #[cfg(any(feature = "azure", feature = "certum", feature = "oidc"))]
@@ -403,6 +405,13 @@ pub trait KeySource {
         request: &request::Request<'_>,
     ) -> Result<Vec<u8>, Error> {
         self.sign(scheme, &request.message())
+    }
+
+    /// For a key on a signing server: the latest checkpoint of the
+    /// server's audit log that this key's signatures were proved to be in,
+    /// as a signed note. `None` for every other key.
+    fn log_checkpoint(&self) -> Option<String> {
+        None
     }
 }
 

@@ -324,6 +324,7 @@ pub fn open_provider(
             key,
             token,
             headers,
+            log_key,
         } => {
             let token = match token {
                 Some(token) => TokenSource::Fixed(token.clone()),
@@ -352,6 +353,7 @@ pub fn open_provider(
                 key: key.clone(),
                 token,
                 headers: headers.clone(),
+                log_key: log_key.clone(),
             };
             // ServiceWeb follows no redirects, so neither the token nor a
             // header goes anywhere but the server.

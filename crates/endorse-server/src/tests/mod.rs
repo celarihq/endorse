@@ -2,6 +2,7 @@
 //! issuer serving the fixture tokens' keys, and a clock the tests move.
 
 mod auth;
+mod checkpoints;
 mod client;
 mod config;
 mod keys;
@@ -230,6 +231,34 @@ impl KeySource for Watched {
     }
 }
 
+/// An anchor a test can hold back at its gate or make fail; it keeps the
+/// checkpoints it is given.
+#[derive(Default)]
+pub struct TestAnchor {
+    pub gate: Gate,
+    pub fail: AtomicBool,
+    pub kept: Mutex<Vec<String>>,
+}
+
+impl crate::anchors::Anchor for TestAnchor {
+    fn name(&self) -> String {
+        "the test's anchor".into()
+    }
+
+    fn put(&self, note: &str) -> Result<(), String> {
+        self.gate.pass();
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("the test made it fail".into());
+        }
+        self.kept.lock().unwrap().push(note.to_string());
+        Ok(())
+    }
+
+    fn stored(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
 /// A folder of its own for one test, removed afterwards.
 pub struct TempDir(pub PathBuf);
 
@@ -258,6 +287,7 @@ pub struct Setup {
     pub watch: Arc<Watch>,
     /// When not zero, the milliseconds each signature is said to take.
     pub measured_ms: Arc<AtomicU64>,
+    pub anchor: Arc<TestAnchor>,
 }
 
 impl Setup {
@@ -272,6 +302,7 @@ impl Setup {
             notes: Arc::new(Mutex::new(Vec::new())),
             watch: Arc::new(Watch::default()),
             measured_ms: Arc::new(AtomicU64::new(0)),
+            anchor: Arc::new(TestAnchor::default()),
         }
     }
 
@@ -324,6 +355,7 @@ impl Setup {
                 let watch = self.watch.clone();
                 Arc::new(move || watch.log_fails.load(Ordering::SeqCst))
             }),
+            anchor: Some(self.anchor.clone()),
         };
         Server::start_with(&self.config_path(), deps, hooks)
     }
@@ -425,7 +457,7 @@ impl KeySource for ViaServer<'_> {
             .map_err(|r| CoreError::Provider(r.message))?;
         assert!(view.finished);
         match &view.items[..] {
-            [ItemState::Done { signature }] => Ok(signature.clone()),
+            [ItemState::Done { signature, .. }] => Ok(signature.clone()),
             other => Err(CoreError::Provider(format!("{other:?}"))),
         }
     }
