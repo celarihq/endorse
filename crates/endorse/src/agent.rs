@@ -16,6 +16,14 @@
 //! goes to the agent and signatures come back; the key, PINs and tokens
 //! stay in its memory. It exits when stopped or after a spell
 //! with nothing to do.
+//!
+//! The agent signs only what endorse builds. A client sends the structures
+//! a signature is made from (an Authenticode signature's content and signed
+//! attributes, or Minisign's hash, first signature and trusted comment),
+//! and the agent builds them again with endorse's own code
+//! ([`endorse_core::request::check`]); anything that comes out different
+//! is refused. So a process that can reach the socket can't have the key
+//! sign arbitrary bytes.
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -28,6 +36,7 @@ use std::time::Duration;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use endorse_core::backend::{CryptoBackend, RustCrypto};
+use endorse_core::request::{self, Request};
 use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
 #[cfg(windows)]
 use uds_windows::{UnixListener, UnixStream};
@@ -47,8 +56,20 @@ const OP_INFO: u8 = 1;
 // misreading it.
 const OP_STOP: u8 = 3;
 const OP_OPEN: u8 = 4;
-/// A signature over a message: the scheme, then the message.
-const OP_SIGN: u8 = 5;
+// 5 was a signature over any message; it's retired too, so an older client
+// gets "unknown request" and an agent signs only what it can check.
+/// A signature over a request the agent checks first: the scheme, a
+/// format byte, then the request (see `encode_request`).
+const OP_SIGN_REQUEST: u8 = 6;
+
+/// An Authenticode request: the content's length (u32, big-endian), the
+/// content, then the attributes to the end of the frame.
+const FORMAT_AUTHENTICODE: u8 = 1;
+/// Minisign's first signature: the 64-byte hash.
+const FORMAT_MINISIGN_HASH: u8 = 2;
+/// Minisign's second: the hash, the first signature (64 bytes each), then
+/// the trusted comment as UTF-8 to the end of the frame.
+const FORMAT_MINISIGN_GLOBAL: u8 = 3;
 
 const OK: u8 = 0;
 const FAILED: u8 = 1;
@@ -167,6 +188,82 @@ fn scheme_of(kind: u8, digest: u8) -> Option<Scheme> {
         3 => (digest == 0).then_some(Scheme::Ed25519),
         _ => None,
     }
+}
+
+/// The whole `OP_SIGN_REQUEST` frame for `request` under `scheme`.
+fn encode_request(scheme: Scheme, request: &Request<'_>) -> Result<Vec<u8>, Error> {
+    let code = scheme_code(scheme).ok_or_else(|| {
+        Error::Provider(format!("the agent can't be asked for {scheme} signatures"))
+    })?;
+    let mut out = vec![OP_SIGN_REQUEST];
+    out.extend_from_slice(&code);
+    match request {
+        Request::Authenticode {
+            content,
+            attributes,
+        } => {
+            let len = u32::try_from(content.len()).map_err(|_| too_long())?;
+            out.push(FORMAT_AUTHENTICODE);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(content);
+            out.extend_from_slice(attributes);
+        }
+        Request::MinisignHash { hash } => {
+            out.push(FORMAT_MINISIGN_HASH);
+            out.extend_from_slice(&hash[..]);
+        }
+        Request::MinisignGlobal {
+            hash,
+            signature,
+            trusted_comment,
+        } => {
+            out.push(FORMAT_MINISIGN_GLOBAL);
+            out.extend_from_slice(&hash[..]);
+            out.extend_from_slice(&signature[..]);
+            out.extend_from_slice(trusted_comment.as_bytes());
+        }
+    }
+    Ok(out)
+}
+
+fn too_long() -> Error {
+    Error::Provider("the request is too long to sign through the agent".into())
+}
+
+/// The scheme and request in an `OP_SIGN_REQUEST` frame, after the op byte.
+fn decode_request(payload: &[u8]) -> Result<(Scheme, Request<'_>), &'static str> {
+    let [kind, digest, format, rest @ ..] = payload else {
+        return Err("malformed request");
+    };
+    let scheme = scheme_of(*kind, *digest).ok_or("unknown signature scheme")?;
+    let request = match *format {
+        FORMAT_AUTHENTICODE => {
+            let (len, rest) = rest.split_first_chunk::<4>().ok_or("malformed request")?;
+            let len = u32::from_be_bytes(*len) as usize;
+            if rest.len() < len {
+                return Err("malformed request");
+            }
+            let (content, attributes) = rest.split_at(len);
+            Request::Authenticode {
+                content,
+                attributes,
+            }
+        }
+        FORMAT_MINISIGN_HASH => Request::MinisignHash {
+            hash: rest.try_into().map_err(|_| "malformed request")?,
+        },
+        FORMAT_MINISIGN_GLOBAL => {
+            let (hash, rest) = rest.split_first_chunk::<64>().ok_or("malformed request")?;
+            let (signature, comment) = rest.split_first_chunk::<64>().ok_or("malformed request")?;
+            Request::MinisignGlobal {
+                hash,
+                signature,
+                trusted_comment: std::str::from_utf8(comment).map_err(|_| "malformed request")?,
+            }
+        }
+        _ => return Err("malformed request"),
+    };
+    Ok((scheme, request))
 }
 
 fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
@@ -326,14 +423,18 @@ fn answer(
             }
             (out, false)
         }
-        Some((&OP_SIGN, [kind, digest, message @ ..])) => {
+        Some((&OP_SIGN_REQUEST, payload)) => {
             let Some(h) = held else {
                 return (vec![EMPTY], false);
             };
-            let Some(scheme) = scheme_of(*kind, *digest) else {
-                return (failed("unknown signature scheme"), false);
+            let (scheme, request) = match decode_request(payload) {
+                Ok(r) => r,
+                Err(e) => return (failed(e), false),
             };
-            match h.key.sign(scheme, message) {
+            if let Err(e) = request::check::<RustCrypto>(&request, scheme, h.key.as_ref()) {
+                return (failed(&e.to_string()), false);
+            }
+            match h.key.sign_request(scheme, &request) {
                 Ok(signature) => {
                     let mut out = vec![OK];
                     out.extend_from_slice(&signature);
@@ -523,27 +624,32 @@ impl KeySource for AgentKey {
         &self.chain
     }
 
-    fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
+    fn sign(&self, _: Scheme, _: &[u8]) -> Result<Vec<u8>, Error> {
+        Err(Error::Provider(
+            "the agent signs only requests it can check, not bare bytes".into(),
+        ))
+    }
+
+    fn sign_request(&self, scheme: Scheme, request: &Request<'_>) -> Result<Vec<u8>, Error> {
         if !scheme.fits(self.algorithm) {
             return Err(scheme.unfit(self.algorithm));
         }
-        let code = scheme_code(scheme).ok_or_else(|| {
-            Error::Provider(format!("the agent can't be asked for {scheme} signatures"))
-        })?;
-        let mut request = vec![OP_SIGN];
-        request.extend_from_slice(&code);
-        request.extend_from_slice(message);
+        let frame = encode_request(scheme, request)?;
         // The frame's length is checked when it's read; refuse here what
         // the agent would refuse.
-        if request.len() > MAX_FRAME {
-            return Err(Error::Provider(
-                "the message is too long to sign through the agent".into(),
-            ));
+        if frame.len() > MAX_FRAME {
+            return Err(too_long());
         }
-        match call(&mut self.stream.borrow_mut(), &request) {
+        match call(&mut self.stream.borrow_mut(), &frame) {
             Ok(Reply::Ok(signature)) => Ok(signature),
             Ok(Reply::Empty) => Err(Error::Provider(
                 "the agent's login ended while signing; run again to log in".into(),
+            )),
+            // An agent from before requests were checked knows no op 6.
+            Err(e) if e == "unknown request" => Err(Error::Provider(
+                "the running agent is from an older endorse; stop it with `endorse agent stop` \
+                 and run again"
+                    .into(),
             )),
             Err(e) => Err(Error::Provider(format!("the agent: {e}"))),
         }
@@ -722,6 +828,198 @@ mod tests {
         let mut long = reply.clone();
         long.push(0);
         assert!(parse_info(&long).is_none());
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        let hash = [1u8; 64];
+        let signature = [2u8; 64];
+        let rsa = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha384);
+        let cases = [
+            (
+                rsa,
+                Request::Authenticode {
+                    content: b"content",
+                    attributes: b"attributes",
+                },
+            ),
+            (
+                Scheme::Ecdsa(DigestAlgorithm::Sha256),
+                Request::Authenticode {
+                    content: b"",
+                    attributes: b"",
+                },
+            ),
+            (Scheme::Ed25519, Request::MinisignHash { hash: &hash }),
+            (
+                Scheme::Ed25519,
+                Request::MinisignGlobal {
+                    hash: &hash,
+                    signature: &signature,
+                    trusted_comment: "timestamp:1\tfile:é",
+                },
+            ),
+            (
+                Scheme::Ed25519,
+                Request::MinisignGlobal {
+                    hash: &hash,
+                    signature: &signature,
+                    trusted_comment: "",
+                },
+            ),
+        ];
+        for (scheme, request) in cases {
+            let frame = encode_request(scheme, &request).unwrap();
+            assert_eq!(frame[0], OP_SIGN_REQUEST);
+            assert_eq!(decode_request(&frame[1..]), Ok((scheme, request)));
+        }
+
+        // Anything that doesn't parse exactly is malformed.
+        let hash_frame =
+            encode_request(Scheme::Ed25519, &Request::MinisignHash { hash: &hash }).unwrap();
+        let global_frame = encode_request(
+            Scheme::Ed25519,
+            &Request::MinisignGlobal {
+                hash: &hash,
+                signature: &signature,
+                trusted_comment: "x",
+            },
+        )
+        .unwrap();
+        let mut long_hash = hash_frame.clone();
+        long_hash.push(0);
+        let mut bad_utf8 = global_frame.clone();
+        *bad_utf8.last_mut().unwrap() = 0xff;
+        let mut unknown_format = hash_frame.clone();
+        unknown_format[3] = 9;
+        for bad in [
+            &hash_frame[..hash_frame.len() - 1],
+            &long_hash[..],
+            &global_frame[..4 + 127],
+            &bad_utf8[..],
+            &unknown_format[..],
+            &[OP_SIGN_REQUEST, 1, 1, FORMAT_AUTHENTICODE, 0, 0, 0, 5, 1, 2][..],
+            &[OP_SIGN_REQUEST, 1, 1, FORMAT_AUTHENTICODE, 0, 0][..],
+            &[OP_SIGN_REQUEST, 1, 1][..],
+        ] {
+            assert_eq!(
+                decode_request(&bad[1..]),
+                Err("malformed request"),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            decode_request(&[9, 1, FORMAT_MINISIGN_HASH]),
+            Err("unknown signature scheme")
+        );
+    }
+
+    /// A key that keeps the frame for each request it signs.
+    struct Recording {
+        key: endorse_core::file_key::FileKey,
+        frames: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl KeySource for Recording {
+        fn public_key(&self) -> &[u8] {
+            self.key.public_key()
+        }
+        fn key_algorithm(&self) -> KeyAlgorithm {
+            self.key.key_algorithm()
+        }
+        fn certificates(&self) -> &[Certificate] {
+            self.key.certificates()
+        }
+        fn sign(&self, _: Scheme, _: &[u8]) -> Result<Vec<u8>, Error> {
+            panic!("only requests are signed")
+        }
+        fn sign_request(&self, scheme: Scheme, request: &Request<'_>) -> Result<Vec<u8>, Error> {
+            self.frames
+                .borrow_mut()
+                .push(encode_request(scheme, request).unwrap());
+            self.key.sign_request(scheme, request)
+        }
+    }
+
+    fn fixture_key() -> endorse_core::file_key::FileKey {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../endorse-core/tests/fixtures"
+        );
+        endorse_core::file_key::FileKey::from_pem(
+            &std::fs::read_to_string(format!("{dir}/leaf.key")).unwrap(),
+            &std::fs::read_to_string(format!("{dir}/chain.pem")).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn answer_with(held: &mut Option<Held>, request: &[u8]) -> Vec<u8> {
+        let mut open = |_: &[(String, Zeroizing<String>)]| -> Result<(Box<dyn KeySource>, Option<u64>), String> {
+            Err("not in this test".into())
+        };
+        let (reply, stop) = answer(
+            request,
+            held,
+            &mut open,
+            Duration::from_secs(60),
+            &AtomicU64::new(now()),
+        );
+        assert!(!stop);
+        reply
+    }
+
+    #[test]
+    fn the_agent_signs_only_requests_it_can_check() {
+        use endorse_core::authenticode::{self, SignOptions, Subject};
+
+        // The frame a client sends for a real signature.
+        let recording = Recording {
+            key: fixture_key(),
+            frames: RefCell::new(Vec::new()),
+        };
+        let options = SignOptions {
+            description: Some("My App".into()),
+            ..SignOptions::default()
+        };
+        let signed = authenticode::sign::<RustCrypto>(
+            Subject::PeImage,
+            &[0x5a; 32],
+            DigestAlgorithm::Sha256,
+            &recording,
+            &options,
+            None,
+        )
+        .unwrap();
+        let frame = recording.frames.borrow_mut().pop().unwrap();
+
+        let mut held = Some(Held {
+            key: Box::new(fixture_key()),
+            chain: Vec::new(),
+            expires_at: None,
+        });
+        let reply = answer_with(&mut held, &frame);
+        assert_eq!(reply[0], OK, "{}", String::from_utf8_lossy(&reply[1..]));
+        assert_eq!(reply[1..], signed.signature_value);
+
+        // One byte of the attributes changed: refused, and not signed.
+        let mut tampered = frame.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        let reply = answer_with(&mut held, &tampered);
+        assert_eq!(reply[0], FAILED);
+        assert!(
+            String::from_utf8_lossy(&reply[1..]).contains("the request's"),
+            "{}",
+            String::from_utf8_lossy(&reply[1..])
+        );
+
+        // The retired signature over any message.
+        let mut raw = vec![5, 1, 1];
+        raw.extend_from_slice(b"anything at all");
+        let reply = answer_with(&mut held, &raw);
+        assert_eq!(reply, failed("unknown request"));
+
+        // With no key, the client is told to log in, whatever it asks.
+        assert_eq!(answer_with(&mut None, &frame), [EMPTY]);
     }
 
     #[test]

@@ -144,6 +144,16 @@ impl KeySource for WithChain {
     fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
         self.key.sign(scheme, message)
     }
+
+    // Passed on whole, so a key that checks requests elsewhere (an agent)
+    // still gets them rather than bare bytes.
+    fn sign_request(
+        &self,
+        scheme: Scheme,
+        request: &crate::request::Request<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        self.key.sign_request(scheme, request)
+    }
 }
 
 fn subject(cert: &Certificate) -> String {

@@ -19,6 +19,7 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use x509_cert::Certificate;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::request::{Checked, Request};
 use crate::{Error, KeyAlgorithm, KeySource, Scheme};
 
 /// What a signature file is named after: `app.exe` gets `app.exe.minisig`.
@@ -478,11 +479,16 @@ pub fn stage_file(
     let hash = hash_file(input)?;
     let verifying = VerifyingKey::from_bytes(&public.key)
         .map_err(|_| Error::Key("the public key isn't a valid Ed25519 point".into()))?;
-    let signature = sign_checked(key, &verifying, &hash)?;
-    let mut global_message = Vec::with_capacity(64 + trusted.len());
-    global_message.extend_from_slice(&signature);
-    global_message.extend_from_slice(trusted.as_bytes());
-    let global = sign_checked(key, &verifying, &global_message)?;
+    let signature = sign_checked(key, &verifying, &Request::MinisignHash { hash: &hash })?;
+    let global = sign_checked(
+        key,
+        &verifying,
+        &Request::MinisignGlobal {
+            hash: &hash,
+            signature: &signature,
+            trusted_comment: &trusted,
+        },
+    )?;
 
     let mut signature_line = Vec::with_capacity(2 + 8 + 64);
     signature_line.extend_from_slice(HASHED_SIGNATURE);
@@ -496,13 +502,13 @@ pub fn stage_file(
     crate::output::stage_file(output, text.as_bytes())
 }
 
-/// Has `key` sign `message`, and checks the signature against `verifying`.
+/// Has `key` sign `request`, and checks the signature against `verifying`.
 fn sign_checked(
     key: &dyn KeySource,
     verifying: &VerifyingKey,
-    message: &[u8],
+    request: &Request<'_>,
 ) -> Result<[u8; 64], Error> {
-    let raw = key.sign(Scheme::Ed25519, message)?;
+    let raw = key.sign_request(Scheme::Ed25519, request)?;
     let bytes: [u8; 64] = raw.as_slice().try_into().map_err(|_| {
         Error::BadSignature(format!(
             "the key gave a {}-byte signature; Ed25519's are 64",
@@ -510,11 +516,75 @@ fn sign_checked(
         ))
     })?;
     verifying
-        .verify_strict(message, &Signature::from_bytes(&bytes))
+        .verify_strict(&request.message(), &Signature::from_bytes(&bytes))
         .map_err(|_| {
             Error::BadSignature("the signature doesn't match the Minisign public key".into())
         })?;
     Ok(bytes)
+}
+
+/// The Ed25519 key in `spki`, which must be exactly the SubjectPublicKeyInfo
+/// [`spki_of`] builds.
+pub(crate) fn verifying_key_of(spki: &[u8]) -> Result<VerifyingKey, Error> {
+    let key: &[u8; 32] = spki
+        .strip_prefix(&SPKI_PREFIX[..])
+        .and_then(|k| k.try_into().ok())
+        .ok_or_else(|| Error::Key("the key's public key isn't an Ed25519 key".into()))?;
+    VerifyingKey::from_bytes(key)
+        .map_err(|_| Error::Key("the key's public key isn't a valid Ed25519 point".into()))
+}
+
+/// Refuses a Minisign request for anything but Ed25519.
+fn check_request_key(scheme: Scheme, key: &dyn KeySource) -> Result<(), Error> {
+    if scheme != Scheme::Ed25519 {
+        return Err(Error::Key(format!(
+            "Minisign signs with Ed25519, not {scheme}"
+        )));
+    }
+    let algorithm = key.key_algorithm();
+    if !scheme.fits(algorithm) {
+        return Err(scheme.unfit(algorithm));
+    }
+    Ok(())
+}
+
+/// Checks a request for Minisign's first signature (see
+/// [`crate::request::check`]): any 64-byte hash may be signed.
+pub(crate) fn check_hash_request(
+    hash: &[u8; 64],
+    scheme: Scheme,
+    key: &dyn KeySource,
+) -> Result<Checked, Error> {
+    check_request_key(scheme, key)?;
+    Ok(Checked::Minisign {
+        hash: *hash,
+        trusted_comment: None,
+    })
+}
+
+/// Checks a request for Minisign's second signature: the comment must be
+/// one minisign can read back, and the first signature must be this key's
+/// over `hash`, so the pair can't be used to sign anything else.
+pub(crate) fn check_global_request(
+    hash: &[u8; 64],
+    signature: &[u8; 64],
+    trusted_comment: &str,
+    scheme: Scheme,
+    key: &dyn KeySource,
+) -> Result<Checked, Error> {
+    check_request_key(scheme, key)?;
+    check_comment("trusted", trusted_comment, TRUSTED_MAX)?;
+    verifying_key_of(key.public_key())?
+        .verify_strict(hash, &Signature::from_bytes(signature))
+        .map_err(|_| {
+            Error::BadSignature(
+                "the request's signature isn't this key's over the request's hash".into(),
+            )
+        })?;
+    Ok(Checked::Minisign {
+        hash: *hash,
+        trusted_comment: Some(trusted_comment.to_string()),
+    })
 }
 
 /// The file's BLAKE2b-512 hash, read in one pass through one buffer.
@@ -565,6 +635,124 @@ mod tests {
             let err = scrypt_params(ops, mem).unwrap_err();
             assert!(err.to_string().contains("refusing"), "{err}");
         }
+    }
+
+    fn test_key() -> SecretKey {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/minisign-nopw.key"
+        );
+        SecretKey::from_text(&std::fs::read_to_string(path).unwrap(), None).unwrap()
+    }
+
+    fn check(request: &Request<'_>, scheme: Scheme, key: &dyn KeySource) -> Result<Checked, Error> {
+        crate::request::check::<crate::backend::RustCrypto>(request, scheme, key)
+    }
+
+    #[test]
+    fn minisign_requests_need_ed25519() {
+        let key = test_key();
+        let hash = [7u8; 64];
+        let request = Request::MinisignHash { hash: &hash };
+        check(&request, Scheme::Ed25519, &key).unwrap();
+        let rsa = Scheme::RsaPkcs1v15(crate::DigestAlgorithm::Sha256);
+        let err = check(&request, rsa, &key).unwrap_err();
+        assert!(
+            err.to_string().contains("Minisign signs with Ed25519"),
+            "{err}"
+        );
+
+        let rsa_key = crate::file_key::FileKey::from_pem(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/leaf.key"
+            ))
+            .unwrap(),
+            "",
+        )
+        .unwrap();
+        let err = check(&request, Scheme::Ed25519, &rsa_key).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("an RSA key can't sign with Ed25519"),
+            "{err}"
+        );
+        let signature = key.signing.sign(&hash).to_bytes();
+        let global = Request::MinisignGlobal {
+            hash: &hash,
+            signature: &signature,
+            trusted_comment: "fine",
+        };
+        let err = check(&global, Scheme::Ed25519, &rsa_key).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("an RSA key can't sign with Ed25519"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_global_request_needs_this_keys_signature_over_its_hash() {
+        let key = test_key();
+        let hash = [7u8; 64];
+        let signature = key.signing.sign(&hash).to_bytes();
+        let good = Request::MinisignGlobal {
+            hash: &hash,
+            signature: &signature,
+            trusted_comment: "timestamp:1\tfile:a\thashed",
+        };
+        assert_eq!(
+            check(&good, Scheme::Ed25519, &key).unwrap(),
+            Checked::Minisign {
+                hash,
+                trusted_comment: Some("timestamp:1\tfile:a\thashed".into()),
+            }
+        );
+
+        // This key's signature, but over another hash.
+        let other_hash = [8u8; 64];
+        let request = Request::MinisignGlobal {
+            hash: &other_hash,
+            signature: &signature,
+            trusted_comment: "fine",
+        };
+        let err = check(&request, Scheme::Ed25519, &key).unwrap_err();
+        assert!(matches!(err, Error::BadSignature(_)), "{err}");
+        assert!(err.to_string().contains("isn't this key's"), "{err}");
+
+        // Another key's signature over this hash.
+        let other = SigningKey::from_bytes(&[3u8; 32]);
+        let foreign = other.sign(&hash).to_bytes();
+        let request = Request::MinisignGlobal {
+            hash: &hash,
+            signature: &foreign,
+            trusted_comment: "fine",
+        };
+        let err = check(&request, Scheme::Ed25519, &key).unwrap_err();
+        assert!(err.to_string().contains("isn't this key's"), "{err}");
+
+        // A trusted comment minisign couldn't read back.
+        let request = Request::MinisignGlobal {
+            hash: &hash,
+            signature: &signature,
+            trusted_comment: "two\nlines",
+        };
+        let err = check(&request, Scheme::Ed25519, &key).unwrap_err();
+        assert!(err.to_string().contains("a line break"), "{err}");
+    }
+
+    #[test]
+    fn only_endorses_own_spki_gives_a_verifying_key() {
+        let key = test_key();
+        let verifying = verifying_key_of(key.public_key()).unwrap();
+        assert_eq!(verifying.to_bytes(), key.public.key);
+        let mut long = key.public_key().to_vec();
+        long.push(0);
+        assert!(verifying_key_of(&long).is_err());
+        assert!(verifying_key_of(&key.public_key()[1..]).is_err());
+        let mut other_prefix = key.public_key().to_vec();
+        other_prefix[8] = 0x71;
+        assert!(verifying_key_of(&other_prefix).is_err());
     }
 
     #[test]

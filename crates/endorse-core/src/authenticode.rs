@@ -11,8 +11,9 @@ use crate::asn1::{
     BIT_STRING, OCTET_STRING, algorithm, constructed, content_of, context, context_primitive, oid,
     sequence, set_of, small_integer, tlv, unsigned_integer, utf16_be,
 };
-use crate::asn1::{INTEGER, OID, Reader, SEQUENCE, SET, Tlv, parse_oid, read_single};
+use crate::asn1::{INTEGER, OID, Reader, SEQUENCE, SET, Tlv, parse_oid, read_single, read_tlv};
 use crate::backend::CryptoBackend;
+use crate::request::{Checked, Request};
 use crate::timestamp::{Stamp, Timestamper, counter_signature_attribute};
 use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme, oids};
 
@@ -90,7 +91,13 @@ pub fn sign<B: CryptoBackend>(
     let attrs_set = set_of(attrs.clone());
     let attrs_digest = B::digest(digest_algorithm, &attrs_set);
     let scheme = Scheme::for_key(key.key_algorithm(), digest_algorithm);
-    let signature_value = key.sign(scheme, &attrs_set)?;
+    let signature_value = key.sign_request(
+        scheme,
+        &Request::Authenticode {
+            content: &indirect,
+            attributes: &attrs_set,
+        },
+    )?;
 
     let spki = leaf.tbs_certificate().subject_public_key_info().to_der()?;
     B::verify(
@@ -591,6 +598,240 @@ fn signed_attributes(message_digest: &[u8], options: &SignOptions) -> Result<Vec
     Ok(attrs)
 }
 
+/// Checks an Authenticode signing request (see [`crate::request::check`]).
+/// Its content and attributes are read only far enough to build them again
+/// as [`sign`] does; the rebuild must equal what was sent, byte for byte,
+/// so any difference in form the reading lets through is caught there.
+pub(crate) fn check_request<B: CryptoBackend>(
+    content: &[u8],
+    attributes: &[u8],
+    scheme: Scheme,
+    key: &dyn KeySource,
+) -> Result<Checked, Error> {
+    let digest = match scheme {
+        Scheme::RsaPkcs1v15(d) | Scheme::Ecdsa(d) => d,
+        Scheme::Ed25519 => {
+            return Err(Error::Key(format!(
+                "Authenticode signs with RSA or ECDSA, not {scheme}"
+            )));
+        }
+    };
+    let key_algorithm = key.key_algorithm();
+    if !scheme.fits(key_algorithm) {
+        return Err(scheme.unfit(key_algorithm));
+    }
+
+    let (subject, file_digest) =
+        read_indirect_data(content, digest).map_err(in_request("content"))?;
+    if indirect_data(subject, &algorithm(digest.oid())?, file_digest)? != content {
+        return Err(bad_request("content isn't what endorse writes"));
+    }
+
+    let read = read_signed_attributes(attributes).map_err(in_request("attributes"))?;
+    let message_digest = read
+        .message_digest
+        .ok_or_else(|| bad_request("attributes have no message digest"))?;
+    // The content was rebuilt above, so it is one well-formed TLV.
+    if message_digest != B::digest(digest, content_of(content)).as_bytes() {
+        return Err(bad_request("message digest doesn't match its content"));
+    }
+    let options = SignOptions {
+        description: read.description,
+        url: read.url,
+        timestamp_digest: None,
+        sequence_number: read.sequence_number,
+    };
+    if set_of(signed_attributes(message_digest, &options)?) != attributes {
+        return Err(bad_request("attributes aren't what endorse writes"));
+    }
+    Ok(Checked::Authenticode {
+        subject,
+        digest,
+        file_digest: file_digest.to_vec(),
+        description: options.description,
+        url: options.url,
+        sequence_number: options.sequence_number,
+    })
+}
+
+fn bad_request(what: &str) -> Error {
+    Error::Malformed(format!("the request's {what}"))
+}
+
+/// Names the part of a request a reading error was in.
+fn in_request(part: &'static str) -> impl Fn(Error) -> Error {
+    move |e| match e {
+        Error::Malformed(m) => Error::Malformed(format!("the request's {part}: {m}")),
+        other => other,
+    }
+}
+
+/// The subject and file digest in a request's SpcIndirectDataContent,
+/// which must hold a `digest` hash.
+fn read_indirect_data(content: &[u8], digest: DigestAlgorithm) -> Result<(Subject, &[u8]), Error> {
+    let (top, rest) = read_tlv(content)?;
+    if !rest.is_empty() {
+        return Err(Error::Malformed("trailing bytes after it".into()));
+    }
+    if top.tag != SEQUENCE {
+        return Err(Error::Malformed("it isn't a SEQUENCE".into()));
+    }
+    let mut r = Reader::new(top.content);
+    let data = r.expect(SEQUENCE, "the data type")?;
+    let digest_info = r.expect(SEQUENCE, "the file digest")?;
+    let data_type = parse_oid(
+        Reader::new(data.content)
+            .expect(OID, "the data type")?
+            .content,
+    )?;
+    let subject = if data_type == oids::SPC_PE_IMAGE_DATA {
+        Subject::PeImage
+    } else if data_type == oids::SPC_SIPINFO {
+        Subject::Msi
+    } else {
+        return Err(Error::Unsupported(format!(
+            "the request's content is of type {data_type}, which endorse doesn't sign"
+        )));
+    };
+    let mut d = Reader::new(digest_info.content);
+    let found = digest_algorithm_of(d.expect(SEQUENCE, "a digest algorithm")?)?;
+    if found != Some(digest) {
+        return Err(Error::Malformed(format!(
+            "its file digest is {}, not {digest} as the signature scheme says",
+            found.map_or("another algorithm".to_string(), |a| a.to_string())
+        )));
+    }
+    let file_digest = d.expect(OCTET_STRING, "a digest")?.content;
+    if file_digest.len() != digest.output_len() {
+        return Err(Error::Malformed(format!(
+            "its file digest is {} bytes; {digest} gives {}",
+            file_digest.len(),
+            digest.output_len()
+        )));
+    }
+    Ok((subject, file_digest))
+}
+
+/// What a request's signed attributes hold that the rebuild needs.
+#[derive(Default)]
+struct RequestAttributes<'a> {
+    message_digest: Option<&'a [u8]>,
+    description: Option<String>,
+    url: Option<String>,
+    sequence_number: Option<u32>,
+}
+
+/// Reads a request's signed attributes: each of those [`signed_attributes`]
+/// writes at most once, and nothing else.
+fn read_signed_attributes(attributes: &[u8]) -> Result<RequestAttributes<'_>, Error> {
+    let (set, rest) = read_tlv(attributes)?;
+    if !rest.is_empty() {
+        return Err(Error::Malformed("trailing bytes after them".into()));
+    }
+    if set.tag != SET {
+        return Err(Error::Malformed("they aren't a SET".into()));
+    }
+    let mut out = RequestAttributes::default();
+    let mut seen = Vec::new();
+    let mut r = Reader::new(set.content);
+    while !r.is_empty() {
+        let mut a = Reader::new(r.expect(SEQUENCE, "an attribute")?.content);
+        let id = parse_oid(a.expect(OID, "an attribute type")?.content)?;
+        let mut values = Reader::new(a.expect(SET, "attribute values")?.content);
+        let value = values.any()?;
+        if !values.is_empty() || !a.is_empty() {
+            return Err(Error::Malformed(format!("attribute {id} isn't one value")));
+        }
+        if seen.contains(&id) {
+            return Err(Error::Malformed(format!("attribute {id} appears twice")));
+        }
+        seen.push(id);
+        if id == oids::CONTENT_TYPE || id == oids::SPC_STATEMENT_TYPE {
+            // Fixed values, which the rebuild checks.
+        } else if id == oids::SPC_SP_OPUS_INFO {
+            (out.description, out.url) = read_opus_info(value)?;
+        } else if id == oids::MESSAGE_DIGEST {
+            if value.tag != OCTET_STRING {
+                return Err(Error::Malformed(
+                    "the message digest isn't an OCTET STRING".into(),
+                ));
+            }
+            out.message_digest = Some(value.content);
+        } else if id == oids::SEQUENCE_NUMBER {
+            out.sequence_number = Some(read_u32(value)?);
+        } else {
+            return Err(Error::Malformed(format!(
+                "attribute {id} isn't one endorse writes"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// The description and URL in an SpcSpOpusInfo, as [`signed_attributes`]
+/// writes them.
+fn read_opus_info(value: Tlv<'_>) -> Result<(Option<String>, Option<String>), Error> {
+    if value.tag != SEQUENCE {
+        return Err(Error::Malformed(
+            "the program information isn't a SEQUENCE".into(),
+        ));
+    }
+    let mut r = Reader::new(value.content);
+    let description = match r.optional(context(0))? {
+        Some(name) => {
+            let unicode = read_single(name.content)?;
+            if unicode.tag != context_primitive(0) {
+                return Err(Error::Malformed(
+                    "the description isn't a Unicode string".into(),
+                ));
+            }
+            let (pairs, odd) = unicode.content.as_chunks::<2>();
+            if !odd.is_empty() {
+                return Err(Error::Malformed(
+                    "the description has an odd number of bytes for UTF-16".into(),
+                ));
+            }
+            let units = pairs.iter().map(|c| u16::from_be_bytes(*c));
+            Some(
+                char::decode_utf16(units)
+                    .collect::<Result<String, _>>()
+                    .map_err(|_| Error::Malformed("the description isn't valid UTF-16".into()))?,
+            )
+        }
+        None => None,
+    };
+    let url = match r.optional(context(1))? {
+        Some(link) => {
+            let url = read_single(link.content)?;
+            if url.tag != context_primitive(0) {
+                return Err(Error::Malformed("the URL isn't a URL link".into()));
+            }
+            if !url.content.is_ascii() {
+                return Err(Error::Malformed("the URL isn't plain ASCII".into()));
+            }
+            Some(url.content.iter().map(|b| char::from(*b)).collect())
+        }
+        None => None,
+    };
+    if !r.is_empty() {
+        return Err(Error::Malformed(
+            "the program information holds more than a description and a URL".into(),
+        ));
+    }
+    Ok((description, url))
+}
+
+/// A non-negative INTEGER that fits in 32 bits.
+fn read_u32(value: Tlv<'_>) -> Result<u32, Error> {
+    let bad = || Error::Malformed("the sequence number isn't a 32-bit unsigned integer".into());
+    let c = value.content;
+    if value.tag != INTEGER || c.is_empty() || c.len() > 5 || c[0] & 0x80 != 0 {
+        return Err(bad());
+    }
+    let n = c.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b));
+    u32::try_from(n).map_err(|_| bad())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,6 +1044,204 @@ mod tests {
     fn nest_refuses_what_isnt_a_signature() {
         assert!(nest(&[0x30, 0x00], &[0x30, 0x00]).is_err());
         assert!(signature_count(&[0x30, 0x00]).is_err());
+    }
+
+    /// A key that is only its type: enough for checking requests.
+    #[cfg(feature = "rustcrypto")]
+    struct Bare(KeyAlgorithm);
+
+    #[cfg(feature = "rustcrypto")]
+    impl KeySource for Bare {
+        fn public_key(&self) -> &[u8] {
+            &[]
+        }
+        fn key_algorithm(&self) -> KeyAlgorithm {
+            self.0
+        }
+        fn certificates(&self) -> &[Certificate] {
+            &[]
+        }
+        fn sign(&self, _: Scheme, _: &[u8]) -> Result<Vec<u8>, Error> {
+            panic!("checks don't sign")
+        }
+    }
+
+    /// A request's content and its attributes (unsorted), as `sign` builds
+    /// them for a PE file.
+    #[cfg(feature = "rustcrypto")]
+    fn request_parts(digest: DigestAlgorithm, options: &SignOptions) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let content = indirect_data(
+            Subject::PeImage,
+            &algorithm(digest.oid()).unwrap(),
+            &vec![0x5a; digest.output_len()],
+        )
+        .unwrap();
+        let attributes = attributes_for(&content, digest, options);
+        (content, attributes)
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    fn attributes_for(
+        content: &[u8],
+        digest: DigestAlgorithm,
+        options: &SignOptions,
+    ) -> Vec<Vec<u8>> {
+        let md = crate::backend::RustCrypto::digest(digest, content_of(content));
+        signed_attributes(md.as_bytes(), options).unwrap()
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    fn check_rsa(content: &[u8], attributes: &[u8], scheme: Scheme) -> Result<Checked, Error> {
+        check_request::<crate::backend::RustCrypto>(
+            content,
+            attributes,
+            scheme,
+            &Bare(KeyAlgorithm::Rsa),
+        )
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    fn refused(content: &[u8], attributes: &[u8], scheme: Scheme, expected: &str) {
+        let err = check_rsa(content, attributes, scheme).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    #[test]
+    fn requests_that_arent_what_endorse_writes_are_refused() {
+        let d = DigestAlgorithm::Sha256;
+        let scheme = Scheme::RsaPkcs1v15(d);
+        let options = SignOptions {
+            description: Some("My App".into()),
+            url: Some("https://example.com".into()),
+            ..SignOptions::default()
+        };
+        let (content, attrs) = request_parts(d, &options);
+        let good = set_of(attrs.clone());
+        check_rsa(&content, &good, scheme).unwrap();
+
+        // An attribute endorse doesn't write.
+        let mut extra = attrs.clone();
+        extra.push(attribute(oids::SIGNED_DATA, &crate::asn1::NULL).unwrap());
+        refused(
+            &content,
+            &set_of(extra),
+            scheme,
+            "attribute 1.2.840.113549.1.7.2 isn't one endorse writes",
+        );
+
+        // One it does write, twice.
+        let mut twice = attrs.clone();
+        twice.push(attrs[1].clone());
+        refused(&content, &set_of(twice), scheme, "appears twice");
+
+        // A message digest over other content.
+        let other_content =
+            indirect_data(Subject::PeImage, &algorithm(d.oid()).unwrap(), &[0x11; 32]).unwrap();
+        let other = attributes_for(&other_content, d, &options);
+        refused(
+            &content,
+            &set_of(other),
+            scheme,
+            "message digest doesn't match its content",
+        );
+
+        // The right attributes, out of DER order.
+        let mut sorted = attrs.clone();
+        sorted.sort();
+        let reversed: Vec<&[u8]> = sorted.iter().rev().map(Vec::as_slice).collect();
+        refused(
+            &content,
+            &constructed(SET, &reversed),
+            scheme,
+            "attributes aren't what endorse writes",
+        );
+
+        // Trailing bytes after either part.
+        let mut long_content = content.clone();
+        long_content.push(0);
+        refused(&long_content, &good, scheme, "content: trailing bytes");
+        let mut long_attrs = good.clone();
+        long_attrs.push(0);
+        refused(&content, &long_attrs, scheme, "attributes: trailing bytes");
+
+        // Arbitrary bytes for content.
+        let junk = b"please sign these bytes".to_vec();
+        refused(&junk, &good, scheme, "the request's content");
+        let junk = tlv(SEQUENCE, b"please sign these bytes");
+        refused(&junk, &good, scheme, "the request's content");
+
+        // A description that isn't UTF-16.
+        let mut odd = attrs.clone();
+        let unicode = tlv(context_primitive(0), b"abc");
+        let opus = sequence(&[&constructed(context(0), &[&unicode])]);
+        odd[1] = attribute(oids::SPC_SP_OPUS_INFO, &opus).unwrap();
+        refused(&content, &set_of(odd), scheme, "odd number of bytes");
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    #[test]
+    fn content_other_than_endorses_is_refused() {
+        let d = DigestAlgorithm::Sha256;
+        let scheme = Scheme::RsaPkcs1v15(d);
+        let digest_info = sequence(&[
+            &algorithm(d.oid()).unwrap(),
+            &tlv(OCTET_STRING, &[0x5a; 32]),
+        ]);
+        // SpcPeImageData as older signtool wrote it: the file link is the
+        // string "<<<Obsolete>>>".
+        let obsolete = tlv(context_primitive(0), &utf16_be("<<<Obsolete>>>"));
+        let pe_data = sequence(&[
+            &tlv(BIT_STRING, &[0]),
+            &constructed(context(0), &[&constructed(context(2), &[&obsolete])]),
+        ]);
+        let content = sequence(&[
+            &sequence(&[&oid(oids::SPC_PE_IMAGE_DATA).unwrap(), &pe_data]),
+            &digest_info,
+        ]);
+        let attrs = set_of(attributes_for(&content, d, &SignOptions::default()));
+        refused(
+            &content,
+            &attrs,
+            scheme,
+            "content isn't what endorse writes",
+        );
+
+        // Content of a type endorse doesn't sign.
+        let content = sequence(&[&sequence(&[&oid(oids::SIGNED_DATA).unwrap()]), &digest_info]);
+        let attrs = set_of(attributes_for(&content, d, &SignOptions::default()));
+        refused(&content, &attrs, scheme, "which endorse doesn't sign");
+    }
+
+    #[cfg(feature = "rustcrypto")]
+    #[test]
+    fn requests_under_the_wrong_scheme_are_refused() {
+        let (content, attrs) = request_parts(DigestAlgorithm::Sha256, &SignOptions::default());
+        let attrs = set_of(attrs);
+        // The content holds a SHA-256 hash; the scheme says SHA-384.
+        refused(
+            &content,
+            &attrs,
+            Scheme::RsaPkcs1v15(DigestAlgorithm::Sha384),
+            "file digest is SHA-256, not SHA-384",
+        );
+        // Ed25519 never signs Authenticode, even with an Ed25519 key.
+        let err = check_request::<crate::backend::RustCrypto>(
+            &content,
+            &attrs,
+            Scheme::Ed25519,
+            &Bare(KeyAlgorithm::Ed25519),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Key(_)), "{err}");
+        assert!(err.to_string().contains("RSA or ECDSA"), "{err}");
+        // A scheme that doesn't fit the key.
+        refused(
+            &content,
+            &attrs,
+            Scheme::Ecdsa(DigestAlgorithm::Sha256),
+            "an RSA key can't sign with ECDSA",
+        );
     }
 
     #[test]

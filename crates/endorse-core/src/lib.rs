@@ -29,6 +29,7 @@ mod output;
 pub mod pe;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
+pub mod request;
 pub mod timestamp;
 #[cfg(feature = "certum")]
 pub mod totp;
@@ -388,6 +389,17 @@ pub trait KeySource {
     /// source that can only sign digests hashes it itself. A scheme that
     /// doesn't fit the key (see [`Scheme::fits`]) is refused.
     fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error>;
+
+    /// Signs what `request` describes under `scheme`. A key that hands the
+    /// work to another process or machine sends the request itself, so the
+    /// far side can check it; every other key signs its bytes.
+    fn sign_request(
+        &self,
+        scheme: Scheme,
+        request: &request::Request<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        self.sign(scheme, &request.message())
+    }
 }
 
 /// Object identifiers used across the crate.
