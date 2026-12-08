@@ -749,6 +749,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "endorse-server"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "endorse-config",
+ "endorse-core",
+ "endorse-keys",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "toml",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

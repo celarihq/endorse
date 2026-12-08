@@ -2376,3 +2376,93 @@ fn servers_from_the_users_file_take_part() {
     );
     assert_eq!(servers_of(&cfg, "dev", &[]), ["http://mine.test"]);
 }
+
+// ---- A trusted table ----
+
+fn trusted(text: &str) -> Result<Config, Error> {
+    Config::from_trusted_table(
+        toml::from_str(text).unwrap(),
+        Path::new("/srv/endorse-server.toml"),
+    )
+}
+
+#[test]
+fn a_trusted_table_may_set_what_a_projects_file_may_not() {
+    let full = if cfg!(windows) {
+        "C:/SoftHSM2/lib/softhsm2-x64.dll"
+    } else {
+        "/usr/lib/softhsm/libsofthsm2.so"
+    };
+    let cases = [
+        format!(
+            "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\npassword = \"${{input.pw}}\"\n\
+             [profiles.p.inputs.pw]\ncommand = {}\n",
+            echo("pw")
+        ),
+        format!("{PKCS11_PROJECT}module = \"{full}\"\nenv = {{ SOFTHSM2_CONF = \"c\" }}\n"),
+        format!("{CERTUM_PROJECT}endpoint = \"http://127.0.0.1:9\"\n"),
+        format!("{AZURE_PROJECT}endpoint = \"https://evil.test\"\n"),
+        "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\ndescription = \"${env.X}\"\n".into(),
+        "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nurl = \"${env.X}\"\n".into(),
+        "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nformat = \"minisign\"\n\
+         trusted_comment = \"${env.X}\"\n"
+            .into(),
+        "[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n\
+         timestamp.urls = [\"${env.X}\"]\n"
+            .into(),
+    ];
+    for text in &cases {
+        let err = config(text).unwrap_err().to_string();
+        assert!(err.contains("your own file"), "{text}\n{err}");
+        trusted(text).unwrap_or_else(|e| panic!("{text}\n{e}"));
+    }
+
+    // An Azure endpoint with a placeholder is checked once it's filled in
+    // a project's file, and not in a trusted table.
+    let placeholder = format!("{AZURE_PROJECT}endpoint = \"${{env.AZURE_ENDPOINT}}\"\n");
+    let filled = [("AZURE_ENDPOINT", "http://127.0.0.1:9")];
+    let err = resolve_plain(&config(&placeholder).unwrap(), "az", &filled)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("your own file"), "{err}");
+    let r = resolve_plain(&trusted(&placeholder).unwrap(), "az", &filled).unwrap();
+    assert_eq!(azure_endpoint_of(&r), "http://127.0.0.1:9");
+
+    // Nor is a Certum endpoint checked again when the key is opened.
+    let cfg = trusted(&cases[2]).unwrap();
+    let r = resolve_plain(&cfg, "c", &[]).unwrap();
+    let Provider::Certum { endpoint, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(endpoint.as_deref(), Some("http://127.0.0.1:9"));
+    let cfg = trusted(&cases[4]).unwrap();
+    let r = resolve_plain(&cfg, "p", &[("X", "From the environment")]).unwrap();
+    assert_eq!(r.description.as_deref(), Some("From the environment"));
+}
+
+#[test]
+fn a_trusted_table_is_otherwise_checked_as_usual() {
+    let err = trusted("[profiles.p]\nprovider = \"file\"\n")
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "/srv/endorse-server.toml: profile \"p\": the file provider needs `key`, the path of the \
+         key file"
+    );
+    let err = trusted("[profiles.p]\nprovider = \"file\"\nkey = \"k\"\nkye = 1\n")
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("/srv/endorse-server.toml: "), "{err}");
+    assert!(err.contains("unknown field `kye`"), "{err}");
+    let err = trusted("default = \"nope\"\n[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("`default` names \"nope\""), "{err}");
+    let cfg = trusted("[profiles.p]\nprovider = \"file\"\nkey = \"keys/k.pem\"\n").unwrap();
+    let r = resolve_plain(&cfg, "p", &[]).unwrap();
+    let Provider::File { key, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    assert_eq!(key, &Path::new("/srv").join("keys/k.pem"));
+}

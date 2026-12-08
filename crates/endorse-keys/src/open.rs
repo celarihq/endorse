@@ -154,9 +154,13 @@ pub fn open_provider(
             }
             for (name, value) in vars {
                 // SAFETY: set_var races with other threads reading the
-                // environment. This runs on the main thread before the
-                // module is loaded. endorse's only other thread, an agent's
-                // idle watchdog, never reads the environment.
+                // environment. In the CLI and the agent this runs on the
+                // main thread before the module is loaded, and their only
+                // other thread, an agent's idle watchdog, never reads the
+                // environment. The server opens its keys one at a time,
+                // each waiting for the last, before it serves anything, and
+                // never opens a PKCS#11 key again: such a key has no login
+                // that ends.
                 #[allow(unsafe_code)]
                 unsafe {
                     std::env::set_var(name, value);

@@ -12,7 +12,7 @@ use std::fs;
 use base64ct::{Base64UrlUnpadded, Encoding};
 use common::fixture;
 use endorse_core::Error;
-use endorse_core::oidc::{Claims, Issuer, github_actions_token, key_id};
+use endorse_core::oidc::{Claims, Issuer, github_actions_token, issuer_of, key_id};
 use endorse_core::web::{Method, Request, Response, Web};
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey;
@@ -444,6 +444,31 @@ fn reads_the_key_id_without_checking() {
     assert_eq!(key_id("garbage"), None);
     assert_eq!(key_id("not base64!.x.y"), None);
     assert_eq!(key_id(""), None);
+}
+
+#[test]
+fn reads_the_issuer_without_checking() {
+    for name in ["oidc-rs256.jwt", "oidc-es256.jwt"] {
+        assert_eq!(issuer_of(&token(name)).as_deref(), Some(ISSUER), "{name}");
+    }
+    // Read whatever the signature: a forged token names any issuer it likes.
+    let forged = format!(
+        "{}.{}.x",
+        b64(b"{}"),
+        b64(json!({"iss": "https://other.example"})
+            .to_string()
+            .as_bytes())
+    );
+    assert_eq!(issuer_of(&forged).as_deref(), Some("https://other.example"));
+    let no_iss = format!("{}.{}.x", b64(b"{}"), b64(b"{\"sub\": \"a\"}"));
+    assert_eq!(issuer_of(&no_iss), None);
+    let number = format!("{}.{}.x", b64(b"{}"), b64(b"{\"iss\": 7}"));
+    assert_eq!(issuer_of(&number), None);
+    assert_eq!(issuer_of("garbage"), None);
+    assert_eq!(issuer_of("x.not base64!.y"), None);
+    assert_eq!(issuer_of(""), None);
+    let long = format!("x.{}.y", "A".repeat(16 * 1024));
+    assert_eq!(issuer_of(&long), None);
 }
 
 #[test]

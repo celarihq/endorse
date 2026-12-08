@@ -1,0 +1,400 @@
+use std::path::Path;
+
+use super::*;
+use crate::config::Settings;
+
+const PATH: &str = "/srv/endorse-server.toml";
+
+/// The test configuration with `from` replaced by `to`, which must occur.
+fn changed(from: &str, to: &str) -> String {
+    let text = config_text();
+    assert!(text.contains(from), "{from}");
+    text.replacen(from, to, 1)
+}
+
+fn parse(text: &str) -> Result<Settings, Error> {
+    Settings::parse(text, Path::new(PATH))
+}
+
+/// The error for `text`, which must start with the file's path and hold
+/// `expected`.
+fn refused(text: &str, expected: &str) {
+    let err = parse(text).err().expect("refused").to_string();
+    assert!(err.starts_with(&format!("{PATH}: ")), "{err}");
+    assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    // toml's own errors show the line they are about beneath them.
+    if !err.contains("TOML parse error") {
+        assert!(!err.contains('\n'), "one line: {err}");
+    }
+}
+
+#[test]
+fn a_good_file_loads_and_starts() {
+    let settings = parse(&config_text()).unwrap();
+    assert_eq!(settings.url, "https://sign.example.com");
+    assert_eq!(settings.log, Path::new("/srv").join("audit.jsonl"));
+    assert_eq!(
+        settings.listen,
+        [Listen {
+            address: "127.0.0.1:8080".parse().unwrap(),
+            trusted_proxy: Some("10.0.0.1".parse().unwrap()),
+        }]
+    );
+    let workload = &settings.workloads["release-ci"];
+    assert_eq!(workload.issuer, "test");
+    // An integer is kept as its decimal text.
+    assert!(
+        workload
+            .claims
+            .contains(&("repository_id".into(), "812345678".into()))
+    );
+    assert_eq!(
+        settings.groups_of["release-ci"],
+        BTreeSet::from(["release".to_string()])
+    );
+
+    let setup = Setup::new("good-file");
+    let server = setup.start(&config_text()).unwrap();
+    assert_eq!(server.listeners(), settings.listen.as_slice());
+    let notes = setup.notes.lock().unwrap().clone();
+    for key in ["ec", "mini", "rsa"] {
+        assert!(
+            notes.contains(&format!("opened the key of profile \"{key}\"")),
+            "{notes:?}"
+        );
+    }
+}
+
+#[test]
+fn the_server_table_is_checked() {
+    refused(
+        &changed(
+            "url = \"https://sign.example.com\"",
+            "url = \"http://sign.example.com\"",
+        ),
+        "[server]: `url` is \"http://sign.example.com\"; it must start with https://",
+    );
+    refused(
+        &changed(
+            "url = \"https://sign.example.com\"",
+            "url = \"https://sign.example.com/\"",
+        ),
+        "[server]: `url` is \"https://sign.example.com/\"; leave out the slash at the end",
+    );
+    refused(
+        &changed("log = \"audit.jsonl\"", "log = \"\""),
+        "[server]: `log` is empty",
+    );
+    refused(
+        &changed("log = \"audit.jsonl\"\n", ""),
+        "missing field `log`",
+    );
+    refused(
+        &changed("log = \"audit.jsonl\"\n", "log = \"a\"\nport = 1\n"),
+        "unknown field `port`",
+    );
+}
+
+#[test]
+fn listeners_are_checked() {
+    let listen = "[[listen]]\naddress = \"127.0.0.1:8080\"\ntls = \"off\"\n\
+                  trusted_proxy = \"10.0.0.1\"\n";
+    refused(&changed(listen, ""), "there's no [[listen]]");
+    refused(
+        &changed("address = \"127.0.0.1:8080\"", "address = \"localhost\""),
+        "[[listen]] number 1: `address` is \"localhost\", which isn't a socket address",
+    );
+    refused(
+        &changed("tls = \"off\"\n", ""),
+        "[[listen]] number 1: `tls` is missing; this version serves plain HTTP behind a proxy \
+         that ends TLS, so write tls = \"off\"",
+    );
+    refused(
+        &changed("tls = \"off\"", "tls = \"on\""),
+        "[[listen]] number 1: `tls` is \"on\"; this version serves only plain HTTP",
+    );
+    refused(
+        &changed(
+            "trusted_proxy = \"10.0.0.1\"",
+            "trusted_proxy = \"10.0.0.0/8\"",
+        ),
+        "[[listen]] number 1: `trusted_proxy` is \"10.0.0.0/8\", which isn't an IP address",
+    );
+    // A second listener is numbered.
+    refused(
+        &changed(
+            listen,
+            &format!("{listen}[[listen]]\naddress = \"[::1]:9\"\n"),
+        ),
+        "[[listen]] number 2: `tls` is missing",
+    );
+}
+
+#[test]
+fn issuers_and_workloads_are_checked() {
+    refused(
+        &changed(
+            &format!("url = \"{ISSUER}\""),
+            "url = \"http://issuer.example\"",
+        ),
+        "[issuers.test]: `url` is \"http://issuer.example\"; it must start with https://",
+    );
+    refused(
+        &changed("issuer = \"test\"", "issuer = \"github\""),
+        "[workloads.release-ci]: `issuer` is \"github\", which isn't an issuer; defined: test",
+    );
+    refused(
+        &changed(
+            "claims = { repository_id = 812345678, ref = \"refs/tags/v*\", environment = \
+             \"release\" }",
+            "claims = {}",
+        ),
+        "[workloads.release-ci]: `claims` is empty",
+    );
+    refused(
+        &changed("repository_id = 812345678", "repository_id = true"),
+        "expected a string or an integer",
+    );
+}
+
+#[test]
+fn a_github_workload_must_name_its_repository_by_number() {
+    let github = changed(
+        &format!("url = \"{ISSUER}\""),
+        "url = \"https://token.actions.githubusercontent.com\"",
+    );
+    let claims = "claims = { repository_id = 812345678, ref = \"refs/tags/v*\", environment = \
+                  \"release\" }";
+    assert!(parse(&github).is_ok());
+    let expected = "[workloads.release-ci]: a GitHub Actions workload must match \
+                    `repository_id` or `repository_owner_id` exactly, with no *";
+    for bad in [
+        "claims = { repository = \"example/app\" }",
+        "claims = { repository_id = \"8123*\" }",
+        "claims = { repository_owner = \"example\", ref = \"refs/tags/v*\" }",
+    ] {
+        refused(&github.replace(claims, bad), expected);
+    }
+    for good in [
+        "claims = { repository_owner_id = 1234567 }",
+        "claims = { repository_owner_id = \"1234567\", repository = \"example/*\" }",
+    ] {
+        assert!(parse(&github.replace(claims, good)).is_ok(), "{good}");
+    }
+    // Another issuer isn't held to it.
+    assert!(
+        parse(&changed(
+            claims,
+            "claims = { repository = \"example/app\" }"
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn groups_and_policies_are_checked() {
+    refused(
+        &format!("{}[groups.release-ci]\nmembers = []\n", config_text()),
+        "[groups.release-ci]: \"release-ci\" is the name of both a workload and a group",
+    );
+    refused(
+        &changed("members = [\"release-ci\"]", "members = [\"nobody\"]"),
+        "[groups.release]: `members` lists \"nobody\", which isn't a workload or a group",
+    );
+    refused(
+        &changed(
+            "members = [\"release-ci\"]",
+            "members = [\"release-ci\", \"outer\"]\n[groups.outer]\nmembers = [\"release\"]",
+        ),
+        "the groups contain each other in a circle (outer → release → outer)",
+    );
+    refused(
+        &changed(
+            "members = [\"release-ci\"]",
+            "members = [\"release-ci\"]\npolicy = \"careful\"",
+        ),
+        "[groups.release]: `policy` is \"careful\", which isn't a policy; defined: none",
+    );
+    refused(
+        &changed(
+            "description = \"My App\"",
+            "description = \"My App\"\npolicy = \"careful\"",
+        ),
+        "[profiles.rsa]: `policy` is \"careful\", which isn't a policy",
+    );
+    refused(
+        &changed(
+            "description = \"My App\"",
+            "description = \"My App\"\npolicy = 1",
+        ),
+        "[profiles.rsa]: `policy` is 1; it must be the name of a policy",
+    );
+    refused(
+        &format!("{}[policies.careful]\nworkloads = \"ask\"\n", config_text()),
+        "[policies.careful]: `workloads` is \"ask\"; use \"allow\" (the default), \"deny\" or \
+         \"approve\"",
+    );
+    refused(
+        &format!("{}[policies.careful]\napprovers = 2\n", config_text()),
+        "unknown field `approvers`",
+    );
+    let nested = changed(
+        "members = [\"release-ci\"]",
+        "members = [\"inner\"]\npolicy = \"careful\"\n[groups.inner]\nmembers = [\"release-ci\"]\n\
+         [policies.careful]\nworkloads = \"deny\"",
+    );
+    let settings = parse(&nested).unwrap();
+    assert_eq!(
+        settings.groups_of["release-ci"],
+        BTreeSet::from(["inner".to_string(), "release".to_string()])
+    );
+    assert_eq!(settings.group_policies["release"], Strictness::Deny);
+}
+
+#[test]
+fn grants_are_checked() {
+    refused(
+        &changed("who = [\"release\"]", "who = [\"nobody\"]"),
+        "[[allow]] number 1: `who` lists \"nobody\", which isn't a workload or a group",
+    );
+    refused(
+        &changed(
+            "keys = [\"rsa\", \"ec\", \"mini\"]",
+            "keys = [\"rsa\", \"other\"]",
+        ),
+        "[[allow]] number 1: `keys` lists \"other\", which isn't a profile; defined: ec, mini, rsa",
+    );
+    refused(
+        &changed(
+            "keys = [\"rsa\", \"ec\", \"mini\"]",
+            "keys = [\"rsa\"]\ncan = [\"sign\", \"approve\"]",
+        ),
+        "[[allow]] number 1: `can` lists \"approve\", which isn't supported yet",
+    );
+    refused(
+        &changed("who = [\"release\"]", "who = []"),
+        "[[allow]] number 1: `who` and `keys` must each name at least one",
+    );
+    let text = changed(
+        "keys = [\"rsa\", \"ec\", \"mini\"]",
+        "keys = [\"rsa\"]\ncan = [\"sign\"]",
+    );
+    let settings = parse(&text).unwrap();
+    assert_eq!(settings.granted_keys, BTreeSet::from(["rsa".to_string()]));
+}
+
+#[test]
+fn settings_this_version_doesnt_have_are_refused() {
+    refused(
+        &format!("{}[flows]\nall = [\"rsa\", \"ec\"]\n", config_text()),
+        "unknown field `flows`",
+    );
+    refused(
+        &format!("default = \"rsa\"\n{}", config_text()),
+        "unknown field `default`",
+    );
+    refused(
+        &changed("tls = \"off\"", "tls = \"off\"\ncert = \"tls.pem\""),
+        "unknown field `cert`",
+    );
+    // A syntax error has its line.
+    let err = parse("[server\nurl = 1\n").err().unwrap().to_string();
+    assert!(err.contains("line 1"), "{err}");
+}
+
+#[test]
+fn profiles_are_read_as_trusted_but_not_for_the_agent() {
+    // An input `command`, which a project's file may not have.
+    let command = if cfg!(windows) {
+        r#"["cmd", "/C", "echo x"]"#
+    } else {
+        r#"["sh", "-c", "echo x"]"#
+    };
+    let text = format!(
+        "{}[profiles.other]\nprovider = \"file\"\nkey = \"k.pem\"\npassword = \"${{input.pw}}\"\n\
+         [profiles.other.inputs.pw]\ncommand = {command}\n",
+        config_text()
+    );
+    assert!(parse(&text).is_ok());
+
+    refused(
+        &changed(
+            "description = \"My App\"",
+            "description = \"My App\"\nsession = \"agent\"",
+        ),
+        "[profiles.rsa]: `session = \"agent\"` hands the key to an agent, but the server holds \
+         its keys itself",
+    );
+    // endorse.toml's own checks still apply.
+    refused(
+        &changed("format = \"minisign\"", "format = \"other\""),
+        "profile \"mini\": `format` is \"other\"",
+    );
+}
+
+#[test]
+fn a_profile_no_grant_names_is_left_unopened() {
+    let setup = Setup::new("unopened");
+    let text = format!(
+        "{}[profiles.missing]\nprovider = \"file\"\nkey = 'no-such-key.pem'\n",
+        config_text()
+    );
+    let server = setup.start(&text).unwrap();
+    let who = principal(&server);
+    let names: Vec<String> = server.keys(&who).into_iter().map(|k| k.name).collect();
+    assert_eq!(names, ["ec", "mini", "rsa"]);
+
+    // Granted, it can't be opened, and the error names it.
+    drop(server);
+    let text = text.replace(
+        "keys = [\"rsa\", \"ec\", \"mini\"]",
+        "keys = [\"rsa\", \"missing\"]",
+    );
+    let err = setup.start(&text).err().unwrap().to_string();
+    assert!(
+        err.contains("can't open the key of profile \"missing\""),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_profile_may_not_set_timestamp() {
+    refused(
+        &changed(
+            "description = \"My App\"",
+            "description = \"My App\"\ntimestamp = false",
+        ),
+        "[profiles.rsa]: the server doesn't use `timestamp`, so leave it out: the client \
+         timestamps its signatures",
+    );
+    refused(
+        &changed(
+            "description = \"My App\"",
+            "description = \"My App\"\n[profiles.rsa.timestamp]\nurls = [\"http://t.test\"]",
+        ),
+        "[profiles.rsa]: the server doesn't use `timestamp`",
+    );
+}
+
+#[test]
+fn a_profile_may_not_set_if_signed() {
+    refused(
+        &changed(
+            "description = \"My App\"",
+            "description = \"My App\"\nif_signed = \"skip\"",
+        ),
+        "[profiles.rsa]: the server doesn't use `if_signed`, so leave it out: what to do with a \
+         signed file is the client's to decide",
+    );
+}
+
+#[test]
+fn a_profile_may_not_set_trusted_comment() {
+    refused(
+        &changed(
+            "format = \"minisign\"",
+            "format = \"minisign\"\ntrusted_comment = \"release\"",
+        ),
+        "[profiles.mini]: the server doesn't use `trusted_comment`, so leave it out",
+    );
+}

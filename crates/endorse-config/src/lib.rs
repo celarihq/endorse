@@ -447,14 +447,9 @@ impl Config {
                 })?;
             }
         }
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .to_path_buf();
-        let config = Self {
+        Self {
             path: path.to_path_buf(),
-            dir,
+            dir: dir_of(path),
             model,
             user_path: user
                 .filter(|_| !overridden.is_empty())
@@ -462,22 +457,51 @@ impl Config {
             overridden,
             user_file,
             project_endpoints,
-        };
-        for name in config.model.profiles.keys() {
-            if let Some(profile) = config.named_profile(name) {
+        }
+        .checked()
+    }
+
+    /// A configuration from a table already parsed, whose author is trusted
+    /// as the user's own file is: none of the rules for a project's file
+    /// apply (see [`UserConfig`]), so it may run input commands, load a
+    /// PKCS#11 module and choose any endpoint. Everything else is checked as
+    /// usual. `path` locates relative paths and names the file in errors.
+    pub fn from_trusted_table(table: toml::Table, path: &Path) -> Result<Self, Error> {
+        let model: FileModel = toml::Value::Table(table)
+            .try_into()
+            .map_err(|e| Error(format!("{}: {e}", path.display())))?;
+        Self {
+            path: path.to_path_buf(),
+            dir: dir_of(path),
+            model,
+            user_path: None,
+            overridden: std::collections::BTreeSet::new(),
+            // The file is its author's own, so it is where a setting that
+            // belongs in "your own file" goes.
+            user_file: path.display().to_string(),
+            // No endpoint here is a project's, so none is checked again.
+            project_endpoints: std::collections::BTreeSet::new(),
+        }
+        .checked()
+    }
+
+    /// Checks every profile, the flows and `default`.
+    fn checked(self) -> Result<Self, Error> {
+        for name in self.model.profiles.keys() {
+            if let Some(profile) = self.named_profile(name) {
                 profile.check()?;
             }
         }
-        config.check_flows()?;
-        if let Some(name) = &config.model.default
-            && !config.model.profiles.contains_key(name)
-            && !config.model.flows.contains_key(name)
+        self.check_flows()?;
+        if let Some(name) = &self.model.default
+            && !self.model.profiles.contains_key(name)
+            && !self.model.flows.contains_key(name)
         {
-            return Err(config.error(format!(
+            return Err(self.error(format!(
                 "`default` names \"{name}\", which isn't a profile or a flow"
             )));
         }
-        Ok(config)
+        Ok(self)
     }
 
     /// Checks the flows once every profile has been checked: names shared
@@ -654,6 +678,14 @@ impl Config {
     fn error(&self, msg: String) -> Error {
         Error(format!("{}: {msg}", self.path.display()))
     }
+}
+
+/// The folder relative paths in the file at `path` are taken from.
+fn dir_of(path: &Path) -> PathBuf {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf()
 }
 
 /// `names` joined by ", ", or "none".

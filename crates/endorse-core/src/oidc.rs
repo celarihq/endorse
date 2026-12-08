@@ -296,6 +296,22 @@ pub fn key_id(token: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The issuer (`iss`) a token names, read without checking anything; lets
+/// a caller that trusts several issuers pick the one to check it against.
+pub fn issuer_of(token: &str) -> Option<String> {
+    if token.len() > MAX_TOKEN_LEN {
+        return None;
+    }
+    let mut parts = token.split('.');
+    let payload = parts.nth(1)?;
+    // Part of the token, so wiped as `decode_parts` wipes it.
+    let payload = Zeroizing::new(Base64UrlUnpadded::decode_vec(payload).ok()?);
+    parse_object(&payload)?
+        .get("iss")?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// A checked token's claims.
 pub struct Claims {
     claims: Map<String, Value>,
