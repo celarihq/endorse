@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 endorse-config = { path = "crates/endorse-config" }
 endorse-core = { path = "crates/endorse-core", default-features = false }
+endorse-keys = { path = "crates/endorse-keys" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

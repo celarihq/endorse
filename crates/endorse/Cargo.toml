@@ -10,24 +10,14 @@ publish.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 endorse-config.workspace = true
 endorse-core = { workspace = true, features = ["azure", "certum", "minisign", "msi", "pkcs11"] }
+endorse-keys.workspace = true
 rpassword = "7.5.5"
-rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
-ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 x509-cert = { version = "0.3.1", features = ["pem"] }
 zeroize = "1.9.2"
 
 [target.'cfg(windows)'.dependencies]
-keyring-core = "1.1.0"
 uds_windows = "1.2.1"
-windows-native-keyring-store = "1.1.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
-keyring-core = "1.1.0"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-linux-keyutils = "0.2.6"
 
 [lints]
 workspace = true

@@ -52,6 +52,12 @@ impl Http {
     }
 }
 
+impl Default for Http {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Fetch for Http {
     fn get(&self, url: &str) -> Result<Vec<u8>, String> {
         let mut response = self
@@ -81,6 +87,12 @@ pub struct ServiceWeb {
 impl ServiceWeb {
     pub fn new() -> Self {
         Self { agent: agent(0) }
+    }
+}
+
+impl Default for ServiceWeb {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

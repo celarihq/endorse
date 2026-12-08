@@ -682,18 +682,13 @@ dependencies = [
 name = "endorse"
 version = "0.1.0"
 dependencies = [
- "apple-native-keyring-store",
  "clap",
  "endorse-config",
  "endorse-core",
- "keyring-core",
- "linux-keyutils",
+ "endorse-keys",
  "minisign-verify",
  "rpassword",
- "rustls",
  "uds_windows",
- "ureq",
- "windows-native-keyring-store",
  "windows-sys 0.61.2",
  "x509-cert",
  "zeroize",
@@ -733,6 +728,22 @@ dependencies = [
  "sha1",
  "sha2",
  "uuid",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
+name = "endorse-keys"
+version = "0.1.0"
+dependencies = [
+ "apple-native-keyring-store",
+ "endorse-config",
+ "endorse-core",
+ "keyring-core",
+ "linux-keyutils",
+ "rustls",
+ "ureq",
+ "windows-native-keyring-store",
  "x509-cert",
  "zeroize",
 ]
