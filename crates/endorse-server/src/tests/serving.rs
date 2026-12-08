@@ -851,6 +851,106 @@ fn a_signature_comes_with_the_proof_that_it_is_logged() {
 }
 
 #[test]
+fn the_log_proves_it_kept_what_an_older_checkpoint_covers() {
+    use endorse_core::tlog::{self, Checkpoint, Verifier};
+
+    let setup = Setup::new("http-consistency");
+    let running = Running::start(&setup, &config(), LONG);
+    let token = rs256();
+    let answer = running.get("/v1/log", Some(&token));
+    assert_eq!(answer.status, 200, "{}", answer.said());
+    let key = Verifier::parse(answer.body["key"].as_str().unwrap()).unwrap();
+    let open = |note: &str| Checkpoint::parse(tlog::open_note(note, &[&key]).unwrap()).unwrap();
+
+    // The checkpoints a caller kept along the way: from `GET /v1/log`
+    // before anything was signed, then from each signing answer.
+    let mut kept = vec![open(answer.body["checkpoint"].as_str().unwrap())];
+    for byte in 1..=5 {
+        let reply = running.post(
+            "/v1/keys/mini/signatures",
+            &token,
+            &[],
+            &json!({ "items": [hash_item(byte)] }),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.said());
+        kept.push(open(
+            reply.body["items"][0]["log"]["checkpoint"]
+                .as_str()
+                .unwrap(),
+        ));
+    }
+
+    for from in [0u64, 1, 3, 5] {
+        let saved = &kept[from as usize];
+        assert_eq!(saved.size, from);
+        let reply = running.get(&format!("/v1/log/consistency?from={from}"), Some(&token));
+        assert_eq!(reply.status, 200, "from={from}: {}", reply.said());
+        assert_eq!(reply.body["from"], from);
+        assert_eq!(reply.body["size"], 5);
+        let current = open(reply.body["checkpoint"].as_str().unwrap());
+        assert_eq!(current.size, 5);
+        let proof: Vec<[u8; 32]> = reply.body["proof"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| unb64(h).try_into().unwrap())
+            .collect();
+        assert_eq!(proof.is_empty(), from == 0 || from == 5, "from={from}");
+        assert!(
+            tlog::verify_consistency(from, 5, &saved.root, &current.root, &proof),
+            "from={from}"
+        );
+    }
+
+    // More lines than the log has: the server's signed word on how many.
+    let reply = running.get("/v1/log/consistency?from=6", Some(&token));
+    assert_eq!(reply.status, 409, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        "the log has 5 lines, fewer than the 6 asked about"
+    );
+    assert_eq!(reply.body["size"], 5);
+    assert_eq!(open(reply.body["checkpoint"].as_str().unwrap()), kept[5]);
+
+    for (query, expected) in [
+        ("", "this path needs `from`"),
+        ("?", "this path needs `from`"),
+        ("?from=", "`from` must be"),
+        ("?from", "`from` must be"),
+        ("?from=1&from=2", "give `from` once"),
+        ("?from=-1", "`from` must be"),
+        ("?from=+1", "`from` must be"),
+        ("?from=1.0", "`from` must be"),
+        ("?from=three", "`from` must be"),
+        ("?from=18446744073709551616", "`from` must be"),
+        ("?from=1&to=2", "this path takes only `from`, not \"to\""),
+        ("?size=1", "this path takes only `from`, not \"size\""),
+    ] {
+        let reply = running.get(&format!("/v1/log/consistency{query}"), Some(&token));
+        assert_eq!(reply.status, 400, "{query}: {}", reply.said());
+        assert!(
+            reply.error().contains(expected),
+            "{query}: {}",
+            reply.said()
+        );
+    }
+
+    // It needs a token, and takes only GET.
+    let reply = running.get("/v1/log/consistency?from=1", None);
+    assert_eq!(reply.status, 401, "{}", reply.said());
+    assert!(reply.body.get("checkpoint").is_none());
+    let reply = running.send(
+        "POST",
+        "/v1/log/consistency?from=1",
+        Some(&token),
+        &[],
+        None,
+    );
+    assert_eq!(reply.status, 405, "{}", reply.said());
+    assert_eq!(reply.header("allow"), Some("GET"));
+}
+
+#[test]
 fn listening_is_noted() {
     let setup = Setup::new("http-notes");
     let running = Running::start(&setup, &config(), LONG);

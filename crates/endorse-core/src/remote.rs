@@ -13,6 +13,11 @@
 //! tree, and the checkpoint the tree's root is signed in ([`crate::tlog`]),
 //! with the profile's `log_key` when it has one.
 //!
+//! [`RemoteLog`] asks about the log itself, with no key needed: its key and
+//! latest checkpoint (`GET /v1/log`), and the proof that it still starts
+//! with the lines a checkpoint kept from earlier covers
+//! (`GET /v1/log/consistency?from=N`).
+//!
 //! The caller proves who it is with a bearer token: one it was given, or
 //! GitHub Actions' ID token made out to the server's URL, which only that
 //! server can use. Tokens and the configured header values are credentials:
@@ -112,15 +117,24 @@ struct Held {
     fetched_at: u64,
 }
 
-/// A key on a signing server, listed and ready to sign.
-pub struct RemoteKey<W> {
+/// What every request to a signing server takes, whatever it asks: the
+/// token, the configured headers, trying again, and errors that quote no
+/// secret.
+struct Client<W> {
     web: W,
     /// Without a slash at the end.
     server: String,
-    key: String,
     source: TokenSource,
     held: Mutex<Option<Held>>,
     headers: Vec<(String, Zeroizing<String>)>,
+    sleep: fn(Duration),
+    now: fn() -> u64,
+}
+
+/// A key on a signing server, listed and ready to sign.
+pub struct RemoteKey<W> {
+    client: Client<W>,
+    key: String,
     algorithm: KeyAlgorithm,
     public: Vec<u8>,
     chain: Vec<Certificate>,
@@ -128,8 +142,6 @@ pub struct RemoteKey<W> {
     /// The checkpoint, with its size, of the largest log a signature was
     /// proved to be in.
     checkpoint: Mutex<Option<(u64, String)>>,
-    sleep: fn(Duration),
-    now: fn() -> u64,
 }
 
 impl<W: Web> RemoteKey<W> {
@@ -146,42 +158,14 @@ impl<W: Web> RemoteKey<W> {
         sleep: fn(Duration),
         now: fn() -> u64,
     ) -> Result<Self, Error> {
-        let server = options
-            .server
-            .strip_suffix('/')
-            .unwrap_or(&options.server)
-            .to_string();
-        let source = match &options.token {
-            TokenSource::Fixed(token) => {
-                if token.is_empty() {
-                    return Err(Error::Provider(format!(
-                        "the token for the signing server at {server} is empty"
-                    )));
-                }
-                TokenSource::Fixed(token.clone())
-            }
-            TokenSource::GitHubActions {
-                request_url,
-                request_token,
-            } => TokenSource::GitHubActions {
-                request_url: request_url.clone(),
-                request_token: request_token.clone(),
-            },
-        };
         let mut key = Self {
-            web,
-            server,
+            client: Client::new(web, options, sleep, now)?,
             key: options.key.clone(),
-            source,
-            held: Mutex::new(None),
-            headers: options.headers.clone(),
             algorithm: KeyAlgorithm::Rsa,
             public: Vec::new(),
             chain: Vec::new(),
             log_key: options.log_key.clone(),
             checkpoint: Mutex::new(None),
-            sleep,
-            now,
         };
         key.find_key()?;
         Ok(key)
@@ -190,13 +174,14 @@ impl<W: Web> RemoteKey<W> {
     /// Reads the key's type, public key and certificates from the list of
     /// keys the server lets the caller use.
     fn find_key(&mut self) -> Result<(), Error> {
-        let url = format!("{}/v1/keys", self.server);
-        let response = self.call(Method::Get, &url, None, None)?;
-        let reply = self.expect(&response, 200)?;
+        let client = &self.client;
+        let url = format!("{}/v1/keys", client.server);
+        let response = client.call(Method::Get, &url, None, None)?;
+        let reply = client.expect(&response, 200)?;
         let keys = reply
             .get("keys")
             .and_then(Value::as_array)
-            .ok_or_else(|| self.unexpected("its list of keys"))?;
+            .ok_or_else(|| client.unexpected("its list of keys"))?;
         let names: Vec<&str> = keys
             .iter()
             .filter_map(|k| k.get("name").and_then(Value::as_str))
@@ -212,10 +197,10 @@ impl<W: Web> RemoteKey<W> {
             };
             return Err(Error::Provider(format!(
                 "the signing server at {} has no key \"{}\" for you; {usable}",
-                self.server, self.key
+                client.server, self.key
             )));
         };
-        let bad = || self.unexpected(&format!("the key \"{}\"", self.key));
+        let bad = || client.unexpected(&format!("the key \"{}\"", self.key));
         let algorithm = entry
             .get("algorithm")
             .and_then(Value::as_str)
@@ -250,6 +235,47 @@ impl<W: Web> RemoteKey<W> {
         self.public = public;
         self.chain = chain;
         Ok(())
+    }
+}
+
+impl<W: Web> Client<W> {
+    fn new(
+        web: W,
+        options: &RemoteOptions,
+        sleep: fn(Duration),
+        now: fn() -> u64,
+    ) -> Result<Self, Error> {
+        let server = options
+            .server
+            .strip_suffix('/')
+            .unwrap_or(&options.server)
+            .to_string();
+        let source = match &options.token {
+            TokenSource::Fixed(token) => {
+                if token.is_empty() {
+                    return Err(Error::Provider(format!(
+                        "the token for the signing server at {server} is empty"
+                    )));
+                }
+                TokenSource::Fixed(token.clone())
+            }
+            TokenSource::GitHubActions {
+                request_url,
+                request_token,
+            } => TokenSource::GitHubActions {
+                request_url: request_url.clone(),
+                request_token: request_token.clone(),
+            },
+        };
+        Ok(Self {
+            web,
+            server,
+            source,
+            held: Mutex::new(None),
+            headers: options.headers.clone(),
+            sleep,
+            now,
+        })
     }
 
     fn held(&self) -> MutexGuard<'_, Option<Held>> {
@@ -426,15 +452,26 @@ impl<W: Web> RemoteKey<W> {
         out
     }
 
+    /// `error` with any secret taken out of its message.
+    fn hide_error(&self, error: Error) -> Error {
+        match error {
+            Error::Provider(message) => Error::Provider(self.hide_secrets(&message)),
+            other => other,
+        }
+    }
+}
+
+impl<W: Web> RemoteKey<W> {
     /// The signature in a finished ticket's one item.
     fn signature(&self, reply: &Map<String, Value>) -> Result<Vec<u8>, Error> {
+        let client = &self.client;
         let item = match reply
             .get("items")
             .and_then(Value::as_array)
             .map(Vec::as_slice)
         {
             Some([item]) => item,
-            _ => return Err(self.unexpected("its finished ticket")),
+            _ => return Err(client.unexpected("its finished ticket")),
         };
         match item.get("state").and_then(Value::as_str) {
             Some("done") => {
@@ -442,16 +479,16 @@ impl<W: Web> RemoteKey<W> {
                     .get("signature")
                     .and_then(Value::as_str)
                     .and_then(|b| Base64::decode_vec(b).ok())
-                    .ok_or_else(|| self.unexpected("the signature"))?;
+                    .ok_or_else(|| client.unexpected("the signature"))?;
                 self.check_recorded(item, &signature)?;
                 Ok(signature)
             }
-            Some("failed") => Err(self.server_error(
+            Some("failed") => Err(client.server_error(
                 item.get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("signing failed"),
             )),
-            _ => Err(self.unexpected("its finished ticket")),
+            _ => Err(client.unexpected("its finished ticket")),
         }
     }
 
@@ -463,7 +500,7 @@ impl<W: Web> RemoteKey<W> {
     /// with no proof is taken as servers before the log had proofs sent it.
     fn check_recorded(&self, item: &Value, signature: &[u8]) -> Result<(), Error> {
         let not_proved = |why: &str| {
-            Error::Provider(self.hide_secrets(&format!(
+            Error::Provider(self.client.hide_secrets(&format!(
                 "the signing server's answer doesn't prove the signature was recorded in its \
                  audit log: {why}"
             )))
@@ -495,21 +532,7 @@ impl<W: Web> RemoteKey<W> {
         let proof = field("proof")?
             .as_array()
             .ok_or_else(|| not_proved("`proof` isn't a list"))?;
-        if proof.len() > MAX_PROOF {
-            return Err(not_proved(&format!(
-                "its proof has {} hashes, more than any log could need",
-                proof.len()
-            )));
-        }
-        let proof = proof
-            .iter()
-            .map(|hash| {
-                hash.as_str()
-                    .and_then(|b| Base64::decode_vec(b).ok())
-                    .and_then(|b| Hash::try_from(b).ok())
-                    .ok_or_else(|| not_proved("a hash in its proof isn't 32 bytes in base64"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let proof = hashes(proof).map_err(|e| not_proved(&e))?;
 
         let record = match serde_json::from_str(line) {
             Ok(Value::Object(record)) => record,
@@ -599,17 +622,18 @@ impl<W: Web> KeySource for RemoteKey<W> {
             .to_string()
             .into_bytes();
         let idempotency_key = idempotency_key()?;
+        let client = &self.client;
         let mut name = String::new();
         percent_encode(&self.key, &mut name);
-        let url = format!("{}/v1/keys/{name}/signatures", self.server);
-        let started = (self.now)();
-        let mut response = self.call(Method::Post, &url, Some(&body), Some(&idempotency_key))?;
+        let url = format!("{}/v1/keys/{name}/signatures", client.server);
+        let started = (client.now)();
+        let mut response = client.call(Method::Post, &url, Some(&body), Some(&idempotency_key))?;
         loop {
             if response.status == 200 {
-                let reply = self.expect(&response, 200)?;
+                let reply = client.expect(&response, 200)?;
                 return self.signature(&reply);
             }
-            let reply = self.expect(&response, 202)?;
+            let reply = client.expect(&response, 202)?;
             let ticket = reply
                 .get("ticket")
                 .and_then(Value::as_str)
@@ -619,22 +643,22 @@ impl<W: Web> KeySource for RemoteKey<W> {
                         && t.bytes()
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 })
-                .ok_or_else(|| self.unexpected("its ticket"))?;
-            let ticket_url = format!("{}/v1/tickets/{ticket}", self.server);
-            if (self.now)().saturating_sub(started) >= LIMIT_SECS {
+                .ok_or_else(|| client.unexpected("its ticket"))?;
+            let ticket_url = format!("{}/v1/tickets/{ticket}", client.server);
+            if (client.now)().saturating_sub(started) >= LIMIT_SECS {
                 // What hasn't started is withdrawn; if that fails too, the
                 // server lets the ticket lapse on its own.
-                let _ = self.call(Method::Delete, &ticket_url, None, None);
+                let _ = client.call(Method::Delete, &ticket_url, None, None);
                 return Err(Error::Provider(format!(
                     "the signing server at {} didn't finish signing within {} minutes, so \
                      endorse withdrew the request (ticket {ticket}); try again later, or ask \
                      whoever runs the server",
-                    self.server,
+                    client.server,
                     LIMIT_SECS / 60
                 )));
             }
-            (self.sleep)(check_back(&reply, &response));
-            response = self.call(Method::Get, &ticket_url, None, None)?;
+            (client.sleep)(check_back(&reply, &response));
+            response = client.call(Method::Get, &ticket_url, None, None)?;
         }
     }
 
@@ -642,6 +666,301 @@ impl<W: Web> KeySource for RemoteKey<W> {
         let held = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
         held.as_ref().map(|(_, note)| note.clone())
     }
+}
+
+/// What a signing server says of its audit log now.
+#[derive(Debug, Clone)]
+pub struct LogState {
+    /// The log's public key, as the server gave it.
+    pub key: Verifier,
+    pub checkpoint: Checkpoint,
+    /// The checkpoint as the signed note it came in.
+    pub note: String,
+    /// Whether the server's key is the profile's `log_key`. Without one,
+    /// the key the server stated is all there is to go by.
+    pub signature_checked: bool,
+}
+
+/// What became of the lines a saved checkpoint covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The log still starts with them, and may have more.
+    Grown,
+    /// The log has fewer lines than the saved checkpoint.
+    Removed,
+    /// The log's first lines aren't the ones the checkpoint was made over.
+    Changed,
+}
+
+/// The log as a saved checkpoint finds it.
+#[derive(Debug, Clone)]
+pub struct LogCheck {
+    pub saved: Checkpoint,
+    /// The server's latest checkpoint.
+    pub current: Checkpoint,
+    /// `current` as the signed note it came in.
+    pub current_note: String,
+    /// Whether both checkpoints' signatures were checked with the profile's
+    /// `log_key`.
+    pub signatures_checked: bool,
+    pub outcome: Outcome,
+}
+
+/// A signing server's audit log, asked about through the same token,
+/// headers and tries again as a [`RemoteKey`]; no key need be granted.
+pub struct RemoteLog<W> {
+    client: Client<W>,
+    log_key: Option<Verifier>,
+}
+
+impl<W: Web> RemoteLog<W> {
+    /// Asks nothing yet; `options.key` isn't used.
+    pub fn open(web: W, options: &RemoteOptions) -> Result<Self, Error> {
+        Self::open_with(web, options, std::thread::sleep, now)
+    }
+
+    /// As [`open`](Self::open), waiting with `sleep` and telling the time
+    /// (seconds since 1970) with `now`.
+    pub fn open_with(
+        web: W,
+        options: &RemoteOptions,
+        sleep: fn(Duration),
+        now: fn() -> u64,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            client: Client::new(web, options, sleep, now)?,
+            log_key: options.log_key.clone(),
+        })
+    }
+
+    /// The log's key and latest checkpoint, from `GET /v1/log`. With
+    /// `log_key`, the server's key must be that one.
+    pub fn show(&self) -> Result<LogState, Error> {
+        self.read_state().map_err(|e| self.client.hide_error(e))
+    }
+
+    fn read_state(&self) -> Result<LogState, Error> {
+        let client = &self.client;
+        let url = format!("{}/v1/log", client.server);
+        let response = client.call(Method::Get, &url, None, None)?;
+        let reply = client.expect(&response, 200)?;
+        let key = reply
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| client.unexpected("its audit log's key"))?;
+        let note = reply
+            .get("checkpoint")
+            .and_then(Value::as_str)
+            .ok_or_else(|| client.unexpected("its audit log's checkpoint"))?;
+        let key = Verifier::parse(key).map_err(|e| {
+            Error::Provider(format!(
+                "the signing server at {} gave a key for its audit log that endorse can't read: \
+                 {e}",
+                client.server
+            ))
+        })?;
+        if let Some(pinned) = &self.log_key
+            && pinned.to_text() != key.to_text()
+        {
+            return Err(Error::Provider(format!(
+                "the signing server at {} gives {} as its audit log's key, but the profile's \
+                 `log_key` is {}: the server's log isn't the one the profile's `log_key` names",
+                client.server,
+                key.to_text(),
+                pinned.to_text()
+            )));
+        }
+        let bad = |why: String| {
+            Error::Provider(format!(
+                "the signing server at {} gave a checkpoint of its audit log that {why}",
+                client.server
+            ))
+        };
+        let text = tlog::open_note(note, &[&key])
+            .map_err(|e| bad(format!("doesn't open with the key it gave: {e}")))?;
+        let checkpoint =
+            Checkpoint::parse(text).map_err(|e| bad(format!("endorse can't read: {e}")))?;
+        if checkpoint.origin != key.name() {
+            return Err(bad(format!(
+                "is for the log {:?}, though its key is named {:?}",
+                checkpoint.origin,
+                key.name()
+            )));
+        }
+        Ok(LogState {
+            key,
+            checkpoint,
+            note: note.to_string(),
+            signature_checked: self.log_key.is_some(),
+        })
+    }
+
+    /// Asks the server to prove that its log still starts with the lines
+    /// `saved_note`, a checkpoint kept from earlier, covers. With
+    /// `log_key`, both checkpoints must be signed with it; without, their
+    /// signatures aren't checked. A proof that doesn't hold is the outcome
+    /// [`Outcome::Changed`], not an error.
+    pub fn check(&self, saved_note: &str) -> Result<LogCheck, Error> {
+        self.compare(saved_note)
+            .map_err(|e| self.client.hide_error(e))
+    }
+
+    fn compare(&self, saved_note: &str) -> Result<LogCheck, Error> {
+        let client = &self.client;
+        let saved = self.read_saved(saved_note)?;
+        let url = format!("{}/v1/log/consistency?from={}", client.server, saved.size);
+        let response = client.call(Method::Get, &url, None, None)?;
+        let not_proved = |why: &str| {
+            Error::Provider(format!(
+                "the signing server's answer doesn't show what became of the lines the saved \
+                 checkpoint covers: {why}"
+            ))
+        };
+        let check = |current: Checkpoint, note: &str, outcome| LogCheck {
+            saved: saved.clone(),
+            current,
+            current_note: note.to_string(),
+            signatures_checked: self.log_key.is_some(),
+            outcome,
+        };
+
+        if response.status == 409 {
+            let reply = client.expect(&response, 409)?;
+            let Some(note) = reply.get("checkpoint").and_then(Value::as_str) else {
+                return Err(match reply.get("error").and_then(Value::as_str) {
+                    Some(message) => client.server_error(message),
+                    None => client.unexpected("its answer about its audit log"),
+                });
+            };
+            let current = self.read_current(note).map_err(|e| not_proved(&e))?;
+            if current.origin != saved.origin {
+                return Err(not_proved(&format!(
+                    "its checkpoint is for the log {:?}, and the saved one for {:?}",
+                    current.origin, saved.origin
+                )));
+            }
+            if current.size >= saved.size {
+                return Err(not_proved(&format!(
+                    "it says the log has fewer than {} lines, but its checkpoint is for {}",
+                    saved.size, current.size
+                )));
+            }
+            return Ok(check(current, note, Outcome::Removed));
+        }
+
+        let reply = client.expect(&response, 200)?;
+        let field = |name: &str| {
+            reply
+                .get(name)
+                .ok_or_else(|| not_proved(&format!("it has no `{name}`")))
+        };
+        let from = field("from")?
+            .as_u64()
+            .ok_or_else(|| not_proved("`from` isn't a whole number"))?;
+        let size = field("size")?
+            .as_u64()
+            .ok_or_else(|| not_proved("`size` isn't a whole number"))?;
+        let note = field("checkpoint")?
+            .as_str()
+            .ok_or_else(|| not_proved("`checkpoint` isn't text"))?;
+        let proof = field("proof")?
+            .as_array()
+            .ok_or_else(|| not_proved("`proof` isn't a list"))?;
+        let proof = hashes(proof).map_err(|e| not_proved(&e))?;
+        let current = self.read_current(note).map_err(|e| not_proved(&e))?;
+        if from != saved.size {
+            return Err(not_proved(&format!(
+                "its proof starts from {from} lines, not the saved checkpoint's {}",
+                saved.size
+            )));
+        }
+        if current.origin != saved.origin {
+            return Err(not_proved(&format!(
+                "its checkpoint is for the log {:?}, and the saved one for {:?}",
+                current.origin, saved.origin
+            )));
+        }
+        if current.size != size {
+            return Err(not_proved(&format!(
+                "its checkpoint is for {} lines, but its proof for {size}",
+                current.size
+            )));
+        }
+        if size < saved.size {
+            return Err(not_proved(&format!(
+                "its proof is for {size} lines, fewer than the saved checkpoint's {}",
+                saved.size
+            )));
+        }
+        let outcome =
+            if tlog::verify_consistency(saved.size, size, &saved.root, &current.root, &proof) {
+                Outcome::Grown
+            } else {
+                Outcome::Changed
+            };
+        Ok(check(current, note, outcome))
+    }
+
+    /// The checkpoint in a saved note; with `log_key`, one it signed.
+    fn read_saved(&self, note: &str) -> Result<Checkpoint, Error> {
+        let not_a_checkpoint = |e: tlog::Error| {
+            Error::Provider(format!(
+                "the file to check against isn't a saved checkpoint: {e}"
+            ))
+        };
+        let (text, _) = tlog::split_note(note).map_err(not_a_checkpoint)?;
+        let checkpoint = Checkpoint::parse(text).map_err(not_a_checkpoint)?;
+        if let Some(key) = &self.log_key {
+            let not_ours = |why: String| {
+                Error::Provider(format!(
+                    "the saved checkpoint isn't one of this log's: {why}"
+                ))
+            };
+            tlog::open_note(note, &[key]).map_err(|e| not_ours(e.to_string()))?;
+            if checkpoint.origin != key.name() {
+                return Err(not_ours(format!(
+                    "it is for the log {:?}, and the profile's `log_key` for {:?}",
+                    checkpoint.origin,
+                    key.name()
+                )));
+            }
+        }
+        Ok(checkpoint)
+    }
+
+    /// The checkpoint in the server's note; with `log_key`, one it signed.
+    fn read_current(&self, note: &str) -> Result<Checkpoint, String> {
+        let text = match &self.log_key {
+            Some(key) => {
+                tlog::open_note(note, &[key]).map_err(|e| format!("its checkpoint: {e}"))?
+            }
+            None => {
+                tlog::split_note(note)
+                    .map_err(|e| format!("its checkpoint: {e}"))?
+                    .0
+            }
+        };
+        Checkpoint::parse(text).map_err(|e| format!("its checkpoint: {e}"))
+    }
+}
+
+/// The hashes of a proof, at most [`MAX_PROOF`] of them.
+fn hashes(proof: &[Value]) -> Result<Vec<Hash>, String> {
+    if proof.len() > MAX_PROOF {
+        return Err(format!(
+            "its proof has {} hashes, more than any log could need",
+            proof.len()
+        ));
+    }
+    proof
+        .iter()
+        .map(|hash| {
+            hash.as_str()
+                .and_then(|b| Base64::decode_vec(b).ok())
+                .and_then(|b| Hash::try_from(b).ok())
+                .ok_or_else(|| "a hash in its proof isn't 32 bytes in base64".to_string())
+        })
+        .collect()
 }
 
 /// A request as the wire carries it, in one item.

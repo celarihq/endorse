@@ -10,6 +10,7 @@
 //! | `GET /v1/tickets/{id}` | the ticket, once finished or after a wait |
 //! | `DELETE /v1/tickets/{id}` | the ticket, its waiting items withdrawn |
 //! | `GET /v1/log` | the audit log's public key and latest checkpoint |
+//! | `GET /v1/log/consistency?from=N` | the proof that the log's first N lines are the start of it now, and its latest checkpoint |
 //!
 //! A signed item comes with `log`: its audit log line, the line's place in
 //! the log's tree, the inclusion proof and the checkpoint it is under.
@@ -40,7 +41,8 @@ use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, Item, ItemState, KeyInfo, OwnedRequest, Peer, Refusal, RefusalKind, Server, TicketView,
+    Consistency, Error, Item, ItemState, KeyInfo, OwnedRequest, Peer, Refusal, RefusalKind, Server,
+    TicketView,
 };
 
 /// The largest request body taken.
@@ -268,6 +270,7 @@ enum Route {
     Sign(String),
     Ticket(String),
     Log,
+    Consistency,
 }
 
 impl Route {
@@ -277,6 +280,7 @@ impl Route {
             ["health"] => Self::Health,
             ["keys"] => Self::Keys,
             ["log"] => Self::Log,
+            ["log", "consistency"] => Self::Consistency,
             ["keys", name, "signatures"] => Self::Sign(decode(name)?),
             ["tickets", id] => Self::Ticket(decode(id)?),
             _ => return None,
@@ -285,7 +289,7 @@ impl Route {
 
     fn methods(&self) -> &'static [Method] {
         match self {
-            Self::Health | Self::Keys | Self::Log => &[Method::GET],
+            Self::Health | Self::Keys | Self::Log | Self::Consistency => &[Method::GET],
             Self::Sign(_) => &[Method::POST],
             Self::Ticket(_) => &[Method::GET, Method::DELETE],
         }
@@ -375,6 +379,14 @@ impl Shared {
                     StatusCode::OK,
                     &json!({ "key": key, "checkpoint": checkpoint }),
                 ))
+            }
+            Route::Consistency => {
+                let from = consistency_from(parts.uri.query())
+                    .map_err(|e| error(StatusCode::BAD_REQUEST, &e))?;
+                let found = self
+                    .blocking(move |server| server.log_consistency(from))
+                    .await?;
+                Ok(consistency(from, found))
             }
             Route::Sign(key) => {
                 let idempotency_key = idempotency_key(&parts.headers)?;
@@ -540,6 +552,68 @@ async fn read_body(body: Incoming) -> Result<Bytes, Answer> {
 
 fn health() -> Answer {
     json(StatusCode::OK, &json!({ "ok": true }))
+}
+
+/// What `from` must be, said whenever it isn't.
+const FROM: &str = "`from` must be the number of lines of a checkpoint you hold: a whole number \
+                    in decimal, with no sign, up to 18446744073709551615";
+
+/// The `from` of `GET /v1/log/consistency`, its only parameter.
+fn consistency_from(query: Option<&str>) -> Result<u64, String> {
+    let mut from = None;
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name != "from" {
+            let name: String = name.chars().take(100).collect();
+            return Err(format!("this path takes only `from`, not {name:?}"));
+        }
+        if from.replace(value).is_some() {
+            return Err(format!("give `from` once, not several times; {FROM}"));
+        }
+    }
+    let value = from.ok_or_else(|| format!("this path needs `from`: {FROM}"))?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(FROM.into());
+    }
+    value.parse().map_err(|_| FROM.into())
+}
+
+/// The answer to someone who holds a checkpoint of `from` lines: the proof
+/// from it to the log now, or 409 when the log has fewer lines than that.
+/// Either way with the latest checkpoint, the server's own signed word on
+/// how many lines the log has.
+fn consistency(from: u64, found: Consistency) -> Answer {
+    let Consistency {
+        size,
+        proof,
+        checkpoint,
+    } = found;
+    match proof {
+        Some(proof) => json(
+            StatusCode::OK,
+            &json!({
+                "from": from,
+                "size": size,
+                "proof": proof
+                    .iter()
+                    .map(|hash| Base64::encode_string(hash))
+                    .collect::<Vec<_>>(),
+                "checkpoint": checkpoint,
+            }),
+        ),
+        None => json(
+            StatusCode::CONFLICT,
+            &json!({
+                "error": format!("the log has {size} lines, fewer than the {from} asked about"),
+                "size": size,
+                "checkpoint": checkpoint,
+            }),
+        ),
+    }
 }
 
 /// A signing request's body.

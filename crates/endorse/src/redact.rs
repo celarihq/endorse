@@ -6,9 +6,9 @@
 pub use endorse_keys::redact::{note, text, var};
 
 // The standard printing macros, through `text`. Declared before the other
-// modules in main.rs, so these are the ones the whole crate uses. Nothing
-// prints to stdout yet, and the prompt's `eprint!` is the standard one;
-// these four are all here so that nothing added later prints without `text`.
+// modules in main.rs, so these are the ones the whole crate uses. The
+// prompt's `eprint!` is the standard one; these four are all here so that
+// nothing added later prints without `text`.
 
 #[allow(unused_macros)]
 macro_rules! println {

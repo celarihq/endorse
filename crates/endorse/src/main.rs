@@ -20,12 +20,13 @@ use endorse_core::KeySource;
 use endorse_core::authenticode::{self, SignOptions};
 use endorse_core::backend::RustCrypto;
 use endorse_core::minisign;
+use endorse_core::remote::{Outcome, RemoteLog};
 use endorse_core::timestamp::{Rfc3161, Timestamper};
 use endorse_core::tlog;
-use endorse_keys::http::Http;
+use endorse_keys::http::{Http, ServiceWeb};
 use endorse_keys::{
-    LoadedKey, Notes, Opened, complete_chain, load_key_file, open_provider, session_cache,
-    timestamp_client, unix_now,
+    LoadedKey, Notes, Opened, complete_chain, load_key_file, open_provider, remote_options,
+    session_cache, timestamp_client, unix_now,
 };
 use zeroize::Zeroizing;
 
@@ -66,6 +67,43 @@ enum Command {
     /// (`session = "agent"`).
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// Show the audit log of the profile's signing server, or check it
+    /// against a checkpoint kept from earlier (`provider = "remote"`).
+    #[command(subcommand)]
+    Log(LogCommand),
+}
+
+#[derive(Subcommand)]
+enum LogCommand {
+    /// Print the `log_key` line for the profile, then the log's latest
+    /// checkpoint.
+    Show(LogShowArgs),
+    /// Check that the log still holds the lines a saved checkpoint covers.
+    Check(LogCheckArgs),
+}
+
+#[derive(Args)]
+struct LogShowArgs {
+    /// A value for one of the profile's inputs, as NAME=VALUE. Repeatable.
+    #[arg(long, value_name = "NAME=VALUE", value_parser = parse_input)]
+    input: Vec<(String, String)>,
+}
+
+#[derive(Args)]
+struct LogCheckArgs {
+    /// A value for one of the profile's inputs, as NAME=VALUE. Repeatable.
+    #[arg(long, value_name = "NAME=VALUE", value_parser = parse_input)]
+    input: Vec<(String, String)>,
+
+    /// Once the check holds, replace FILE with the log's latest checkpoint,
+    /// for the next run to check against; when FILE doesn't exist, save the
+    /// latest checkpoint there.
+    #[arg(long)]
+    update: bool,
+
+    /// A checkpoint kept from earlier, as `endorse sign` or `endorse log
+    /// show` printed it; - reads standard input.
+    file: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -263,6 +301,13 @@ fn main() -> ExitCode {
         Command::Agent(AgentCommand::Stop) => agent_stop(&cli),
         Command::Agent(AgentCommand::Status) => agent_status(&cli),
         Command::Agent(AgentCommand::Serve(args)) => agent_serve(&cli, args),
+        Command::Log(LogCommand::Show(args)) => log_show(&cli, args),
+        Command::Log(LogCommand::Check(args)) => match log_check(&cli, args) {
+            Ok(true) => Ok(()),
+            // Said already.
+            Ok(false) => return ExitCode::FAILURE,
+            Err(msg) => Err(msg),
+        },
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1777,6 +1822,224 @@ fn logout(cli: &Cli) -> Result<(), String> {
         false => eprintln!("there was no saved Certum session for {email}"),
     }
     Ok(())
+}
+
+/// The audit log of the signing server a remote profile signs through.
+struct ServerLog {
+    /// The server's URL, as messages give it.
+    url: String,
+    profile: String,
+    log: RemoteLog<ServiceWeb>,
+}
+
+/// The chosen profile's signing server's log, for `endorse log`. Only the
+/// settings that reach the server are resolved, so only an input its token
+/// or headers use is needed, from `input` or, at a terminal, by asking. No
+/// key file is read. `command` names the command in errors.
+fn server_log(cli: &Cli, command: &str, input: &[(String, String)]) -> Result<ServerLog, String> {
+    let named = profile_name(cli, command)?;
+    let config =
+        load_config(cli)?.ok_or("no endorse.toml, so no profile whose signing server to ask")?;
+    let profile = config
+        .profile(named.as_deref())
+        .map_err(|e| e.to_string())?;
+    if profile.provider() != "remote" {
+        return Err(format!(
+            "profile \"{}\" signs with the {} provider, not through a signing server, so it has \
+             no audit log to check",
+            profile.name(),
+            profile.provider()
+        ));
+    }
+    let overrides: BTreeMap<String, String> = input.iter().cloned().collect();
+    let prompter = prompt::Terminal;
+    let env = Environment {
+        var: &redact::var,
+        interactive: prompt::interactive(),
+        prompter: Some(&prompter),
+        overrides: &overrides,
+    };
+    let provider = profile.resolve_provider(&env).map_err(|e| e.to_string())?;
+    let Provider::Remote { server, .. } = &provider else {
+        return Err("checked: a remote profile resolves to a signing server".into());
+    };
+    let options = remote_options(&provider)?;
+    // ServiceWeb follows no redirects, so neither the token nor a header
+    // goes anywhere but the server.
+    let log = RemoteLog::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
+    Ok(ServerLog {
+        url: server.clone(),
+        profile: profile.name().to_string(),
+        log,
+    })
+}
+
+/// `n` lines, or one.
+fn lines(n: u64) -> String {
+    match n {
+        1 => "1 line".into(),
+        n => format!("{n} lines"),
+    }
+}
+
+/// Prints the `log_key` line for the profile and the log's latest
+/// checkpoint, both to standard output, as they'd be kept.
+fn log_show(cli: &Cli, args: &LogShowArgs) -> Result<(), String> {
+    let server = server_log(cli, "log show", &args.input)?;
+    let state = server.log.show().map_err(|e| e.to_string())?;
+    eprintln!("{}'s audit log", server.url);
+    if !state.signature_checked {
+        eprintln!(
+            "the key is as the server states it; add the `log_key` line below to profile \"{}\" \
+             and endorse holds the server to it",
+            server.profile
+        );
+    }
+    println!("log_key = \"{}\"", state.key.to_text());
+    println!();
+    print!("{}", state.note);
+    Ok(())
+}
+
+/// Checks the log against a saved checkpoint: `false` when it no longer
+/// holds the lines the checkpoint covers, which has been said.
+fn log_check(cli: &Cli, args: &LogCheckArgs) -> Result<bool, String> {
+    use std::io::Read;
+
+    let stdin = args.file.as_os_str() == "-";
+    if args.update && stdin {
+        use clap::CommandFactory;
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--update replaces the checkpoint's file, so it can't be used with -",
+            )
+            .exit();
+    }
+    let server = server_log(cli, "log check", &args.input)?;
+    let shown = args.file.display();
+    let saved = if stdin {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| format!("reading the checkpoint from standard input: {e}"))?;
+        text
+    } else {
+        match std::fs::read_to_string(&args.file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && args.update => {
+                let state = server.log.show().map_err(|e| e.to_string())?;
+                replace_file(&args.file, &state.note)?;
+                println!(
+                    "{}: the log's checkpoint ({}) was saved to {shown}; later runs check \
+                     against it",
+                    server.url,
+                    lines(state.checkpoint.size)
+                );
+                if !state.signature_checked {
+                    eprintln!(
+                        "the checkpoint's signature was checked only with the key the server \
+                         states, since profile \"{}\" has no `log_key`; `endorse log show` prints \
+                         the line to add",
+                        server.profile
+                    );
+                }
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "{shown} doesn't exist; to start keeping the log's checkpoint there, add \
+                     --update"
+                ));
+            }
+            Err(e) => return Err(format!("reading {shown}: {e}")),
+        }
+    };
+    // A file whose line breaks an editor or a checkout turned into CRLF
+    // holds the same note.
+    let saved = saved.replace("\r\n", "\n");
+    let check = server.log.check(&saved).map_err(|e| e.to_string())?;
+    let (had, has) = (check.saved.size, check.current.size);
+    let held = match check.outcome {
+        Outcome::Grown => {
+            let said = if had == 0 {
+                match has {
+                    0 => "this checkpoint covers no lines, and the log has none yet".to_string(),
+                    _ => format!(
+                        "this checkpoint covers no lines; the log has {} now",
+                        lines(has)
+                    ),
+                }
+            } else if had == has {
+                format!(
+                    "the log still holds the {} this checkpoint covers, and has none since",
+                    lines(had)
+                )
+            } else {
+                format!(
+                    "the log still holds the {} this checkpoint covers, and has {has} now",
+                    lines(had)
+                )
+            };
+            println!("{}: {said}", server.url);
+            true
+        }
+        Outcome::Removed => {
+            let why = if check.signatures_checked {
+                "; both checkpoints are signed by the log's key, so lines were removed"
+            } else {
+                ", so lines were removed or this checkpoint isn't this log's"
+            };
+            eprintln!(
+                "error: {}: the log has {}, fewer than the {had} this checkpoint covers{why}",
+                server.url,
+                lines(has)
+            );
+            false
+        }
+        Outcome::Changed => {
+            let first = match had {
+                1 => "first line isn't the one".to_string(),
+                n => format!("first {n} lines aren't the ones"),
+            };
+            eprintln!(
+                "error: {}: the log's {first} this checkpoint was made over",
+                server.url
+            );
+            false
+        }
+    };
+    if !check.signatures_checked {
+        eprintln!(
+            "the checkpoints' signatures weren't checked, since profile \"{}\" has no `log_key`; \
+             `endorse log show` prints the line to add",
+            server.profile
+        );
+    }
+    if held && args.update {
+        replace_file(&args.file, &check.current_note)?;
+        if cli.verbose {
+            eprintln!("saved the log's checkpoint ({}) to {shown}", lines(has));
+        }
+    }
+    Ok(held)
+}
+
+/// Writes `text` beside `path`, then renames it over `path`, so a run cut
+/// short leaves the old file or the new one, never half of either.
+fn replace_file(path: &Path, text: &str) -> Result<(), String> {
+    let shown = path.display();
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| format!("{shown} isn't a file's name"))?
+        .to_os_string();
+    name.push(".new");
+    let temp = path.with_file_name(name);
+    std::fs::write(&temp, text).map_err(|e| format!("writing {}: {e}", temp.display()))?;
+    std::fs::rename(&temp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        format!("replacing {shown}: {e}")
+    })
 }
 
 fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {

@@ -3373,7 +3373,7 @@ keys = ["codesign", "other"]
         assert!(!out.status.success());
         let err = stderr(&out);
         assert!(
-            err.contains("signing through a server needs a token")
+            err.contains("the signing server needs a token")
                 && err.contains("permissions: id-token: write")
                 && err.contains("[servers.\"http://127.0.0.1:9\"]")
                 && err.contains("user-config.toml"),
@@ -3495,5 +3495,323 @@ keys = ["codesign", "other"]
         );
         assert!(!err.contains(CHECKPOINT_SAID), "{err}");
         assert!(!p.is_signed());
+    }
+
+    // ---- endorse log ----
+
+    impl Project {
+        /// As [`Project::run`], with `input` on standard input.
+        fn run_with_stdin(&self, args: &[&str], env: &[(&str, &str)], input: &str) -> Output {
+            use std::io::Write;
+            use std::process::Stdio;
+
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_endorse"));
+            cmd.current_dir(self.0.join("build").join("out")).args(args);
+            for var in [
+                "ENDORSE_CONFIG",
+                "ENDORSE_PROFILE",
+                "CI",
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            ] {
+                cmd.env_remove(var);
+            }
+            cmd.env("ENDORSE_USER_CONFIG", self.0.join("user-config.toml"));
+            for (k, v) in env {
+                cmd.env(k, v);
+            }
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // A run refused before it reads may have closed its end already.
+            let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+            child.wait_with_output().unwrap()
+        }
+    }
+
+    fn stdout(o: &Output) -> String {
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    /// The checkpoint `note` holds, once it opens with `log_key`.
+    fn opened(note: &str, log_key: &str) -> endorse_core::tlog::Checkpoint {
+        use endorse_core::tlog::{Checkpoint, Verifier, open_note};
+        let key = Verifier::parse(log_key).unwrap();
+        Checkpoint::parse(open_note(note, &[&key]).unwrap()).unwrap()
+    }
+
+    /// Signs a fresh copy of the test executable through the server.
+    fn sign_fresh(p: &Project, token: &str) -> Output {
+        fs::copy(Path::new(FIXTURES).join("tiny-x86_64.exe"), p.app()).unwrap();
+        let out = p.run(
+            &["sign", "--no-timestamp", "app.exe"],
+            &[("TEST_SIGN_TOKEN", token)],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        out
+    }
+
+    /// A checkpoint of a log by the server's name, signed by another key,
+    /// of `size` lines whose root is made up.
+    fn foreign_checkpoint(size: u64) -> String {
+        use endorse_core::tlog::{Checkpoint, Signer, sign_note};
+        let signer = Signer::from_seed("sign.example.com", &[3; 32]).unwrap();
+        let checkpoint = Checkpoint {
+            origin: "sign.example.com".into(),
+            size,
+            root: [9; 32],
+        };
+        sign_note(&checkpoint.to_text(), &[&signer]).unwrap()
+    }
+
+    #[test]
+    fn log_show_prints_the_line_to_add_and_the_checkpoint() {
+        let p = Project::new("log-show-server", "");
+        let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
+        let token = token();
+
+        let p = project("log-show", address, None);
+        let out = p.run(&["-v", "log", "show"], &[("TEST_SIGN_TOKEN", &token)]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let shown = stdout(&out);
+        let (line, note) = shown.split_once("\n\n").unwrap();
+        assert_eq!(line, format!("log_key = \"{log_key}\""));
+        assert_eq!(opened(note, &log_key).size, 0);
+        let err = stderr(&out);
+        assert!(
+            err.starts_with(&format!("http://{address}'s audit log\n")),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "the key is as the server states it; add the `log_key` line below to profile \
+                 \"codesign\" and endorse holds the server to it"
+            ),
+            "{err}"
+        );
+        assert!(!printed(&out).contains(&token), "{}", printed(&out));
+
+        // With the line added, nothing more to say.
+        let p = pinned_project("log-show-pinned", address, &log_key);
+        let out = p.run(&["log", "show"], &[("TEST_SIGN_TOKEN", &token)]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stderr(&out), format!("http://{address}'s audit log\n"));
+        assert!(stdout(&out).starts_with(&format!("log_key = \"{log_key}\"\n\n")));
+    }
+
+    #[test]
+    fn a_saved_checkpoint_is_checked_and_kept_up_to_date() {
+        let p = Project::new("log-check-server", "");
+        let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
+        let token = token();
+        let env = [("TEST_SIGN_TOKEN", token.as_str())];
+        let p = pinned_project("log-check", address, &log_key);
+
+        let second = p.0.join("build").join("out").join("second.exe");
+        fs::copy(p.app(), &second).unwrap();
+        let out = p.run(&["sign", "--no-timestamp", "app.exe", "second.exe"], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let saved = p.0.join("log.checkpoint");
+        let note = printed_checkpoint(&stderr(&out)).to_string();
+        fs::write(&saved, &note).unwrap();
+        let file = saved.to_str().unwrap();
+
+        let out = p.run(&["-v", "log", "check", file], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            format!(
+                "http://{address}: the log still holds the 2 lines this checkpoint covers, and \
+                 has none since\n"
+            )
+        );
+        assert!(
+            !stderr(&out).contains("weren't checked"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!printed(&out).contains(&token), "{}", printed(&out));
+
+        sign_fresh(&p, &token);
+        let out = p.run(&["-v", "log", "check", "--update", file], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            format!(
+                "http://{address}: the log still holds the 2 lines this checkpoint covers, and \
+                 has 3 now\n"
+            )
+        );
+        assert!(!printed(&out).contains(&token), "{}", printed(&out));
+        let kept = fs::read_to_string(&saved).unwrap();
+        assert_eq!(opened(&kept, &log_key).size, 3);
+
+        let out = p.run(&["log", "check", file], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            format!(
+                "http://{address}: the log still holds the 3 lines this checkpoint covers, and \
+                 has none since\n"
+            )
+        );
+
+        // - reads the checkpoint from standard input, which --update can't
+        // replace.
+        let out = p.run_with_stdin(&["log", "check", "-"], &env, &note);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            format!(
+                "http://{address}: the log still holds the 2 lines this checkpoint covers, and \
+                 has 3 now\n"
+            )
+        );
+        let out = p.run_with_stdin(&["log", "check", "--update", "-"], &env, &note);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains("--update"), "{}", stderr(&out));
+    }
+
+    #[test]
+    fn update_starts_a_missing_file_and_check_alone_refuses_one() {
+        let p = Project::new("log-start-server", "");
+        let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
+        let token = token();
+        let env = [("TEST_SIGN_TOKEN", token.as_str())];
+        let p = project("log-start", address, None);
+        sign_fresh(&p, &token);
+        let saved = p.0.join("log.checkpoint");
+        let file = saved.to_str().unwrap();
+
+        let out = p.run(&["log", "check", file], &env);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains(
+                "doesn't exist; to start keeping the log's checkpoint there, add --update"
+            ),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!saved.exists());
+
+        let out = p.run(&["-v", "log", "check", "--update", file], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            format!(
+                "http://{address}: the log's checkpoint (1 line) was saved to {file}; later runs \
+                 check against it\n"
+            )
+        );
+        assert!(!printed(&out).contains(&token), "{}", printed(&out));
+        assert_eq!(
+            opened(&fs::read_to_string(&saved).unwrap(), &log_key).size,
+            1
+        );
+
+        // Unpinned, the check says what it couldn't check.
+        let out = p.run(&["log", "check", file], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            format!(
+                "http://{address}: the log still holds the 1 line this checkpoint covers, and \
+                 has none since\n"
+            )
+        );
+        assert!(
+            stderr(&out).contains(
+                "the checkpoints' signatures weren't checked, since profile \"codesign\" has no \
+                 `log_key`; `endorse log show` prints the line to add"
+            ),
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_that_doesnt_hold_leaves_the_file_alone() {
+        let p = Project::new("log-foreign-server", "");
+        let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
+        let token = token();
+        let env = [("TEST_SIGN_TOKEN", token.as_str())];
+        sign_fresh(&project("log-foreign-signer", address, None), &token);
+        sign_fresh(&project("log-foreign-signer-2", address, None), &token);
+        let saved = p.0.join("foreign.checkpoint");
+        let file = saved.to_str().unwrap();
+
+        // Pinned: another key's checkpoint isn't one of this log's.
+        let pinned = pinned_project("log-foreign-pinned", address, &log_key);
+        let foreign = foreign_checkpoint(1);
+        fs::write(&saved, &foreign).unwrap();
+        let out = pinned.run(&["-v", "log", "check", "--update", file], &env);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("the saved checkpoint isn't one of this log's"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!printed(&out).contains(&token), "{}", printed(&out));
+        assert_eq!(fs::read_to_string(&saved).unwrap(), foreign);
+
+        // Unpinned, it is checked as if it were, and doesn't hold.
+        let unpinned = project("log-foreign-unpinned", address, None);
+        let out = unpinned.run(&["log", "check", "--update", file], &env);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!(
+                "error: http://{address}: the log's first line isn't the one this checkpoint was \
+                 made over\n"
+            )),
+            "{err}"
+        );
+        assert!(err.contains("weren't checked"), "{err}");
+        assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+        assert_eq!(fs::read_to_string(&saved).unwrap(), foreign);
+
+        let more = foreign_checkpoint(50);
+        fs::write(&saved, &more).unwrap();
+        let out = unpinned.run(&["log", "check", "--update", file], &env);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!(
+                "error: http://{address}: the log has 2 lines, fewer than the 50 this checkpoint \
+                 covers, so lines were removed or this checkpoint isn't this log's\n"
+            )),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&saved).unwrap(), more);
+
+        // A file that isn't a checkpoint at all.
+        fs::write(&saved, "not a checkpoint\n").unwrap();
+        let out = unpinned.run(&["log", "check", file], &env);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("isn't a saved checkpoint"),
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    #[test]
+    fn log_commands_need_a_remote_profile() {
+        let p = Project::new("log-not-remote", PFX_PROFILE);
+        for args in [&["log", "show"][..], &["log", "check", "saved.checkpoint"]] {
+            let out = p.run(args, &[]);
+            assert!(!out.status.success());
+            assert!(
+                stderr(&out).contains(
+                    "profile \"release\" signs with the file provider, not through a signing \
+                     server, so it has no audit log to check"
+                ),
+                "{args:?}: {}",
+                stderr(&out)
+            );
+        }
     }
 }

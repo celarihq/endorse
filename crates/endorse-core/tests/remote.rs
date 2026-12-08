@@ -14,7 +14,7 @@ use common::test_key;
 use der::Encode;
 use endorse_core::authenticode::{self, SignOptions, Signature, Subject};
 use endorse_core::backend::RustCrypto;
-use endorse_core::remote::{RemoteKey, RemoteOptions, TokenSource};
+use endorse_core::remote::{Outcome, RemoteKey, RemoteLog, RemoteOptions, TokenSource};
 use endorse_core::tlog::{self, Checkpoint, Signer, Tree, Verifier};
 use endorse_core::web::{Method, Request, Response, Web};
 use endorse_core::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
@@ -871,4 +871,470 @@ fn the_largest_checkpoint_is_kept() {
     };
     sign(&key).unwrap();
     assert_eq!(key.log_checkpoint(), Some(note));
+}
+
+// ---- Asking about the log ----
+
+/// A tree of `lines` lines; with `changed`, that line is another.
+fn log_tree(lines: u64, changed: Option<u64>) -> Tree {
+    let mut tree = Tree::new();
+    for i in 0..lines {
+        let line = if changed == Some(i) {
+            format!("{{\"event\":\"signed\",\"n\":{i},\"changed\":true}}")
+        } else {
+            format!("{{\"event\":\"signed\",\"n\":{i}}}")
+        };
+        tree.push(tlog::leaf_hash(line.as_bytes()));
+    }
+    tree
+}
+
+fn log_signer() -> Signer {
+    Signer::from_seed(ORIGIN, &[5; 32]).unwrap()
+}
+
+/// Another key by the same name.
+fn other_signer() -> Signer {
+    Signer::from_seed(ORIGIN, &[6; 32]).unwrap()
+}
+
+/// The checkpoint of the first `size` lines of `tree`, signed by `signer`.
+fn log_note(signer: &Signer, origin: &str, tree: &Tree, size: u64) -> String {
+    let checkpoint = Checkpoint {
+        origin: origin.into(),
+        size,
+        root: tree.root_at(size).unwrap(),
+    };
+    tlog::sign_note(&checkpoint.to_text(), &[signer]).unwrap()
+}
+
+/// What a log server gets wrong in its answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lie {
+    Nothing,
+    FlippedProof,
+    SizeDiffers,
+    FromDiffers,
+    OtherOrigin,
+    OtherKey,
+}
+
+/// A signing server's audit log, as `GET /v1/log` and
+/// `GET /v1/log/consistency` show it.
+struct LogServer {
+    signer: Signer,
+    /// The log's lines now.
+    tree: Tree,
+    lie: Lie,
+    /// How many requests are refused with 401 before any is answered.
+    refusals: Cell<usize>,
+    /// When given, every question about consistency is refused with it.
+    refuse_with: Option<String>,
+    log: RefCell<Vec<Logged>>,
+    github_tokens: Cell<usize>,
+}
+
+impl LogServer {
+    fn new(tree: Tree) -> Self {
+        Self {
+            signer: log_signer(),
+            tree,
+            lie: Lie::Nothing,
+            refusals: Cell::new(0),
+            refuse_with: None,
+            log: RefCell::new(Vec::new()),
+            github_tokens: Cell::new(0),
+        }
+    }
+
+    fn lying(tree: Tree, lie: Lie) -> Self {
+        Self {
+            lie,
+            ..Self::new(tree)
+        }
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.log
+            .borrow()
+            .iter()
+            .filter_map(|l| l.url.strip_prefix(SERVER).map(str::to_string))
+            .collect()
+    }
+
+    /// The checkpoint of the log now, with the lie told about it.
+    fn note(&self) -> String {
+        let size = self.tree.size();
+        match self.lie {
+            Lie::OtherOrigin => log_note(&self.signer, "other.example", &self.tree, size),
+            Lie::OtherKey => log_note(&other_signer(), ORIGIN, &self.tree, size),
+            _ => log_note(&self.signer, ORIGIN, &self.tree, size),
+        }
+    }
+
+    fn consistency(&self, from: u64) -> Response {
+        if let Some(message) = &self.refuse_with {
+            return json_response(403, &[], json!({ "error": message }));
+        }
+        let size = self.tree.size();
+        let Some(mut proof) = self.tree.consistency_proof(from, size) else {
+            return json_response(
+                409,
+                &[],
+                json!({
+                    "error": format!("the log has {size} lines, fewer than the {from} asked about"),
+                    "size": size,
+                    "checkpoint": self.note(),
+                }),
+            );
+        };
+        if self.lie == Lie::FlippedProof {
+            proof[0][7] ^= 0x10;
+        }
+        let proof: Vec<String> = proof.iter().map(|h| Base64::encode_string(h)).collect();
+        json_response(
+            200,
+            &[],
+            json!({
+                "from": if self.lie == Lie::FromDiffers { from + 1 } else { from },
+                "size": if self.lie == Lie::SizeDiffers { size + 1 } else { size },
+                "proof": proof,
+                "checkpoint": self.note(),
+            }),
+        )
+    }
+}
+
+impl Web for LogServer {
+    fn send(&self, request: &Request) -> Result<Response, String> {
+        self.log.borrow_mut().push(Logged {
+            method: request.method,
+            url: request.url.to_string(),
+            headers: request
+                .headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+            body: request.body.to_vec(),
+        });
+        if request.url.starts_with(GITHUB) {
+            let n = self.github_tokens.get() + 1;
+            self.github_tokens.set(n);
+            return Ok(json_response(
+                200,
+                &[],
+                json!({ "value": format!("github-token-{n}") }),
+            ));
+        }
+        assert_eq!(request.method, Method::Get);
+        if self.refusals.get() > 0 {
+            self.refusals.set(self.refusals.get() - 1);
+            return Ok(json_response(
+                401,
+                &[],
+                json!({ "error": "token refused: expired" }),
+            ));
+        }
+        let path = request
+            .url
+            .strip_prefix(SERVER)
+            .expect("only the server and GitHub are asked");
+        if path == "/v1/log" {
+            return Ok(json_response(
+                200,
+                &[],
+                json!({ "key": self.signer.verifier().to_text(), "checkpoint": self.note() }),
+            ));
+        }
+        let from = path
+            .strip_prefix("/v1/log/consistency?from=")
+            .unwrap_or_else(|| panic!("unexpected GET {path}"));
+        Ok(self.consistency(from.parse().unwrap()))
+    }
+}
+
+fn open_log(
+    server: &LogServer,
+    token: TokenSource,
+    pinned: Option<Verifier>,
+) -> RemoteLog<&LogServer> {
+    let options = RemoteOptions {
+        log_key: pinned,
+        ..options(token)
+    };
+    RemoteLog::open_with(server, &options, sleep, now).unwrap()
+}
+
+/// A checkpoint kept from when the honest log had `size` of its lines.
+fn saved(size: u64) -> String {
+    log_note(&log_signer(), ORIGIN, &log_tree(size, None), size)
+}
+
+fn pinned() -> Option<Verifier> {
+    Some(log_signer().verifier())
+}
+
+#[test]
+fn a_log_that_grew_keeps_what_the_checkpoint_covers() {
+    for key in [pinned(), None] {
+        let checked = key.is_some();
+        for (from, now) in [(5, 8), (1, 8), (0, 8), (8, 8), (0, 0)] {
+            let server = LogServer::new(log_tree(now, None));
+            let check = open_log(&server, fixed(), key.clone())
+                .check(&saved(from))
+                .unwrap();
+            assert_eq!(check.outcome, Outcome::Grown, "{from} to {now}");
+            assert_eq!(check.saved.size, from);
+            assert_eq!(check.current.size, now);
+            assert_eq!(check.current_note, server.note());
+            assert_eq!(check.signatures_checked, checked);
+            assert_eq!(server.paths(), [format!("/v1/log/consistency?from={from}")]);
+            let log = server.log.borrow();
+            assert_eq!(
+                log[0].header("Authorization"),
+                Some(format!("Bearer {FIXED_TOKEN}").as_str())
+            );
+            assert_eq!(log[0].header("CF-Access-Client-Secret"), Some(HEADER_VALUE));
+        }
+    }
+}
+
+#[test]
+fn a_log_with_fewer_lines_lost_some() {
+    for key in [pinned(), None] {
+        let server = LogServer::new(log_tree(3, None));
+        let check = open_log(&server, fixed(), key.clone())
+            .check(&saved(5))
+            .unwrap();
+        assert_eq!(check.outcome, Outcome::Removed);
+        assert_eq!(check.current.size, 3);
+        assert_eq!(check.signatures_checked, key.is_some());
+    }
+}
+
+#[test]
+fn a_log_whose_early_lines_differ_was_changed() {
+    // The server's proof is honest about its own tree, which differs from
+    // the one the checkpoint was made over in its second line.
+    for key in [pinned(), None] {
+        for now in [8, 5] {
+            let server = LogServer::new(log_tree(now, Some(1)));
+            let check = open_log(&server, fixed(), key.clone())
+                .check(&saved(5))
+                .unwrap();
+            assert_eq!(check.outcome, Outcome::Changed, "{now}");
+            assert_eq!(check.current.size, now);
+        }
+    }
+    let server = LogServer::lying(log_tree(8, None), Lie::FlippedProof);
+    let check = open_log(&server, fixed(), pinned())
+        .check(&saved(5))
+        .unwrap();
+    assert_eq!(check.outcome, Outcome::Changed);
+}
+
+#[test]
+fn an_answer_that_doesnt_fit_the_question_is_refused() {
+    let other = other_signer().verifier();
+    for (lie, key, expected) in [
+        (
+            Lie::SizeDiffers,
+            None,
+            "its checkpoint is for 8 lines, but its proof for 9",
+        ),
+        (
+            Lie::FromDiffers,
+            pinned(),
+            "its proof starts from 6 lines, not the saved checkpoint's 5",
+        ),
+        (
+            Lie::OtherOrigin,
+            None,
+            "its checkpoint is for the log \"other.example\", and the saved one for \
+             \"sign.example.test\"",
+        ),
+        (
+            Lie::OtherKey,
+            pinned(),
+            "its checkpoint: the note isn't signed by the key sign.example.test+",
+        ),
+    ] {
+        let server = LogServer::lying(log_tree(8, None), lie);
+        let err = open_log(&server, fixed(), key)
+            .check(&saved(5))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(
+                "the signing server's answer doesn't show what became of the lines the saved \
+                 checkpoint covers: "
+            ),
+            "{lie:?}: {err}"
+        );
+        assert!(err.contains(expected), "{lie:?}: {err}");
+    }
+
+    // Unchecked, another key's checkpoint is taken as the server gives it.
+    let server = LogServer::lying(log_tree(8, None), Lie::OtherKey);
+    let check = open_log(&server, fixed(), None).check(&saved(5)).unwrap();
+    assert_eq!(check.outcome, Outcome::Grown);
+    assert!(!check.signatures_checked);
+
+    // A log of the right size under another key's checkpoint, when that
+    // other key is the one pinned: the saved checkpoint is refused first.
+    let server = LogServer::new(log_tree(8, None));
+    let err = open_log(&server, fixed(), Some(other))
+        .check(&saved(5))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(
+            "the saved checkpoint isn't one of this log's: the note isn't signed by the key"
+        ),
+        "{err}"
+    );
+    assert!(server.paths().is_empty(), "{:?}", server.paths());
+}
+
+#[test]
+fn a_saved_file_must_be_a_checkpoint() {
+    let server = LogServer::new(log_tree(8, None));
+    let not_a_checkpoint = tlog::sign_note("hello\n", &[&log_signer()]).unwrap();
+    for (text, expected) in [
+        ("hello\n", "not a signed note"),
+        ("", "not a signed note"),
+        (not_a_checkpoint.as_str(), "not a checkpoint"),
+    ] {
+        for key in [pinned(), None] {
+            let err = open_log(&server, fixed(), key)
+                .check(text)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("the file to check against isn't a saved checkpoint: "),
+                "{err}"
+            );
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    // A checkpoint of another log, by another key of the same name.
+    let theirs = log_note(&other_signer(), ORIGIN, &log_tree(5, None), 5);
+    let err = open_log(&server, fixed(), pinned())
+        .check(&theirs)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("the saved checkpoint isn't one of this log's: "),
+        "{err}"
+    );
+    // And of a log by another name, signed by this log's key.
+    let renamed = log_note(&log_signer(), "other.example", &log_tree(5, None), 5);
+    let err = open_log(&server, fixed(), pinned())
+        .check(&renamed)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("it is for the log \"other.example\""), "{err}");
+    assert!(server.paths().is_empty(), "{:?}", server.paths());
+}
+
+#[test]
+fn show_gives_the_logs_key_and_checkpoint() {
+    let server = LogServer::new(log_tree(8, None));
+    for key in [pinned(), None] {
+        let state = open_log(&server, fixed(), key.clone()).show().unwrap();
+        assert_eq!(state.key, log_signer().verifier());
+        assert_eq!(state.checkpoint.size, 8);
+        assert_eq!(state.checkpoint.origin, ORIGIN);
+        assert_eq!(state.note, server.note());
+        assert_eq!(state.signature_checked, key.is_some());
+    }
+
+    let other = other_signer().verifier();
+    let err = open_log(&server, fixed(), Some(other.clone()))
+        .show()
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        format!(
+            "the signing server at {SERVER} gives {} as its audit log's key, but the profile's \
+             `log_key` is {}: the server's log isn't the one the profile's `log_key` names",
+            log_signer().verifier().to_text(),
+            other.to_text()
+        )
+    );
+}
+
+#[test]
+fn asking_about_the_log_refreshes_githubs_token_once() {
+    let server = LogServer::new(log_tree(8, None));
+    server.refusals.set(1);
+    let check = open_log(&server, github(), pinned())
+        .check(&saved(5))
+        .unwrap();
+    assert_eq!(check.outcome, Outcome::Grown);
+    assert_eq!(server.github_tokens.get(), 2);
+    let log = server.log.borrow();
+    let asked: Vec<Option<&str>> = log
+        .iter()
+        .filter(|l| l.url.starts_with(SERVER))
+        .map(|l| l.header("Authorization"))
+        .collect();
+    assert_eq!(
+        asked,
+        [Some("Bearer github-token-1"), Some("Bearer github-token-2")]
+    );
+    drop(log);
+
+    let server = LogServer::new(log_tree(8, None));
+    server.refusals.set(2);
+    let err = open_log(&server, github(), None)
+        .show()
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "the signing server: token refused: expired");
+    assert_eq!(server.github_tokens.get(), 2);
+
+    // A fixed token isn't fetched again.
+    let server = LogServer::new(log_tree(8, None));
+    server.refusals.set(1);
+    let err = open_log(&server, fixed(), None)
+        .check(&saved(5))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "the signing server: token refused: expired");
+    assert_eq!(server.paths().len(), 1);
+}
+
+#[test]
+fn no_secret_is_quoted_when_asking_about_the_log() {
+    let mut server = LogServer::new(log_tree(8, None));
+    server.refuse_with = Some(format!("you sent {FIXED_TOKEN} and {HEADER_VALUE}"));
+    let err = open_log(&server, fixed(), None)
+        .check(&saved(5))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "the signing server: you sent [hidden] and [hidden]");
+
+    // A key named after the token, quoted when it isn't the one pinned.
+    let mut server = LogServer::new(log_tree(8, None));
+    server.signer = Signer::from_seed(FIXED_TOKEN, &[7; 32]).unwrap();
+    let err = open_log(&server, fixed(), pinned())
+        .show()
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("[hidden]+"), "{err}");
+    for secret in [FIXED_TOKEN, HEADER_VALUE] {
+        assert!(!err.contains(secret), "{err}");
+    }
+
+    // GitHub's tokens, and the runner's.
+    let mut server = LogServer::new(log_tree(8, None));
+    server.refuse_with = Some("you sent github-token-1 and runner-request-token".into());
+    let err = open_log(&server, github(), None)
+        .check(&saved(5))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, "the signing server: you sent [hidden] and [hidden]");
 }

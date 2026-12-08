@@ -227,6 +227,17 @@ impl Log {
         lock(&self.state).checkpoint.clone()
     }
 
+    /// The log's size, its latest checkpoint and the proof that the tree of
+    /// its first `from` lines is the start of it, read under one lock so
+    /// that the proof leads to the checkpoint's root. No proof when `from`
+    /// is more lines than the log has.
+    pub fn consistency(&self, from: u64) -> (u64, Option<Vec<Hash>>, String) {
+        let state = lock(&self.state);
+        let size = state.tree.size();
+        let proof = state.tree.consistency_proof(from, size);
+        (size, proof, state.checkpoint.clone())
+    }
+
     /// Waits until the anchors have been given the latest checkpoint.
     #[cfg(test)]
     pub fn wait_for_anchors(&self) {

@@ -294,6 +294,18 @@ pub struct Receipt {
     pub checkpoint: String,
 }
 
+/// What the audit log says to someone who holds an older checkpoint of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Consistency {
+    /// The number of lines the log has.
+    pub size: u64,
+    /// The consistency proof from the older size to `size`; `None` when the
+    /// older size is more than the log has.
+    pub proof: Option<Vec<Hash>>,
+    /// The checkpoint for `size` lines, as a signed note.
+    pub checkpoint: String,
+}
+
 /// The signing server.
 pub struct Server {
     settings: Arc<Settings>,
@@ -374,6 +386,17 @@ impl Server {
     /// The audit log's latest checkpoint, as a signed note.
     pub fn log_checkpoint(&self) -> String {
         self.log.checkpoint()
+    }
+
+    /// The proof that the audit log's first `from` lines are the start of
+    /// the log as it is now, with the checkpoint it leads to.
+    pub fn log_consistency(&self, from: u64) -> Consistency {
+        let (size, proof, checkpoint) = self.log.consistency(from);
+        Consistency {
+            size,
+            proof,
+            checkpoint,
+        }
     }
 
     /// Waits until the anchors have been given the latest checkpoint.

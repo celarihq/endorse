@@ -2522,6 +2522,46 @@ fn remote_profiles_resolve() {
 }
 
 #[test]
+fn resolving_only_the_provider_needs_only_its_inputs() {
+    // The description's input has no value: signing would stop on it, but
+    // reaching the server doesn't need it.
+    let text = "[profiles.codesign]\nprovider = \"remote\"\nserver = \"https://sign.example.com\"\n\
+                [profiles.codesign.inputs.product]\nenv = \"PRODUCT\"\n";
+    // A description with a placeholder can only come from the user's file.
+    let cfg = with_user(
+        text,
+        "[profiles.codesign]\ndescription = \"${input.product}\"\n",
+    )
+    .unwrap();
+    let err = resolve_plain(&cfg, "codesign", &[])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("product"), "{err}");
+
+    let fake = Fake::new(&[]);
+    let var = |n: &str| fake.var(n);
+    let overrides = BTreeMap::new();
+    let env = Environment {
+        var: &var,
+        interactive: false,
+        prompter: None,
+        overrides: &overrides,
+    };
+    let provider = cfg
+        .profile(Some("codesign"))
+        .unwrap()
+        .resolve_provider(&env)
+        .unwrap();
+    let Provider::Remote { server, key, .. } = &provider else {
+        panic!("not a remote profile: {provider:?}");
+    };
+    assert_eq!(
+        (server.as_str(), key.as_str()),
+        ("https://sign.example.com", "codesign")
+    );
+}
+
+#[test]
 fn a_remote_servers_url_is_checked() {
     for (server, resolved) in [
         ("https://sign.example.com/", "https://sign.example.com"),

@@ -1755,6 +1755,12 @@ impl<'a> Profile<'a> {
             .unwrap_or_default()
     }
 
+    /// The provider the profile names, such as `file` or `remote`, before
+    /// anything is resolved (checked when loaded).
+    pub fn provider(&self) -> &'a str {
+        &self.model.provider
+    }
+
     /// Whether the profile's key is held by an agent (`session = "agent"`).
     pub fn uses_agent(&self) -> bool {
         session_of(self.model) == "agent"
@@ -1786,6 +1792,24 @@ impl<'a> Profile<'a> {
             self.templated().into_iter().map(|(_, v)| v),
             deferred.into_iter().map(|(_, v)| v),
         )?;
+        let provider = self.provider_from(&values)?;
+        self.finish(provider, &values)
+    }
+
+    /// Resolves only the provider: the settings that say where the key is
+    /// and how to reach it. For commands that sign nothing, such as
+    /// `endorse log`, so an input that only the description or a timestamp
+    /// URL uses isn't asked for.
+    pub fn resolve_provider(&self, env: &Environment<'_>) -> Result<Provider, Error> {
+        let values = Values::new(self, env);
+        values.prefetch(
+            self.key_templated().into_iter().map(|(_, v)| v),
+            std::iter::empty(),
+        )?;
+        self.provider_from(&values)
+    }
+
+    fn provider_from(&self, values: &Values<'_, '_>) -> Result<Provider, Error> {
         let m = self.model;
         let text = |setting: &str, v: &Option<String>| -> Result<Option<String>, Error> {
             v.as_deref()
@@ -1985,7 +2009,7 @@ impl<'a> Profile<'a> {
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),
         };
-        self.finish(provider, &values)
+        Ok(provider)
     }
 
     /// The resolved profile around `provider`: the settings that don't

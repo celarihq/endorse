@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 endorse-config.workspace = true
-endorse-core = { workspace = true, features = ["azure", "certum", "minisign", "msi", "pkcs11", "tlog"] }
+endorse-core = { workspace = true, features = ["azure", "certum", "minisign", "msi", "pkcs11", "remote", "tlog"] }
 endorse-keys.workspace = true
 rpassword = "7.5.5"
 x509-cert = { version = "0.3.1", features = ["pem"] }

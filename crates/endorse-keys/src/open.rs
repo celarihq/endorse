@@ -319,48 +319,59 @@ pub fn open_provider(
             let expires_at = key.expires_at();
             Ok((Box::new(key), Some(expires_at)))
         }
-        Provider::Remote {
-            server,
-            key,
-            token,
-            headers,
-            log_key,
-        } => {
-            let token = match token {
-                Some(token) => TokenSource::Fixed(token.clone()),
-                None => match (
-                    process_var("ACTIONS_ID_TOKEN_REQUEST_URL"),
-                    process_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
-                ) {
-                    (Some(request_url), Some(request_token)) => TokenSource::GitHubActions {
-                        request_url,
-                        request_token: Zeroizing::new(request_token),
-                    },
-                    _ => {
-                        let own = UserConfig::default_path(&process_var)
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "endorse's config.toml".into());
-                        return Err(format!(
-                            "signing through a server needs a token: in a GitHub Actions job \
-                             give it `permissions: id-token: write`; elsewhere put the token \
-                             under [servers.\"{server}\"] in your own file ({own})"
-                        ));
-                    }
-                },
-            };
-            let options = RemoteOptions {
-                server: server.clone(),
-                key: key.clone(),
-                token,
-                headers: headers.clone(),
-                log_key: log_key.clone(),
-            };
+        Provider::Remote { .. } => {
+            let options = remote_options(provider)?;
             // ServiceWeb follows no redirects, so neither the token nor a
             // header goes anywhere but the server.
             let key = RemoteKey::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
             Ok((Box::new(key), None))
         }
     }
+}
+
+/// How to reach a remote profile's signing server: its URL, the key's
+/// name, the profile's headers and `log_key`, and the token from the user's
+/// file or, in a GitHub Actions job, GitHub's.
+pub fn remote_options(provider: &Provider) -> Result<RemoteOptions, String> {
+    let Provider::Remote {
+        server,
+        key,
+        token,
+        headers,
+        log_key,
+    } = provider
+    else {
+        return Err("the profile doesn't sign through a server".into());
+    };
+    let token = match token {
+        Some(token) => TokenSource::Fixed(token.clone()),
+        None => match (
+            process_var("ACTIONS_ID_TOKEN_REQUEST_URL"),
+            process_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+        ) {
+            (Some(request_url), Some(request_token)) => TokenSource::GitHubActions {
+                request_url,
+                request_token: Zeroizing::new(request_token),
+            },
+            _ => {
+                let own = UserConfig::default_path(&process_var)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "endorse's config.toml".into());
+                return Err(format!(
+                    "the signing server needs a token: in a GitHub Actions job give it \
+                     `permissions: id-token: write`; elsewhere put the token under \
+                     [servers.\"{server}\"] in your own file ({own})"
+                ));
+            }
+        },
+    };
+    Ok(RemoteOptions {
+        server: server.clone(),
+        key: key.clone(),
+        token,
+        headers: headers.clone(),
+        log_key: log_key.clone(),
+    })
 }
 
 pub fn unix_now() -> u64 {
