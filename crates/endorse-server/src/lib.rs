@@ -1,6 +1,6 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 //! A server that signs for endorse clients with keys it holds: the core,
-//! without a network listener. A later layer puts HTTP in front of it.
+//! and [`http`], which serves it.
 //!
 //! A caller proves who it is with an OpenID Connect ID token from an
 //! issuer the configuration names (GitHub Actions, say), and the token's
@@ -14,10 +14,13 @@
 //!
 //! Nothing here prints: messages go to the sink the caller gives in
 //! [`Deps`], and no secret (a token, a PIN, a password) reaches one, an
-//! error or the log.
+//! error or the log. A profile's values filled in from the environment are
+//! recorded as they are read, and everything the server says, logs or
+//! answers goes through [`endorse_keys::redact::text`] on its way out.
 
 mod audit;
 mod config;
+pub mod http;
 mod identity;
 mod keys;
 #[cfg(test)]
@@ -36,6 +39,7 @@ use endorse_core::backend::{CryptoBackend, RustCrypto};
 use endorse_core::request::{self, Checked, Request};
 use endorse_core::web::Web;
 use endorse_core::{KeyAlgorithm, KeySource, Scheme};
+use endorse_keys::redact;
 use serde_json::{Map, Value};
 use x509_cert::Certificate;
 
@@ -276,6 +280,15 @@ impl Server {
     }
 
     fn start_with(config_path: &Path, deps: Deps, hooks: Hooks) -> Result<Server, Error> {
+        let notes = deps.notes.clone();
+        let deps = Deps {
+            notes: Arc::new(move |message: &str| notes(&redact::text(message))),
+            ..deps
+        };
+        Self::open(config_path, deps, hooks).map_err(|e| Error(redact::text(&e.0)))
+    }
+
+    fn open(config_path: &Path, deps: Deps, hooks: Hooks) -> Result<Server, Error> {
         let settings = Arc::new(Settings::load(config_path)?);
         let log = Arc::new(Log::open(&settings.log, hooks.fail_log_writes.clone())?);
         let tickets = Arc::new(Tickets::new());
@@ -461,6 +474,11 @@ impl Server {
 
     fn now(&self) -> u64 {
         (self.deps.now)()
+    }
+
+    /// Passes `message` to the caller's sink, which hides filled-in values.
+    pub(crate) fn note(&self, message: &str) {
+        (self.deps.notes)(message);
     }
 
     /// The workloads of `who` and every group they are in.

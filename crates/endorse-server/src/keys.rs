@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use endorse_config::{Environment, Format, process_var};
+use endorse_config::{Environment, Format};
 use endorse_core::{DigestAlgorithm, KeySource, minisign};
-use endorse_keys::{Notes, Opened, open_provider};
+use endorse_keys::{Notes, Opened, open_provider, redact};
 use serde_json::Value;
 use x509_cert::der::Encode;
 
@@ -290,7 +290,8 @@ fn write_ended(
 }
 
 /// Opens the key of profile `context.name`, prompting for nothing and
-/// reading inputs from the process's environment.
+/// reading inputs from the process's environment, each value recorded so
+/// that no message shows it.
 fn open(context: &Context) -> Result<(Opened, Facts), String> {
     let name = context.name.as_str();
     let profile = context
@@ -300,7 +301,7 @@ fn open(context: &Context) -> Result<(Opened, Facts), String> {
         .map_err(|e| e.to_string())?;
     let overrides = BTreeMap::new();
     let env = Environment {
-        var: &process_var,
+        var: &redact::var,
         interactive: false,
         prompter: None,
         overrides: &overrides,

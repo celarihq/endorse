@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use endorse_core::DigestAlgorithm;
 use endorse_core::backend::{CryptoBackend, RustCrypto};
+use endorse_keys::redact;
 use serde_json::{Map, Value};
 
 use crate::Error;
@@ -67,6 +68,11 @@ impl Log {
     /// returning `true`. A line that can't be written is reported through
     /// `notes` and leaves the log broken.
     pub fn write(&self, mut fields: Map<String, Value>, notes: &dyn Fn(&str)) -> bool {
+        // Whatever the line quotes (a key's name, a reason, a claim) may
+        // hold a value the server filled in from its environment.
+        for value in fields.values_mut() {
+            redact_strings(value);
+        }
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let (file, prev) = &mut *guard;
         fields.insert("prev".into(), Value::String(prev.clone()));
@@ -112,6 +118,16 @@ impl Log {
         } else {
             false
         }
+    }
+}
+
+/// Every string in `value`, however deep, through [`redact::text`].
+fn redact_strings(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = redact::text(s),
+        Value::Array(values) => values.iter_mut().for_each(redact_strings),
+        Value::Object(map) => map.values_mut().for_each(redact_strings),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 

@@ -5,6 +5,7 @@ mod auth;
 mod config;
 mod keys;
 mod log;
+mod serving;
 mod signing;
 mod tickets;
 

@@ -1,0 +1,806 @@
+//! The HTTP layer, over real sockets on 127.0.0.1.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+use base64ct::Base64;
+use endorse_core::file_key::FileKey;
+use endorse_core::minisign::{self, PublicKey};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use x509_cert::der::Encode;
+
+use super::*;
+use crate::http::{Listening, Options, scheme_name};
+
+/// Long enough for a request to be signed while the answer waits.
+const LONG: Duration = Duration::from_secs(10);
+/// How long a ticket held at the gate is waited for before the answer.
+const SHORT: Duration = Duration::from_millis(100);
+
+/// The test configuration listening on a port the system picks, trusting
+/// `proxy`, if any, to say where requests come from.
+fn config_with_proxy(proxy: Option<&str>) -> String {
+    let text = config_text().replace("127.0.0.1:8080", "127.0.0.1:0");
+    let trusted = "trusted_proxy = \"10.0.0.1\"\n";
+    assert!(text.contains(trusted));
+    match proxy {
+        Some(proxy) => text.replace(trusted, &format!("trusted_proxy = \"{proxy}\"\n")),
+        None => text.replace(trusted, ""),
+    }
+}
+
+fn config() -> String {
+    config_with_proxy(None)
+}
+
+/// A server served on a runtime in a thread of its own, until dropped.
+struct Running {
+    base: String,
+    address: std::net::SocketAddr,
+    agent: ureq::Agent,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    fn start(setup: &Setup, text: &str, wait: Duration) -> Self {
+        let server = Arc::new(setup.start(text).unwrap());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (bound, addresses) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listening = Listening::bind(server, Options { wait }).await.unwrap();
+                bound.send(listening.addresses()).unwrap();
+                listening
+                    .run_until(async {
+                        let _ = stopped.await;
+                    })
+                    .await;
+            });
+        });
+        let address = addresses.recv().unwrap()[0];
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build();
+        Self {
+            base: format!("http://{address}"),
+            address,
+            agent: ureq::Agent::new_with_config(config),
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    /// Sends a request and reads the answer, which must be uncached JSON.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> Reply {
+        let mut builder = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base));
+        if let Some(token) = token {
+            builder = builder.header("Authorization", format!("Bearer {token}"));
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut response = match body {
+            Some(body) => self.agent.run(builder.body(body).unwrap()),
+            None => self.agent.run(builder.body(()).unwrap()),
+        }
+        .unwrap();
+        let reply = Reply {
+            status: response.status().as_u16(),
+            headers: response.headers().clone(),
+            body: serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap(),
+        };
+        assert_eq!(
+            reply.header("cache-control"),
+            Some("no-store"),
+            "{method} {path}"
+        );
+        assert_eq!(reply.header("content-type"), Some("application/json"));
+        reply
+    }
+
+    fn get(&self, path: &str, token: Option<&str>) -> Reply {
+        self.send("GET", path, token, &[], None)
+    }
+
+    fn post(&self, path: &str, token: &str, headers: &[(&str, &str)], body: &Value) -> Reply {
+        self.send(
+            "POST",
+            path,
+            Some(token),
+            headers,
+            Some(body.to_string().into_bytes()),
+        )
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Reply {
+    status: u16,
+    headers: ureq::http::HeaderMap,
+    body: Value,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    fn error(&self) -> &str {
+        self.body["error"].as_str().unwrap_or_default()
+    }
+
+    /// The answer's status and error, for messages when a check fails.
+    fn said(&self) -> String {
+        format!("{} {}", self.status, self.body)
+    }
+}
+
+fn b64(bytes: &[u8]) -> String {
+    Base64::encode_string(bytes)
+}
+
+fn unb64(value: &Value) -> Vec<u8> {
+    Base64::decode_vec(value.as_str().unwrap()).unwrap()
+}
+
+/// A Minisign hash item: quick to sign, and any 64 bytes will do.
+fn hash_item(byte: u8) -> Value {
+    json!({"scheme": "ed25519", "format": "minisign-hash", "hash": b64(&[byte; 64])})
+}
+
+/// A request's item as the wire carries it.
+fn item_json(scheme: Scheme, request: &Request<'_>) -> Value {
+    let scheme = scheme_name(scheme).unwrap();
+    match *request {
+        Request::Authenticode {
+            content,
+            attributes,
+        } => json!({
+            "scheme": scheme,
+            "format": "authenticode",
+            "content": b64(content),
+            "attributes": b64(attributes),
+            "file": "app.exe",
+        }),
+        Request::MinisignHash { hash } => json!({
+            "scheme": scheme,
+            "format": "minisign-hash",
+            "hash": b64(hash),
+        }),
+        Request::MinisignGlobal {
+            hash,
+            signature,
+            trusted_comment,
+        } => json!({
+            "scheme": scheme,
+            "format": "minisign-global",
+            "hash": b64(hash),
+            "signature": b64(signature),
+            "trusted_comment": trusted_comment,
+            "file": "minisign-message.txt",
+        }),
+    }
+}
+
+/// A key on the far side of the HTTP API, as a client sees it.
+struct ViaHttp<'a> {
+    running: &'a Running,
+    token: String,
+    key: String,
+    algorithm: KeyAlgorithm,
+    public: Vec<u8>,
+    chain: Vec<Certificate>,
+    /// Every item sent.
+    sent: Mutex<Vec<Value>>,
+}
+
+impl<'a> ViaHttp<'a> {
+    fn new(running: &'a Running, key: &str) -> Self {
+        let token = rs256();
+        let reply = running.get("/v1/keys", Some(&token));
+        assert_eq!(reply.status, 200, "{}", reply.said());
+        let info = reply.body["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["name"] == key)
+            .unwrap_or_else(|| panic!("no key {key}"))
+            .clone();
+        let algorithm = match info["algorithm"].as_str().unwrap() {
+            "rsa" => KeyAlgorithm::Rsa,
+            "ec-p256" => KeyAlgorithm::EcP256,
+            "ec-p384" => KeyAlgorithm::EcP384,
+            "ed25519" => KeyAlgorithm::Ed25519,
+            other => panic!("algorithm {other}"),
+        };
+        Self {
+            running,
+            token,
+            key: key.to_string(),
+            algorithm,
+            public: unb64(&info["public_key"]),
+            chain: info["certificates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|der| Certificate::from_der(&unb64(der)).unwrap())
+                .collect(),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl KeySource for ViaHttp<'_> {
+    fn public_key(&self) -> &[u8] {
+        &self.public
+    }
+    fn key_algorithm(&self) -> KeyAlgorithm {
+        self.algorithm
+    }
+    fn certificates(&self) -> &[Certificate] {
+        &self.chain
+    }
+    fn sign(&self, _: Scheme, _: &[u8]) -> Result<Vec<u8>, CoreError> {
+        panic!("only requests are sent")
+    }
+    fn sign_request(&self, scheme: Scheme, request: &Request<'_>) -> Result<Vec<u8>, CoreError> {
+        let item = item_json(scheme, request);
+        self.sent.lock().unwrap().push(item.clone());
+        let path = format!("/v1/keys/{}/signatures", self.key);
+        let reply = self
+            .running
+            .post(&path, &self.token, &[], &json!({ "items": [item] }));
+        if reply.status != 200 {
+            return Err(CoreError::Provider(reply.said()));
+        }
+        assert_eq!(reply.body["finished"], true);
+        match reply.body["items"].as_array().unwrap().as_slice() {
+            [item] if item["state"] == "done" => Ok(unb64(&item["signature"])),
+            other => Err(CoreError::Provider(format!("{other:?}"))),
+        }
+    }
+}
+
+/// An ID token for `sub`, otherwise the fixture tokens' claims, signed
+/// with the fixture issuer's RSA key.
+fn token_for(sub: &str) -> String {
+    let key = FileKey::from_pem(
+        &std::fs::read_to_string(fixture("oidc-rsa.key")).unwrap(),
+        "",
+    )
+    .unwrap();
+    let part = |bytes: &[u8]| Base64UrlUnpadded::encode_string(bytes);
+    let header = part(br#"{"alg":"RS256","kid":"oidc-rsa","typ":"JWT"}"#);
+    let claims = json!({
+        "iss": ISSUER,
+        "aud": "https://sign.example.com",
+        "sub": sub,
+        "repository_id": "812345678",
+        "repository_owner_id": "1234567",
+        "ref": "refs/tags/v1.0.0",
+        "environment": "release",
+        "iat": 1_700_000_000,
+        "nbf": 1_700_000_000,
+        "exp": 4_102_444_800u64,
+    });
+    let input = format!("{header}.{}", part(claims.to_string().as_bytes()));
+    let signature = key
+        .sign(
+            Scheme::RsaPkcs1v15(endorse_core::DigestAlgorithm::Sha256),
+            input.as_bytes(),
+        )
+        .unwrap();
+    format!("{input}.{}", part(&signature))
+}
+
+#[test]
+fn health_needs_no_token_and_the_rest_do() {
+    let setup = Setup::new("http-health");
+    let running = Running::start(&setup, &config(), LONG);
+    let health = running.get("/v1/health", None);
+    assert_eq!(health.status, 200);
+    assert_eq!(health.body, json!({"ok": true}));
+
+    let token = rs256();
+    let refused = with_kid(&token, "rotated");
+    for (headers, expected) in [
+        (
+            vec![],
+            "this needs a bearer token in the Authorization header",
+        ),
+        (
+            vec![("Authorization", "Basic dXNlcjpwYXNz")],
+            "the Authorization header must be \"Bearer\", a space and the token",
+        ),
+        (
+            vec![("Authorization", "Bearer")],
+            "the Authorization header must be \"Bearer\", a space and the token",
+        ),
+        (vec![("Authorization", &*format!("Bearer {refused}"))], ""),
+    ] {
+        let reply = running.send("GET", "/v1/keys", None, &headers, None);
+        assert_eq!(reply.status, 401, "{}", reply.said());
+        assert_eq!(reply.header("www-authenticate"), Some("Bearer"));
+        assert!(reply.error().contains(expected), "{}", reply.said());
+        // A token is never quoted back.
+        assert!(!reply.body.to_string().contains(&refused[..20]));
+    }
+}
+
+#[test]
+fn keys_are_listed_as_the_fixtures_hold_them() {
+    let setup = Setup::new("http-keys");
+    let running = Running::start(&setup, &config(), LONG);
+    let reply = running.get("/v1/keys", Some(&rs256()));
+    assert_eq!(reply.status, 200, "{}", reply.said());
+    let keys = reply.body["keys"].as_array().unwrap();
+    let by_name = |name: &str| keys.iter().find(|k| k["name"] == name).unwrap();
+    let summary: Vec<(&str, &str, &str)> = keys
+        .iter()
+        .map(|k| {
+            (
+                k["name"].as_str().unwrap(),
+                k["format"].as_str().unwrap(),
+                k["algorithm"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("ec", "authenticode", "ec-p256"),
+            ("mini", "minisign", "ed25519"),
+            ("rsa", "authenticode", "rsa"),
+        ]
+    );
+
+    let read = |name: &str| std::fs::read_to_string(fixture(name)).unwrap();
+    for (name, key) in [
+        (
+            "rsa",
+            FileKey::from_pem_with_password(
+                &read("leaf-aes.key"),
+                &read("chain.pem"),
+                Some(KEY_PASSWORD),
+            )
+            .unwrap(),
+        ),
+        (
+            "ec",
+            FileKey::from_pem(&read("ec256.key"), &read("ec256.pem")).unwrap(),
+        ),
+    ] {
+        let listed = by_name(name);
+        assert_eq!(unb64(&listed["public_key"]), key.public_key(), "{name}");
+        let certificates: Vec<Vec<u8>> = listed["certificates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(unb64)
+            .collect();
+        let expected: Vec<Vec<u8>> = key
+            .certificates()
+            .iter()
+            .map(|c| c.to_der().unwrap())
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(certificates, expected, "{name}");
+    }
+    let mini = by_name("mini");
+    assert_eq!(mini["certificates"], json!([]));
+    assert!(!unb64(&mini["public_key"]).is_empty());
+}
+
+#[test]
+fn signing_over_http_end_to_end() {
+    let setup = Setup::new("http-sign");
+    let running = Running::start(&setup, &config(), LONG);
+
+    // authenticode::sign checks each signature against the certificate.
+    let rsa = ViaHttp::new(&running, "rsa");
+    assert_eq!(rsa.key_algorithm(), KeyAlgorithm::Rsa);
+    sign_authenticode(&rsa, Some("My App")).unwrap();
+    let ec = ViaHttp::new(&running, "ec");
+    assert_eq!(ec.key_algorithm(), KeyAlgorithm::EcP256);
+    sign_authenticode(&ec, None).unwrap();
+
+    // And stage_file each Minisign signature against the public key.
+    let mini = ViaHttp::new(&running, "mini");
+    let public =
+        PublicKey::from_text(&std::fs::read_to_string(fixture("minisign-nopw.pub")).unwrap())
+            .unwrap();
+    let message = fixture("minisign-message.txt");
+    let output = setup.dir.0.join("minisign-message.txt.minisig");
+    let staged = minisign::stage_file(
+        &message,
+        &message,
+        &output,
+        &mini,
+        &public,
+        &minisign::SignOptions {
+            trusted_comment: Some("timestamp:1700000000\tfile:minisign-message.txt".into()),
+            untrusted_comment: None,
+        },
+    )
+    .unwrap();
+    drop(staged);
+    let formats: Vec<Value> = mini
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|item| item["format"].clone())
+        .collect();
+    assert_eq!(formats, [json!("minisign-hash"), json!("minisign-global")]);
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn tickets_over_http() {
+    let setup = Setup::new("http-tickets");
+    let running = Running::start(&setup, &config(), SHORT);
+    let token = rs256();
+    let sign = "/v1/keys/mini/signatures";
+
+    // Held at the gate: 202, and when to check back.
+    setup.watch.gate.close();
+    let reply = running.post(sign, &token, &[], &json!({ "items": [hash_item(1)] }));
+    assert_eq!(reply.status, 202, "{}", reply.said());
+    let check_back = reply.body["check_back"].as_u64().unwrap();
+    assert_eq!(reply.header("retry-after"), Some(&*check_back.to_string()));
+    assert_eq!(reply.body["finished"], false);
+    assert_eq!(reply.body["items"], json!([{"state": "waiting"}]));
+    let id = reply.body["ticket"].as_str().unwrap().to_string();
+    let path = format!("/v1/tickets/{id}");
+
+    let reply = running.get(&path, Some(&token));
+    assert_eq!(reply.status, 202, "{}", reply.said());
+    assert!(reply.header("retry-after").is_some());
+    setup.watch.gate.open();
+    let reply = running.get(&path, Some(&token));
+    assert_eq!(reply.status, 200, "{}", reply.said());
+    assert_eq!(reply.body["finished"], true);
+    assert!(reply.body.get("check_back").is_none());
+    assert!(reply.header("retry-after").is_none());
+    assert_eq!(reply.body["items"][0]["state"], "done");
+    assert_eq!(unb64(&reply.body["items"][0]["signature"]).len(), 64);
+
+    // Withdrawn while the first of three is being signed.
+    setup.watch.gate.close();
+    let items = json!({ "items": [hash_item(2), hash_item(3), hash_item(4)] });
+    let reply = running.post(sign, &token, &[], &items);
+    assert_eq!(reply.status, 202, "{}", reply.said());
+    let path = format!("/v1/tickets/{}", reply.body["ticket"].as_str().unwrap());
+    setup.watch.gate.wait_for_one_held();
+    let reply = running.send("DELETE", &path, Some(&token), &[], None);
+    assert_eq!(reply.status, 202, "{}", reply.said());
+    let withdrawn = json!({"state": "failed", "message": "withdrawn"});
+    assert_eq!(
+        reply.body["items"],
+        json!([{"state": "waiting"}, withdrawn, withdrawn])
+    );
+
+    // Someone else, with a token of their own, sees no such ticket. Both
+    // fixture tokens have the same `sub`, so this one is made here, signed
+    // with the fixture issuer's key.
+    let stranger = token_for("repo:example/other:ref:refs/tags/v1.0.0");
+    for method in ["GET", "DELETE"] {
+        let reply = running.send(method, &path, Some(&stranger), &[], None);
+        assert_eq!(reply.status, 404, "{method}: {}", reply.said());
+        assert_eq!(reply.error(), "there's no such ticket");
+    }
+
+    setup.watch.gate.open();
+    let reply = running.get(&path, Some(&token));
+    assert_eq!(reply.status, 200, "{}", reply.said());
+    assert_eq!(reply.body["items"][0]["state"], "done");
+    assert_eq!(reply.body["items"][1], withdrawn);
+}
+
+#[test]
+fn idempotency_keys() {
+    let setup = Setup::new("http-idempotency");
+    let running = Running::start(&setup, &config(), LONG);
+    let token = rs256();
+    let sign = "/v1/keys/mini/signatures";
+    let one = json!({ "items": [hash_item(1)] });
+    let key = [("Idempotency-Key", "build-17")];
+    let first = running.post(sign, &token, &key, &one);
+    assert_eq!(first.status, 200, "{}", first.said());
+    let again = running.post(sign, &token, &key, &one);
+    assert_eq!(again.status, 200, "{}", again.said());
+    assert_eq!(first.body["ticket"], again.body["ticket"]);
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 1);
+
+    let other = json!({ "items": [hash_item(2)] });
+    let reply = running.post(sign, &token, &key, &other);
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        "this idempotency key was already used for a different request"
+    );
+
+    let long = "k".repeat(129);
+    for bad in ["build\t17", "", &long] {
+        let reply = running.post(sign, &token, &[("Idempotency-Key", bad)], &one);
+        assert_eq!(reply.status, 400, "{bad:?}: {}", reply.said());
+        assert!(
+            reply.error().contains("Idempotency-Key"),
+            "{}",
+            reply.said()
+        );
+    }
+    let longest = "k".repeat(128);
+    let reply = running.post(sign, &token, &[("Idempotency-Key", &longest)], &one);
+    assert_eq!(reply.status, 200, "{}", reply.said());
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn bad_requests_and_other_errors() {
+    let setup = Setup::new("http-errors");
+    let running = Running::start(&setup, &config(), LONG);
+    let token = rs256();
+
+    // An issuer whose keys can't be fetched: try again later.
+    setup.web.failing.store(true, Ordering::SeqCst);
+    let reply = running.get("/v1/keys", Some(&token));
+    assert_eq!(reply.status, 503, "{}", reply.said());
+    assert_eq!(reply.header("retry-after"), Some("5"));
+    assert!(
+        reply.error().contains("can't get the keys of the issuer"),
+        "{}",
+        reply.said()
+    );
+    setup.web.failing.store(false, Ordering::SeqCst);
+
+    let sign = "/v1/keys/mini/signatures";
+    let post_raw = |body: &[u8]| running.send("POST", sign, Some(&token), &[], Some(body.to_vec()));
+    let reply = post_raw(b"not json");
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    assert!(
+        reply
+            .error()
+            .starts_with("the body isn't a signing request's JSON")
+    );
+
+    let bad = |body: Value, expected: &str| {
+        let reply = running.post(sign, &token, &[], &body);
+        assert_eq!(reply.status, 400, "{}", reply.said());
+        assert!(
+            reply.error().contains(expected),
+            "expected {expected:?}: {}",
+            reply.said()
+        );
+    };
+    bad(
+        json!({ "items": [hash_item(1)], "priority": 1 }),
+        "unknown field `priority`",
+    );
+    let mut item = hash_item(1);
+    item["colour"] = json!("red");
+    bad(json!({ "items": [item] }), "unknown field `colour`");
+    bad(
+        json!({ "items": [hash_item(1), {"scheme": "ed25519", "format": "minisign-hash", "hash": "not base64!"}] }),
+        "item 2: `hash` isn't standard base64 with padding",
+    );
+    bad(
+        json!({ "items": [{"scheme": "ed25519", "format": "minisign-hash", "hash": b64(&[1; 32])}] }),
+        "item 1: `hash` is 32 bytes, not 64",
+    );
+    bad(
+        json!({ "items": [{"scheme": "rsa-pss-sha256", "format": "minisign-hash", "hash": b64(&[1; 64])}] }),
+        "item 1: the scheme \"rsa-pss-sha256\" isn't one of rsa-pkcs1-sha256,",
+    );
+    bad(
+        json!({ "items": [{"scheme": "ed25519", "format": "zip", "hash": b64(&[1; 64])}] }),
+        "item 1: the format \"zip\" isn't",
+    );
+    bad(
+        json!({ "items": [{"scheme": "ed25519", "format": "minisign-hash"}] }),
+        "item 1: a minisign-hash item needs `hash`",
+    );
+    bad(
+        json!({ "items": [{"scheme": "ed25519", "format": "minisign-hash", "hash": b64(&[1; 64]), "content": ""}] }),
+        "item 1: a minisign-hash item has no `content`",
+    );
+    // The core's own checks: no items, and a request that was tampered with.
+    bad(
+        json!({ "items": [] }),
+        "a request holds from 1 to 64 items, not 0",
+    );
+    let rsa = ViaHttp::new(&running, "rsa");
+    sign_authenticode(&rsa, Some("My App")).unwrap();
+    let mut tampered = rsa.sent.lock().unwrap().pop().unwrap();
+    let mut attributes = unb64(&tampered["attributes"]);
+    *attributes.last_mut().unwrap() ^= 1;
+    tampered["attributes"] = json!(b64(&attributes));
+    let reply = running.post(
+        "/v1/keys/rsa/signatures",
+        &token,
+        &[],
+        &json!({ "items": [tampered] }),
+    );
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    assert!(reply.error().starts_with("item 1: "), "{}", reply.said());
+
+    // No grant for the key.
+    let reply = running.post(
+        "/v1/keys/nothing/signatures",
+        &token,
+        &[],
+        &json!({ "items": [hash_item(1)] }),
+    );
+    assert_eq!(reply.status, 403, "{}", reply.said());
+    assert_eq!(reply.error(), "you may not sign with the key \"nothing\"");
+
+    // Paths and methods.
+    for path in [
+        "/",
+        "/v1",
+        "/v1/nothing",
+        "/v1/keys/",
+        "/v1/keys/mini",
+        "/v2/keys",
+    ] {
+        let reply = running.get(path, Some(&token));
+        assert_eq!(reply.status, 404, "{path}: {}", reply.said());
+    }
+    for (method, path, allow) in [
+        ("PUT", "/v1/keys", "GET"),
+        ("POST", "/v1/health", "GET"),
+        ("GET", sign, "POST"),
+        ("POST", "/v1/tickets/00", "GET, DELETE"),
+    ] {
+        let reply = running.send(method, path, Some(&token), &[], None);
+        assert_eq!(reply.status, 405, "{method} {path}: {}", reply.said());
+        assert_eq!(reply.header("allow"), Some(allow));
+    }
+
+    // A body over 1 MiB is refused before it is read: only the headers are
+    // sent here.
+    let mut stream = TcpStream::connect(running.address).unwrap();
+    write!(
+        stream,
+        "POST {sign} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        running.address,
+        2 * 1024 * 1024
+    )
+    .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+    assert!(answer.contains("cache-control: no-store"), "{answer}");
+    assert!(
+        answer.contains(r#"{"error":"the request's body is over 1048576 bytes"}"#),
+        "{answer}"
+    );
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn forwarded_for_is_taken_only_from_the_trusted_proxy() {
+    for (name, proxy, expected) in [
+        ("http-proxy-trusted", Some("127.0.0.1"), Some("203.0.113.9")),
+        ("http-proxy-other", Some("10.0.0.1"), None),
+        ("http-proxy-none", None, None),
+    ] {
+        let setup = Setup::new(name);
+        let running = Running::start(&setup, &config_with_proxy(proxy), LONG);
+        let reply = running.post(
+            "/v1/keys/mini/signatures",
+            &rs256(),
+            &[("X-Forwarded-For", "203.0.113.9, 10.9.8.7")],
+            &json!({ "items": [hash_item(1)] }),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.said());
+        drop(running);
+        let lines = setup.log_lines();
+        let signed = lines.last().unwrap();
+        assert_eq!(signed["event"], "signed");
+        let peer = &signed["peer"];
+        assert!(
+            peer["address"].as_str().unwrap().starts_with("127.0.0.1:"),
+            "{peer}"
+        );
+        assert_eq!(
+            peer.get("forwarded_for_by_proxy").and_then(Value::as_str),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn values_filled_in_are_hidden_everywhere() {
+    const SECRET: &str = "s3cr3t-value-123";
+    const LABEL: &str = "${env.TEST_SECRET}";
+    endorse_keys::redact::note(LABEL, SECRET);
+    let text = format!(
+        "{}\n[workloads.other-ci]\nissuer = \"test\"\nclaims = {{ environment = \"other\" }}\n\
+         [profiles.{SECRET}]\nprovider = \"file\"\nformat = \"minisign\"\n\
+         key = '{FIXTURES}/minisign-nopw.key'\n\
+         [[allow]]\nwho = [\"other-ci\"]\nkeys = [\"{SECRET}\"]\n",
+        config()
+    );
+    let setup = Setup::new("http-redact");
+    let running = Running::start(&setup, &text, LONG);
+    let reply = running.post(
+        &format!("/v1/keys/{SECRET}/signatures"),
+        &rs256(),
+        &[],
+        &json!({ "items": [hash_item(1)] }),
+    );
+    assert_eq!(reply.status, 403, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        format!("you may not sign with the key \"{LABEL}\"")
+    );
+    drop(running);
+
+    let notes = setup.notes.lock().unwrap().join("\n");
+    assert!(
+        notes.contains(&format!("opened the key of profile \"{LABEL}\"")),
+        "{notes}"
+    );
+    let log = setup.log_text();
+    let refused = setup.log_lines().pop().unwrap();
+    assert_eq!(refused["event"], "refused");
+    assert_eq!(refused["key"], LABEL);
+    assert_eq!(verify(&setup.log_path()), Ok(1));
+    for (what, text) in [
+        ("the answer", reply.body.to_string()),
+        ("the notes", notes),
+        ("the log", log),
+    ] {
+        assert!(!text.contains(SECRET), "{what}: {text}");
+    }
+}
+
+#[test]
+fn listening_is_noted() {
+    let setup = Setup::new("http-notes");
+    let running = Running::start(&setup, &config(), LONG);
+    let notes = setup.notes.lock().unwrap().clone();
+    let expected = format!("serving plain HTTP on {}", running.address);
+    assert!(notes.contains(&expected), "{notes:?}");
+    assert!(
+        !notes.iter().any(|n| n.starts_with("warning:")),
+        "{notes:?}"
+    );
+}

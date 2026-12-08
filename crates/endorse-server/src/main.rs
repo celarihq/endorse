@@ -1,0 +1,89 @@
+//! `endorse-server`: serves the signing server, or checks its audit log.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use endorse_keys::http::ServiceWeb;
+use endorse_keys::{redact, unix_now};
+use endorse_server::http::{self, Options};
+use endorse_server::{Deps, Server, verify};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// The server's configuration.
+    #[arg(long, value_name = "FILE", default_value = "endorse-server.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Checks that the audit log's lines are chained, none changed or taken
+    /// out.
+    CheckLog {
+        /// The audit log.
+        path: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::CheckLog { path }) => check_log(&path),
+        None => run(&cli.config),
+    }
+}
+
+fn check_log(path: &std::path::Path) -> ExitCode {
+    match verify(path) {
+        Ok(lines) => {
+            println!("{}: {lines} lines, chained", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{}", redact::text(&format!("error: {e}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(config: &std::path::Path) -> ExitCode {
+    let deps = Deps {
+        web: Arc::new(ServiceWeb::new()),
+        now: Arc::new(unix_now),
+        notes: Arc::new(|message| eprintln!("{}", redact::text(message))),
+    };
+    // The keys are opened before any other thread starts: opening a
+    // PKCS#11 key sets environment variables.
+    let server = match Server::start(config, deps) {
+        Ok(server) => Arc::new(server),
+        Err(e) => {
+            eprintln!("{}", redact::text(&format!("error: {e}")));
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("error: starting the server's threads: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // There is no signal handling: the process stops when it is ended. That
+    // loses nothing the log should hold, since every log line is on disk
+    // before the signature it records is released.
+    match runtime.block_on(http::serve(server, Options::default())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{}", redact::text(&format!("error: {e}")));
+            ExitCode::FAILURE
+        }
+    }
+}

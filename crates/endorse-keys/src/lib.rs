@@ -8,6 +8,7 @@
 pub mod azure_cli;
 pub mod http;
 mod open;
+pub mod redact;
 pub mod session_cache;
 
 pub use open::{
