@@ -529,7 +529,14 @@ fn tickets_over_http() {
     }
 
     setup.watch.gate.open();
-    let reply = running.get(&path, Some(&token));
+    // Asked again while the signature is still being made, as above.
+    let mut reply = running.get(&path, Some(&token));
+    for _ in 0..100 {
+        if reply.status != 202 {
+            break;
+        }
+        reply = running.get(&path, Some(&token));
+    }
     assert_eq!(reply.status, 200, "{}", reply.said());
     assert_eq!(reply.body["items"][0]["state"], "done");
     assert_eq!(reply.body["items"][1], withdrawn);

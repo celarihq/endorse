@@ -75,6 +75,12 @@ fn token_from(program: &str, tenant: Option<&str>) -> Result<(Zeroizing<String>,
 mod tests {
     use super::*;
 
+    /// Held by each test from writing its stand-in to running it. On Linux
+    /// a process being started by one thread briefly holds every file the
+    /// program has open, so a stand-in another test is still writing can't
+    /// be run then ("Text file busy").
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A stand-in for `az` that prints `stdout`, or fails with `stderr`.
     fn fake_az(dir: &std::path::Path, stdout: &str, stderr: Option<&str>) -> String {
         std::fs::create_dir_all(dir).unwrap();
@@ -112,6 +118,7 @@ mod tests {
 
     #[test]
     fn reads_the_token_az_prints() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("ok");
         let az = fake_az(
             &dir,
@@ -125,6 +132,7 @@ mod tests {
 
     #[test]
     fn explains_why_az_failed() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("fail");
         let az = fake_az(
             &dir,

@@ -671,12 +671,20 @@ mod tests {
         assert_eq!(key.public_key(), b"public");
         assert_eq!(key.log_checkpoint().as_deref(), Some("checkpoint"));
         let request = endorse_core::request::Request::MinisignHash { hash: &[0; 64] };
+        // One call for each thread, and an even number of them. The barrier
+        // holds a call until another arrives, so a thread that made two
+        // could be left waiting for its own second call when the others
+        // had finished first.
         std::thread::scope(|s| {
-            for _ in 0..8 {
-                s.spawn(|| {
-                    key.sign_request(endorse_core::Scheme::Ed25519, &request)
-                        .unwrap();
-                    key.sign(endorse_core::Scheme::Ed25519, b"m").unwrap();
+            for i in 0..8 {
+                let (key, request) = (&key, &request);
+                s.spawn(move || {
+                    if i % 2 == 0 {
+                        key.sign_request(endorse_core::Scheme::Ed25519, request)
+                            .unwrap();
+                    } else {
+                        key.sign(endorse_core::Scheme::Ed25519, b"m").unwrap();
+                    }
                 });
             }
         });
