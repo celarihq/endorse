@@ -61,6 +61,11 @@ jobs:
           test -s shipped/LICENSE
           test -s shipped/THIRD-PARTY-NOTICES.txt
           wc -l shipped/LICENSE shipped/THIRD-PARTY-NOTICES.txt
+          # Which licences the notices hold, and for how many crates, so a
+          # run's log shows what the image was built with.
+          echo "licences in the notices:"
+          awk 'before ~ /^=+$/ { print } { before = $0 }' shipped/THIRD-PARTY-NOTICES.txt | sort | uniq -c
+          echo "crates named: $(grep -c -E '^  [A-Za-z0-9_-]+ [0-9]' shipped/THIRD-PARTY-NOTICES.txt)"
           docker image inspect --format 'size: {{.Size}} bytes' "$image:$version"
 
       - name: Publish
