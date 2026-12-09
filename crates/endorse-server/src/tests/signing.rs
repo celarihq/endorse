@@ -4,7 +4,11 @@ use endorse_core::minisign::{self, PublicKey};
 
 use super::*;
 
-const WAIT: Duration = Duration::from_secs(10);
+/// How long a test waits for its ticket. The wait ends as soon as the ticket
+/// does, so the length only matters on a slow machine: 64 signatures through
+/// a key that signs one at a time are 64 synced log lines and checkpoints,
+/// which took a GitHub Windows runner more than 10 seconds.
+const WAIT: Duration = Duration::from_secs(60);
 
 fn submit(
     server: &Server,
