@@ -596,3 +596,11 @@ ENDORSE_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so mise run check
 6. ~~MSI~~, checked against signtool.
 7. ~~Azure Artifact Signing: client secret, Azure CLI and GitHub Actions OIDC logins~~, tested against a fake service and (Azure CLI) live.
 8. CNG and other cloud services as needed.
+
+## Licence
+
+Copyright (C) 2026 Sean Latimer
+
+endorse is free software under the GNU Affero General Public License, version 3 only (`AGPL-3.0-only`). The text is in [LICENSE](LICENSE). Later versions of the licence don't apply, and there is no warranty.
+
+The licence covers endorse, not the files it signs. [CONTRIBUTING.md](CONTRIBUTING.md) says how to report a bug or offer a change, and [SECURITY.md](SECURITY.md) how to report a security problem.

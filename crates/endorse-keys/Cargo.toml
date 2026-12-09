@@ -4,6 +4,8 @@ description = "Opens a profile's signing key for endorse's programs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

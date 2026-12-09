@@ -6,6 +6,8 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "AGPL-3.0-only"
+repository = "https://github.com/CelariHQ/endorse"
 publish = false
 
 [workspace.dependencies]
