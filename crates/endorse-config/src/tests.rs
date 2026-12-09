@@ -2987,6 +2987,148 @@ fn a_remote_profiles_log_key_is_checked_as_the_file_is_read() {
     );
 }
 
+/// `[servers."URL"]` for the server [`REMOTE`] names, pinning `keys` (TOML).
+fn server_pin(url: &str, keys: &str) -> String {
+    format!("[servers.\"{url}\"]\nlog_key = {keys}\n")
+}
+
+/// The keys profile `name` of `project` pins, as texts, with `user_text`
+/// as the user's own file.
+fn pinned_with(project: &str, user_text: &str, name: &str) -> Result<Vec<String>, String> {
+    let cfg = with_user(project, user_text).map_err(|e| e.to_string())?;
+    let r = resolve_plain(&cfg, name, &[]).map_err(|e| e.to_string())?;
+    let Provider::Remote { log_keys, .. } = &r.provider else {
+        panic!("{:?}", r.provider);
+    };
+    Ok(log_keys.iter().map(|k| k.to_text()).collect())
+}
+
+#[test]
+fn a_log_key_pinned_for_a_server_holds_for_every_profile_that_signs_through_it() {
+    let ml = ml_dsa_log_key(1);
+    let url = "https://sign.example.com";
+    let one = format!("\"{LOG_KEY}\"");
+
+    // A profile with no `log_key` of its own.
+    assert_eq!(
+        pinned_with(REMOTE, &server_pin(url, &one), "codesign").unwrap(),
+        [LOG_KEY]
+    );
+    // The table's name may end with a slash, and the key be a list.
+    assert_eq!(
+        pinned_with(
+            REMOTE,
+            &server_pin(&format!("{url}/"), &format!("[\"{ml}\", \"{LOG_KEY}\"]")),
+            "codesign"
+        )
+        .unwrap(),
+        [ml.as_str(), LOG_KEY]
+    );
+
+    // Both pins together: the profile's own, then the server's; a key
+    // pinned in both is held once.
+    let own = format!("{REMOTE}log_key = \"{LOG_KEY}\"\n");
+    assert_eq!(
+        pinned_with(&own, &server_pin(url, &format!("\"{ml}\"")), "codesign").unwrap(),
+        [LOG_KEY, ml.as_str()]
+    );
+    assert_eq!(
+        pinned_with(
+            &own,
+            &server_pin(url, &format!("[\"{ml}\", \"{LOG_KEY}\"]")),
+            "codesign"
+        )
+        .unwrap(),
+        [LOG_KEY, ml.as_str()]
+    );
+
+    // A project that renames its profile keeps the pin, while a user's
+    // profile pin by the old name no longer applies.
+    let renamed = REMOTE.replace("[profiles.codesign]", "[profiles.release]");
+    assert_eq!(
+        pinned_with(&renamed, &server_pin(url, &one), "release").unwrap(),
+        [LOG_KEY]
+    );
+    let by_profile = format!("[profiles.codesign]\nlog_key = {one}\n");
+    assert_eq!(
+        pinned_with(&renamed, &by_profile, "release").unwrap(),
+        Vec::<String>::new()
+    );
+
+    // A profile that signs through another server isn't pinned by it.
+    let elsewhere = REMOTE.replace(url, "https://other.example.com");
+    assert_eq!(
+        pinned_with(&elsewhere, &server_pin(url, &one), "codesign").unwrap(),
+        Vec::<String>::new()
+    );
+
+    // Pins that can't all sign one log's checkpoints.
+    let other_ed = endorse_core::tlog::Signer::from_seed(
+        "endorse-test-log",
+        endorse_core::tlog::Algorithm::Ed25519,
+        &[3; 32],
+    )
+    .unwrap()
+    .verifier()
+    .to_text();
+    let err = pinned_with(
+        &own,
+        &server_pin(url, &format!("\"{other_ed}\"")),
+        "codesign",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains(&format!(
+            "the `log_key` your own file pins for {url} holds the Ed25519 key endorse-test-log+"
+        )) && err.contains("but a log has at most one of each kind"),
+        "{err}"
+    );
+    let renamed_ml = endorse_core::tlog::Signer::from_seed(
+        "other-log",
+        endorse_core::tlog::Algorithm::MlDsa44,
+        &[1; 32],
+    )
+    .unwrap()
+    .verifier()
+    .to_text();
+    let err = pinned_with(
+        &own,
+        &server_pin(url, &format!("\"{renamed_ml}\"")),
+        "codesign",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains(&format!(
+            "the `log_key` your own file pins for {url} holds keys named \"other-log\", and the \
+             profile's `log_key` keys named \"endorse-test-log\""
+        )),
+        "{err}"
+    );
+
+    // A key the user's own file can't use is an error when it's read.
+    let err = UserConfig::parse(
+        &server_pin(url, "\"endorse-test-log\""),
+        Path::new(USER_PATH),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains(&format!(
+            "[servers.\"{url}\"]: `log_key` is \"endorse-test-log\""
+        )),
+        "{err}"
+    );
+
+    // And a project's file still can't have `[servers]`, `log_key` or not.
+    let err = config(&format!("{REMOTE}\n{}", server_pin(url, &one)))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("[servers] is only allowed in your own file"),
+        "{err}"
+    );
+}
+
 const USER_SERVER: &str = r#"
 [servers."https://sign.example.com"]
 token = "${env.SIGN_TOKEN}"

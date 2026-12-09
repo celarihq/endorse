@@ -131,7 +131,8 @@ impl std::error::Error for Error {}
 /// It also holds what to send each signing server a profile names: a
 /// `token`, and `headers` for a proxy in front of it. They go only to the
 /// server whose URL is the table's name, so a project's file can't send
-/// them anywhere else.
+/// them anywhere else. Its `log_key` pins the server's audit log keys for
+/// every profile that signs through it, whatever the profile is named.
 ///
 /// ```toml
 /// [servers."https://sign.example.com"]
@@ -218,11 +219,14 @@ fn merge(base: &mut toml::Table, over: &toml::Table) {
     }
 }
 
-/// Checks a `[servers."URL"]` table: its header names, and that its values'
-/// placeholders parse.
+/// Checks a `[servers."URL"]` table: its header names, its `log_key`, and
+/// that its values' placeholders parse.
 fn check_server_table(server: &ServerModel) -> Result<(), String> {
     for name in server.headers.keys() {
         check_header_name(name)?;
+    }
+    if let Some(keys) = &server.log_key {
+        log_keys(keys)?;
     }
     let values = server
         .token
@@ -1052,9 +1056,10 @@ pub enum Provider {
         token: Option<Zeroizing<String>>,
         /// From the user's `[servers."URL".headers]`.
         headers: Vec<(String, Zeroizing<String>)>,
-        /// The server's audit log keys, from `log_key`; empty without it.
-        /// With them, every signature must come with a proof that it is in
-        /// the log, signed by every one.
+        /// The server's audit log keys: the profile's `log_key`, and the
+        /// one in the user's `[servers."URL"]`; empty without either. With
+        /// them, every signature must come with a proof that it is in the
+        /// log, signed by every one.
         log_keys: Vec<endorse_core::tlog::Verifier>,
     },
 }
@@ -1603,6 +1608,52 @@ impl<'a> Profile<'a> {
         self.config.server_table(self.model.server.as_deref()?)
     }
 
+    /// A remote profile's pinned audit log keys: its own `log_key`, then
+    /// those the `log_key` of its server's `[servers."URL"]` in the user's
+    /// own file pins that aren't among them. The server's checkpoints must
+    /// be signed by every one, so together they must still be one log's
+    /// keys, at most one of each kind.
+    fn pinned_log_keys(&self) -> Result<Vec<endorse_core::tlog::Verifier>, String> {
+        let own = match &self.model.log_key {
+            Some(keys) => log_keys(keys)?,
+            None => Vec::new(),
+        };
+        let Some(given) = self.server_table().and_then(|t| t.log_key.as_ref()) else {
+            return Ok(own);
+        };
+        let url = self.model.server.as_deref().unwrap_or_default();
+        let theirs =
+            log_keys(given).map_err(|e| format!("[servers.\"{url}\"] in your own file: {e}"))?;
+        let mut keys = own;
+        for key in theirs {
+            if keys.contains(&key) {
+                continue;
+            }
+            if let Some(first) = keys.first()
+                && key.name() != first.name()
+            {
+                return Err(format!(
+                    "the `log_key` your own file pins for {url} holds keys named {:?}, and the \
+                     profile's `log_key` keys named {:?}, but a log's keys all have its name",
+                    key.name(),
+                    first.name()
+                ));
+            }
+            if let Some(same) = keys.iter().find(|k| k.algorithm() == key.algorithm()) {
+                return Err(format!(
+                    "the `log_key` your own file pins for {url} holds the {} key {}, and the \
+                     profile's `log_key` the {} key {}, but a log has at most one of each kind",
+                    key.algorithm(),
+                    key.describe(),
+                    same.algorithm(),
+                    same.describe()
+                ));
+            }
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
     /// Settings resolved only when needed: the login's one-time code.
     fn deferred(&self) -> Vec<(&'static str, &'a str)> {
         let m = self.model;
@@ -1764,9 +1815,7 @@ impl<'a> Profile<'a> {
                          provider the signing server holds the key; leave `session` out",
                     ));
                 }
-                if let Some(keys) = &m.log_key {
-                    log_keys(keys).map_err(|e| self.error(e))?;
-                }
+                self.pinned_log_keys().map_err(|e| self.error(e))?;
             }
             _ => {}
         }
@@ -2277,13 +2326,7 @@ impl<'a> Profile<'a> {
                         })
                         .transpose()?
                         .unwrap_or_default(),
-                    log_keys: m
-                        .log_key
-                        .as_ref()
-                        .map(log_keys)
-                        .transpose()
-                        .map_err(|e| self.error(e))?
-                        .unwrap_or_default(),
+                    log_keys: self.pinned_log_keys().map_err(|e| self.error(e))?,
                 }
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),

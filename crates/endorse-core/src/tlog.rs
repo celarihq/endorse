@@ -788,12 +788,35 @@ fn cosigned_message(name: &str, time: u64, checkpoint: &Checkpoint) -> Result<Ve
     Ok(message)
 }
 
-/// A note's text may hold line breaks but no other control character.
+/// A note's text may hold line breaks but no other control character (C0,
+/// DEL or C1), and no bidirectional or invisible formatting character: a
+/// checkpoint is printed for someone to keep, and none of those may act on
+/// their terminal or hide part of it.
 fn check_note_text(text: &str) -> Result<(), Error> {
-    if text.chars().any(|c| c < ' ' && c != '\n') {
+    if text.chars().any(|c| c != '\n' && crate::hides_or_moves(c)) {
         return Err(Error(
-            "not a note: it holds a control character other than a line break".into(),
+            "not a note: it holds a control or formatting character other than a line break".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Checks that `note`, from someone else, is one endorse may print or save
+/// as it is: a checkpoint's three lines (origin, size and root) and nothing
+/// more, an empty line, then signature lines; no line starts with `::`,
+/// which GitHub Actions reads as a command; and nothing [`check_note_text`]
+/// refuses. Its signatures aren't checked here. No error quotes it.
+pub fn check_printable(note: &str) -> Result<(), Error> {
+    let (text, _) = split_note(note)?;
+    if bare_checkpoint(text).is_none() {
+        return Err(Error(
+            "it isn't a checkpoint's three lines alone: it has extension lines, or isn't a \
+             checkpoint"
+                .into(),
+        ));
+    }
+    if note.split('\n').any(|line| line.starts_with("::")) {
+        return Err(Error("a line of it starts with ::".into()));
     }
     Ok(())
 }

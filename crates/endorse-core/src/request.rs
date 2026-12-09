@@ -5,7 +5,11 @@
 //! anyone who can reach it. Instead it is sent the structures a signature
 //! is made from, and [`check`] rebuilds them with endorse's own builders.
 //! Only a request whose rebuild equals what was sent, byte for byte, is
-//! signed, so the key signs nothing endorse wouldn't have written itself.
+//! signed. For Authenticode, that means the key signs nothing endorse
+//! wouldn't have written itself. For Minisign it doesn't go so far: the
+//! first signature is over a file's 64-byte hash, which can't be told from
+//! any other 64 bytes, so whoever may ask can have any 64-byte value signed,
+//! and so any file.
 
 use std::borrow::Cow;
 
@@ -49,6 +53,26 @@ impl Request<'_> {
                 out.extend_from_slice(trusted_comment.as_bytes());
                 Cow::Owned(out)
             }
+        }
+    }
+
+    /// The hash of the file this request signs, as a signer's audit log
+    /// records it: for Authenticode the digest its content holds, made with
+    /// `scheme`'s digest; for Minisign the file's BLAKE2b-512 hash.
+    pub fn file_digest(&self, scheme: Scheme) -> Result<Vec<u8>, Error> {
+        match *self {
+            Self::Authenticode { content, .. } => {
+                let digest = match scheme {
+                    Scheme::RsaPkcs1v15(d) | Scheme::Ecdsa(d) => d,
+                    Scheme::Ed25519 => {
+                        return Err(Error::Key(format!(
+                            "Authenticode signs with RSA or ECDSA, not {scheme}"
+                        )));
+                    }
+                };
+                crate::authenticode::request_file_digest(content, digest)
+            }
+            Self::MinisignHash { hash } | Self::MinisignGlobal { hash, .. } => Ok(hash.to_vec()),
         }
     }
 }
@@ -150,6 +174,12 @@ mod tests {
         }
         fn sign_request(&self, scheme: Scheme, request: &Request<'_>) -> Result<Vec<u8>, Error> {
             let checked = check::<RustCrypto>(request, scheme, &self.key)?;
+            // The file digest a log records is the one the check found.
+            let logged = request.file_digest(scheme)?;
+            match &checked {
+                Checked::Authenticode { file_digest, .. } => assert_eq!(&logged, file_digest),
+                Checked::Minisign { hash, .. } => assert_eq!(logged, hash),
+            }
             self.checked.lock().unwrap().push(checked);
             self.key.sign(scheme, &request.message())
         }

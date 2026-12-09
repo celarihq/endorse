@@ -18,7 +18,7 @@ use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{AuthorityInfoAccessSyntax, BasicConstraints};
 
 use crate::backend::CryptoBackend;
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme, one_line};
 
 /// id-ad-caIssuers: where the issuer's certificate can be downloaded.
 const CA_ISSUERS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.2");
@@ -77,7 +77,10 @@ pub fn complete<B: CryptoBackend>(chain: Vec<Certificate>, fetch: &dyn Fetch) ->
         let mut found = None;
         for url in urls {
             if !(url.starts_with("http://") || url.starts_with("https://")) {
-                errors.push(format!("{url}: only http and https are fetched"));
+                errors.push(format!(
+                    "{}: only http and https are fetched",
+                    one_line(&url)
+                ));
                 continue;
             }
             match fetch
@@ -88,7 +91,7 @@ pub fn complete<B: CryptoBackend>(chain: Vec<Certificate>, fetch: &dyn Fetch) ->
                     found = Some((url, issuer));
                     break;
                 }
-                Err(e) => errors.push(format!("{url}: {e}")),
+                Err(e) => errors.push(format!("{}: {e}", one_line(&url))),
             }
         }
         let Some((url, issuer)) = found else {
@@ -106,7 +109,7 @@ pub fn complete<B: CryptoBackend>(chain: Vec<Certificate>, fetch: &dyn Fetch) ->
             ));
             break;
         };
-        done.fetched.push(url);
+        done.fetched.push(one_line(&url));
         if self_signed(&issuer) {
             break; // the root, which signatures leave out
         }
@@ -164,8 +167,13 @@ impl KeySource for WithChain {
     }
 }
 
+/// A certificate's subject for a message. Whoever made the certificate
+/// (a signing server, say) wrote it, so it goes through [`one_line`].
 fn subject(cert: &Certificate) -> String {
-    format!("\"{}\"", cert.tbs_certificate().subject())
+    format!(
+        "\"{}\"",
+        one_line(&cert.tbs_certificate().subject().to_string())
+    )
 }
 
 fn self_signed(cert: &Certificate) -> bool {

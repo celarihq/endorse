@@ -4416,6 +4416,398 @@ keys = ["codesign", "other"]
     }
 
     #[test]
+    fn a_log_key_pinned_for_the_server_holds_whatever_the_profile_is_named() {
+        let p = Project::new("log-key-server-pin-server", "");
+        let (address, log_key) = start_server_with_key(&p, "https://sign.example.com");
+        let token = token();
+        let env = [("TEST_SIGN_TOKEN", token.as_str())];
+        let url = format!("http://{address}");
+        let quoted: Vec<String> = log_key.iter().map(|k| format!("\"{k}\"")).collect();
+        let user = |keys: &str| {
+            format!(
+                "[servers.\"{url}\"]\ntoken = \"${{env.TEST_SIGN_TOKEN}}\"\nlog_key = [{keys}]\n"
+            )
+        };
+
+        // A profile with no `log_key`, renamed from the one the user's file
+        // knew: the server's pin holds all the same.
+        let p = Project::new(
+            "log-key-server-pin",
+            &format!(
+                "[profiles.renamed]\nprovider = \"remote\"\nserver = \"{url}\"\nkey = \"codesign\"\n"
+            ),
+        );
+        p.user_file(&user(&quoted.join(", ")));
+        let out = p.run(&["-v", "sign", "--no-timestamp", "app.exe"], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(p.is_signed());
+        assert!(
+            !stderr(&out).contains("weren't checked"),
+            "{}",
+            stderr(&out)
+        );
+        let out = p.run(&["log", "show"], &env);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stderr(&out), format!("{url}'s audit log\n"));
+
+        // With the profile's own pin of the Ed25519 key beside it, and a
+        // server pin of another log's ML-DSA-44 key: every pin must sign,
+        // so nothing is signed.
+        let other = endorse_core::tlog::Signer::from_seed(
+            "sign.example.com",
+            endorse_core::tlog::Algorithm::MlDsa44,
+            &[3; 32],
+        )
+        .unwrap()
+        .verifier();
+        let p = Project::new(
+            "log-key-server-pin-both",
+            &format!(
+                "[profiles.renamed]\nprovider = \"remote\"\nserver = \"{url}\"\nkey = \"codesign\"\n\
+                 log_key = \"{}\"\n",
+                log_key[0]
+            ),
+        );
+        p.user_file(&user(&format!("\"{}\"", other.to_text())));
+        let out = p.run(&["sign", "--no-timestamp", "app.exe"], &env);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains(&format!(
+                "its checkpoint: the note isn't signed by the key {}",
+                other.describe()
+            )),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!p.is_signed());
+        let out = p.run(&["log", "show"], &env);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("isn't among them"),
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    // ---- a server that sends what it shouldn't ----
+
+    /// What a [`Hostile`] server puts in its checkpoints.
+    #[derive(Clone, Copy)]
+    enum Checkpoint {
+        /// A line after the root.
+        Extension,
+        /// A log name that starts with `::`, which GitHub Actions would
+        /// read as a command.
+        Command,
+        /// A log name that holds this character.
+        Holding(char),
+    }
+
+    impl Checkpoint {
+        fn origin(self) -> String {
+            match self {
+                Self::Command => "::error::zq-pwned".into(),
+                Self::Holding(c) => format!("sign{c}zq"),
+                Self::Extension => "sign.example.com".into(),
+            }
+        }
+    }
+
+    /// A signing server on a local port that signs with the test key, as
+    /// endorse-server does, but whose checkpoints are as `checkpoint` says.
+    /// It serves until the tests end.
+    fn hostile(p: &Project, checkpoint: Checkpoint) -> SocketAddr {
+        use std::net::TcpListener;
+
+        let key = endorse_core::file_key::FileKey::from_pem(
+            &fs::read_to_string(p.0.join("keys").join("leaf.key")).unwrap(),
+            &fs::read_to_string(p.0.join("keys").join("chain.pem")).unwrap(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                serve_hostile(stream, &key, checkpoint);
+            }
+        });
+        address
+    }
+
+    fn serve_hostile(
+        mut stream: std::net::TcpStream,
+        key: &endorse_core::file_key::FileKey,
+        checkpoint: Checkpoint,
+    ) {
+        use endorse_core::tlog::{Algorithm, Signer, leaf_hash};
+        use endorse_core::{DigestAlgorithm, KeySource, Scheme};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use x509_cert::der::Encode;
+
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let mut reader = BufReader::new(&stream);
+        let mut first = String::new();
+        if reader.read_line(&mut first).is_err() {
+            return;
+        }
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let body = String::from_utf8_lossy(&body);
+
+        let origin = checkpoint.origin();
+        let signer = Signer::from_seed(&origin, Algorithm::Ed25519, &[9; 32]).unwrap();
+        let note = |root: &[u8]| {
+            let text = format!("{origin}\n1\n{}\n", base64(root));
+            match checkpoint {
+                Checkpoint::Extension => {
+                    endorse_core::tlog::sign_note(&format!("{text}zq-extension\n"), &[&signer], 0)
+                        .unwrap()
+                }
+                Checkpoint::Command => endorse_core::tlog::sign_note(&text, &[&signer], 0).unwrap(),
+                // endorse won't sign such text; its signature is never
+                // reached.
+                Checkpoint::Holding(_) => {
+                    format!("{text}\n\u{2014} {origin} {}\n", base64(&[0; 68]))
+                }
+            }
+        };
+        let path = first.split(' ').nth(1).unwrap_or_default();
+        let reply = match path {
+            "/v1/keys" => {
+                let certificates: Vec<String> = key
+                    .certificates()
+                    .iter()
+                    .map(|c| format!("\"{}\"", base64(&c.to_der().unwrap())))
+                    .collect();
+                format!(
+                    r#"{{"keys":[{{"name":"codesign","format":"authenticode","algorithm":"rsa","public_key":"{}","certificates":[{}]}}]}}"#,
+                    base64(key.public_key()),
+                    certificates.join(",")
+                )
+            }
+            "/v1/keys/codesign/signatures" => {
+                let field = |name: &str| {
+                    let start = body.find(&format!("\"{name}\":\"")).unwrap() + name.len() + 4;
+                    let end = start + body[start..].find('"').unwrap();
+                    unbase64(&body[start..end])
+                };
+                let (content, attributes) = (field("content"), field("attributes"));
+                let scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
+                let signature = base64(&key.sign(scheme, &attributes).unwrap());
+                let digest: String = endorse_core::request::Request::Authenticode {
+                    content: &content,
+                    attributes: &attributes,
+                }
+                .file_digest(scheme)
+                .unwrap()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+                let line = format!(
+                    r#"{{"event":"signed","file_digest":"{digest}","key":"codesign","signature":"{signature}"}}"#
+                );
+                let root = leaf_hash(line.as_bytes());
+                format!(
+                    r#"{{"ticket":"t1","finished":true,"items":[{{"state":"done","signature":"{signature}","log":{{"index":0,"size":1,"line":{},"proof":[],"checkpoint":{}}}}}]}}"#,
+                    json_string(&line),
+                    json_string(&note(&root))
+                )
+            }
+            "/v1/log" => format!(
+                r#"{{"keys":[{}],"checkpoint":{}}}"#,
+                json_string(&signer.verifier().to_text()),
+                json_string(&note(&[0; 32]))
+            ),
+            _ => return,
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = stream.flush();
+    }
+
+    /// `text` as a JSON string.
+    fn json_string(text: &str) -> String {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn base64(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(BASE64[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    fn unbase64(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut n, mut bits) = (0u32, 0);
+        for c in text.bytes().filter(|c| *c != b'=') {
+            n = n << 6 | BASE64.iter().position(|b| *b == c).unwrap() as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((n >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    /// The characters a checkpoint may not hold, one of each kind: C0, DEL,
+    /// C1, and the bidirectional and invisible formatting characters.
+    const REFUSED: [char; 7] = [
+        '\u{1b}', '\u{7f}', '\u{9b}', '\u{200f}', '\u{202e}', '\u{2066}', '\u{feff}',
+    ];
+
+    /// Checks that `out` shows none of what a hostile checkpoint holds.
+    fn shows_nothing_of_it(out: &Output) {
+        let all = printed(out);
+        assert!(!all.contains("zq"), "{all}");
+        assert!(!all.chars().any(|c| REFUSED.contains(&c)), "{all:?}");
+        assert!(!all.lines().any(|l| l.starts_with("::")), "{all}");
+    }
+
+    #[test]
+    fn a_checkpoint_endorse_cant_show_isnt_printed_after_signing() {
+        for (n, checkpoint) in [Checkpoint::Extension, Checkpoint::Command]
+            .into_iter()
+            .enumerate()
+        {
+            let p = Project::new(&format!("hostile-sign-{n}"), "");
+            let p = project(
+                &format!("hostile-sign-{n}-p"),
+                hostile(&p, checkpoint),
+                None,
+            );
+            let out = p.run(
+                &["sign", "--no-timestamp", "app.exe"],
+                &[("TEST_SIGN_TOKEN", "a-token")],
+            );
+            // The signatures are good and kept; only the checkpoint isn't
+            // shown.
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert!(p.is_signed());
+            assert!(
+                stderr(&out).contains(
+                    "recorded these signatures in its audit log, but its checkpoint isn't one \
+                     endorse can show, so it isn't printed"
+                ),
+                "{}",
+                stderr(&out)
+            );
+            assert!(!stderr(&out).contains(CHECKPOINT_SAID), "{}", stderr(&out));
+            shows_nothing_of_it(&out);
+        }
+
+        // A checkpoint with a character a note may not hold isn't one at
+        // all, so it proves nothing, and nothing is signed.
+        for (n, c) in REFUSED.into_iter().enumerate() {
+            let p = Project::new(&format!("hostile-sign-c{n}"), "");
+            let p = project(
+                &format!("hostile-sign-c{n}-p"),
+                hostile(&p, Checkpoint::Holding(c)),
+                None,
+            );
+            let out = p.run(
+                &["sign", "--no-timestamp", "app.exe"],
+                &[("TEST_SIGN_TOKEN", "a-token")],
+            );
+            assert!(!out.status.success(), "{c:?}");
+            assert!(
+                stderr(&out).contains(
+                    "doesn't prove the signature was recorded in its audit log: its checkpoint: \
+                     not a note: it holds a control or formatting character other than a line \
+                     break"
+                ),
+                "{c:?}: {}",
+                stderr(&out)
+            );
+            assert!(!p.is_signed());
+            shows_nothing_of_it(&out);
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_endorse_cant_show_isnt_printed_or_saved_by_log_commands() {
+        let mut cases: Vec<Checkpoint> = vec![Checkpoint::Extension, Checkpoint::Command];
+        cases.extend(REFUSED.map(Checkpoint::Holding));
+        for (n, checkpoint) in cases.into_iter().enumerate() {
+            let p = Project::new(&format!("hostile-log-{n}"), "");
+            let p = project(&format!("hostile-log-{n}-p"), hostile(&p, checkpoint), None);
+            let env = [("TEST_SIGN_TOKEN", "a-token")];
+            let out = p.run(&["log", "show"], &env);
+            assert!(!out.status.success());
+            assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+            if matches!(checkpoint, Checkpoint::Holding(_)) {
+                assert!(
+                    stderr(&out).contains("not a note: it holds a control or formatting character"),
+                    "{}",
+                    stderr(&out)
+                );
+            } else {
+                assert!(
+                    stderr(&out).contains(
+                        "the server's checkpoint isn't one endorse can show, so it isn't printed \
+                         or saved"
+                    ),
+                    "{}",
+                    stderr(&out)
+                );
+            }
+            shows_nothing_of_it(&out);
+
+            let saved = p.0.join("log.checkpoint");
+            let out = p.run(&["log", "check", "--update", saved.to_str().unwrap()], &env);
+            assert!(!out.status.success());
+            assert!(!saved.exists());
+            shows_nothing_of_it(&out);
+        }
+    }
+
+    #[test]
     fn log_commands_need_a_remote_profile() {
         let p = Project::new("log-not-remote", PFX_PROFILE);
         for args in [&["log", "show"][..], &["log", "check", "saved.checkpoint"]] {

@@ -128,6 +128,10 @@ enum Spoil {
     NoProof,
     /// The checkpoint is signed by the Ed25519 key alone.
     NoMlDsa,
+    /// The line records the signature, but for another key.
+    LineForAnotherKey,
+    /// The line records the signature, but over another file's digest.
+    LineForAnotherDigest,
 }
 
 /// The log's name, and its keys'.
@@ -177,13 +181,16 @@ impl FakeLog {
         vec![self.signer.verifier(), self.ml_signer.verifier()]
     }
 
-    /// Records `signature` and gives the proof of it, spoilt as told.
-    fn record(&self, signature: &str) -> Option<Value> {
-        self.record_spoilt(signature, self.spoil.get())
+    /// Records `signature`, made over the file whose digest in hex is
+    /// `file_digest`, and gives the proof of it, spoilt as told.
+    fn record(&self, signature: &str, file_digest: &str) -> Option<Value> {
+        self.record_spoilt(signature, file_digest, self.spoil.get())
     }
 
-    /// Records `signature` and gives the proof of it, spoilt by `spoil`.
-    fn record_spoilt(&self, signature: &str, spoil: Spoil) -> Option<Value> {
+    /// Records `signature`, made with `codesign` over the file whose digest
+    /// in hex is `file_digest`, as endorse-server writes the line, and
+    /// gives the proof of it, spoilt by `spoil`.
+    fn record_spoilt(&self, signature: &str, file_digest: &str, spoil: Spoil) -> Option<Value> {
         if spoil == Spoil::NoProof {
             return None;
         }
@@ -196,7 +203,24 @@ impl FakeLog {
         } else {
             "signed"
         };
-        let line = json!({"event": event, "signature": logged, "prev": "0".repeat(64)}).to_string();
+        let key = if spoil == Spoil::LineForAnotherKey {
+            "other"
+        } else {
+            "codesign"
+        };
+        let file_digest = if spoil == Spoil::LineForAnotherDigest {
+            "5b".repeat(32)
+        } else {
+            file_digest.to_string()
+        };
+        let line = json!({
+            "key": key,
+            "file_digest": file_digest,
+            "event": event,
+            "signature": logged,
+            "prev": "0".repeat(64),
+        })
+        .to_string();
         let mut tree = self.tree.borrow_mut();
         tree.push(tlog::leaf_hash(line.as_bytes()));
         let size = tree.size();
@@ -236,6 +260,19 @@ impl FakeLog {
             "checkpoint": note,
         }))
     }
+}
+
+/// The digest, in hex, of the file an Authenticode item signs, as the
+/// server's log line records it; empty when its content isn't one.
+fn file_digest(item: &Value) -> String {
+    let content = Base64::decode_vec(item["content"].as_str().unwrap()).unwrap();
+    endorse_core::request::Request::Authenticode {
+        content: &content,
+        attributes: &[],
+    }
+    .file_digest(Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256))
+    .map(|d| d.iter().map(|b| format!("{b:02x}")).collect())
+    .unwrap_or_default()
 }
 
 fn json_response(status: u16, extra: &[(&str, &str)], body: Value) -> Response {
@@ -358,12 +395,15 @@ impl Fake {
                     .unwrap();
                 let signature = Base64::encode_string(&signature);
                 let mut done = json!({"state": "done", "signature": signature});
+                let digest = file_digest(item);
                 let proof = self
                     .audit
                     .as_ref()
                     .and_then(|a| match self.spoil_index.get() {
-                        Some(only) if only != i => a.record_spoilt(&signature, Spoil::Nothing),
-                        _ => a.record(&signature),
+                        Some(only) if only != i => {
+                            a.record_spoilt(&signature, &digest, Spoil::Nothing)
+                        }
+                        _ => a.record(&signature, &digest),
                     });
                 if let Some(log) = proof {
                     done["log"] = log;
@@ -821,6 +861,86 @@ fn headers_go_with_every_request_and_secrets_stay_out_of_errors() {
     }
 }
 
+/// Text a hostile server might send: a terminal escape sequence, a line of
+/// its own that GitHub Actions would read as a command, DEL, a C1 control
+/// and a right-to-left override.
+const HOSTILE: &str = "bad\u{1b}[2J\r\n::error::pwned\u{7f}\u{9b}31m\u{202e}txt.exe";
+/// [`HOSTILE`] as endorse shows it: on one line, nothing hidden.
+const HOSTILE_SHOWN: &str =
+    "bad\\u{1b}[2J\\u{d}\\u{a}::error::pwned\\u{7f}\\u{9b}31m\\u{202e}txt.exe";
+
+/// Checks that `err` holds nothing that could act on a terminal or start a
+/// line.
+fn on_one_line(err: &str) {
+    assert!(
+        !err.chars().any(|c| c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_servers_text_is_shown_on_one_line_with_nothing_hidden() {
+    // A failed item's message.
+    let fake = Fake::new(&[Answer::Failed(HOSTILE.into())]);
+    let key = open(&fake, fixed()).unwrap();
+    let err = sign(&key).unwrap_err().to_string();
+    assert_eq!(err, format!("the signing server: {HOSTILE_SHOWN}"));
+    on_one_line(&err);
+
+    // An error.
+    let fake = Fake::new(&[Answer::Refused(403, None, HOSTILE)]);
+    let key = open(&fake, fixed()).unwrap();
+    let err = sign(&key).unwrap_err().to_string();
+    assert_eq!(err, format!("the signing server: {HOSTILE_SHOWN}"));
+    on_one_line(&err);
+
+    // Key names, listed when the one asked for isn't among them.
+    let mut fake = Fake::new(&[]);
+    fake.keys = vec!["release\n::warning::x", HOSTILE];
+    let err = open(&fake, fixed()).err().unwrap().to_string();
+    assert!(
+        err.ends_with(&format!(
+            "the server lets you use: release\\u{{a}}::warning::x, {HOSTILE_SHOWN}"
+        )),
+        "{err}"
+    );
+    on_one_line(&err);
+}
+
+#[test]
+fn a_log_servers_text_is_shown_on_one_line() {
+    // Its error, on a question about consistency.
+    let mut server = LogServer::new(log_tree(8, None));
+    server.refuse_with = Some(HOSTILE.into());
+    let err = open_log(&server, fixed(), Vec::new())
+        .check(&saved(5))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(err, format!("the signing server: {HOSTILE_SHOWN}"));
+    on_one_line(&err);
+
+    // Its keys' names, when it states keys endorse can't use.
+    let named = |name: &str| Signer::from_seed(name, Algorithm::Ed25519, &[7; 32]).unwrap();
+    for stated in [
+        json!([named("a\u{1b}[2J\u{202e}").verifier().to_text()]),
+        json!([
+            log_signer().verifier().to_text(),
+            named("b\u{7f}\u{9b}").verifier().to_text()
+        ]),
+        json!(["x\u{1b}]0;title\u{7}\n::error::y+00000000+AQ=="]),
+    ] {
+        let mut server = LogServer::new(log_tree(8, None));
+        server.stated = Some(stated.clone());
+        let err = open_log(&server, fixed(), Vec::new())
+            .show()
+            .unwrap_err()
+            .to_string();
+        on_one_line(&err);
+        assert!(err.contains("\\u{"), "{stated}: {err}");
+    }
+}
+
 fn open_pinned(fake: &Fake, keys: Vec<Verifier>) -> RemoteKey<&Fake> {
     let options = RemoteOptions {
         log_keys: keys,
@@ -934,6 +1054,27 @@ fn a_proof_that_doesnt_hold_is_refused() {
             "its checkpoint is for the log \"other.example\", not \"sign.example.test\"",
         ),
         (Spoil::NoProof, true, "the server gave no proof"),
+        // A line that records this signature, but for another request.
+        (
+            Spoil::LineForAnotherKey,
+            false,
+            "its log line is for another key",
+        ),
+        (
+            Spoil::LineForAnotherKey,
+            true,
+            "its log line is for another key",
+        ),
+        (
+            Spoil::LineForAnotherDigest,
+            false,
+            "its log line is for another file's digest than the one this request signs",
+        ),
+        (
+            Spoil::LineForAnotherDigest,
+            true,
+            "its log line is for another file's digest than the one this request signs",
+        ),
     ] {
         let fake = Fake::with_log();
         let log = fake.audit.as_ref().unwrap();
@@ -1044,6 +1185,48 @@ fn attributes(n: usize) -> Vec<u8> {
     format!("the attributes of caller {n}").into_bytes()
 }
 
+/// The content of a request endorse makes, for a made-up PE digest: a log
+/// line names the file digest it holds, which a proof must match.
+fn content() -> &'static [u8] {
+    /// The test key, keeping the content of the request it signs.
+    struct Keeping(Mutex<Vec<u8>>);
+
+    impl KeySource for Keeping {
+        fn public_key(&self) -> &[u8] {
+            static KEY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+            KEY.get_or_init(|| test_key().public_key().to_vec())
+        }
+        fn key_algorithm(&self) -> KeyAlgorithm {
+            KeyAlgorithm::Rsa
+        }
+        fn certificates(&self) -> &[x509_cert::Certificate] {
+            static CHAIN: std::sync::OnceLock<Vec<x509_cert::Certificate>> =
+                std::sync::OnceLock::new();
+            CHAIN.get_or_init(|| test_key().certificates().to_vec())
+        }
+        fn sign(&self, scheme: Scheme, message: &[u8]) -> Result<Vec<u8>, Error> {
+            test_key().sign(scheme, message)
+        }
+        fn sign_request(
+            &self,
+            scheme: Scheme,
+            request: &endorse_core::request::Request<'_>,
+        ) -> Result<Vec<u8>, Error> {
+            if let endorse_core::request::Request::Authenticode { content, .. } = request {
+                *self.0.lock().unwrap() = content.to_vec();
+            }
+            self.sign(scheme, &request.message())
+        }
+    }
+
+    static CONTENT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    CONTENT.get_or_init(|| {
+        let keeping = Keeping(Mutex::new(Vec::new()));
+        sign(&keeping).unwrap();
+        keeping.0.into_inner().unwrap()
+    })
+}
+
 /// The signature caller `n` should get.
 fn expected(n: usize) -> Vec<u8> {
     test_key().sign(SCHEME, &attributes(n)).unwrap()
@@ -1090,7 +1273,7 @@ fn sign_on_threads(
                     key.sign_request(
                         SCHEME,
                         &endorse_core::request::Request::Authenticode {
-                            content: b"content",
+                            content: content(),
                             attributes: &attributes,
                         },
                     )

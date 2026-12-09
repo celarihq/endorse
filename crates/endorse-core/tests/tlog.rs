@@ -806,3 +806,55 @@ fn ml_dsa_signing_is_deterministic() {
         sign_note(text, &[&ml], 2).unwrap()
     );
 }
+
+#[test]
+fn a_note_holds_no_control_or_formatting_character_but_line_breaks() {
+    let signer = Signer::from_seed("endorse-test-log", ED25519, &[1; 32]).unwrap();
+    // Signed by hand, since sign_note refuses such text too.
+    let note = |text: &str| {
+        let good = sign_note("x\n1\nAA==\n", &[&signer], 0).unwrap();
+        let (_, signatures) = good.split_once("\n\n").unwrap();
+        format!("{text}\n{signatures}")
+    };
+    split_note(&note("plain text, ü and \u{2014}\n")).unwrap();
+    for c in [
+        '\u{0}', '\t', '\r', '\u{1b}', '\u{7f}', '\u{80}', '\u{85}', '\u{9b}', '\u{9f}',
+        '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{feff}',
+    ] {
+        let text = format!("zq{c}zq\n");
+        let err = split_note(&note(&text)).unwrap_err().to_string();
+        assert!(
+            err.contains("a control or formatting character other than a line break"),
+            "{c:?}: {err}"
+        );
+        assert!(!err.contains("zq"), "{c:?}: {err}");
+        assert!(sign_note(&text, &[&signer], 0).is_err(), "{c:?}");
+    }
+}
+
+#[test]
+fn only_a_bare_checkpoint_is_printable() {
+    let signer = Signer::from_seed("endorse-test-log", ED25519, &[1; 32]).unwrap();
+    let ml = Signer::from_seed("endorse-test-log", ML_DSA_44, &[2; 32]).unwrap();
+    let checkpoint = |origin: &str| Checkpoint {
+        origin: origin.into(),
+        size: 3,
+        root: [7; 32],
+    };
+    let bare = checkpoint("endorse-test-log").to_text();
+    tlog::check_printable(&sign_note(&bare, &[&signer, &ml], 0).unwrap()).unwrap();
+
+    // An extension line, a line that starts with ::, and a note that isn't
+    // a checkpoint at all.
+    let extended = format!("{bare}zq-more\n");
+    let command = checkpoint("::error::zq").to_text();
+    for text in [extended.as_str(), command.as_str(), "zq\n"] {
+        let note = sign_note(text, &[&signer], 0).unwrap();
+        let err = tlog::check_printable(&note).unwrap_err().to_string();
+        assert!(!err.contains("zq"), "{err}");
+    }
+    // A key's name that starts with :: is in a signature line, which starts
+    // with an em dash, so it starts no line.
+    let named = Signer::from_seed("::warning::x", ED25519, &[1; 32]).unwrap();
+    tlog::check_printable(&sign_note(&bare, &[&named], 0).unwrap()).unwrap();
+}

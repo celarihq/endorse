@@ -35,4 +35,9 @@ secret = true
 
 With `session = "agent"` ([The agent](agent.md)) the password is given once: the agent decrypts the key and holds it, and later runs send it the file's hash and get signatures back. A run that signs through the agent never opens the key file, so it needs `public_key` (or `--public-key`) to know the key ID.
 
+The agent and a [signing server](server.md) sign any 64-byte value they're sent as a file's hash, since they can't tell a hash from any other 64 bytes. So whoever may use a Minisign key through the agent or a server can sign any file with it, not only files endorse has hashed. Two things follow:
+
+- Don't use that Ed25519 key for anything but Minisign signatures. A signature it makes over 64 bytes for one purpose could be passed off as one over a file's hash.
+- A signature over a 64-byte value also reads as a signature in Minisign's older format (`Ed`, over the file itself) of a file that is those 64 bytes. Tools that check your signatures should refuse the older format; minisign-verify, for one, does when its `allow_legacy` is false.
+
 Before anything is written, both signatures in the file (over the hash, and over the signature and trusted comment) are checked against the public key, so a signer that returns the wrong key's signature fails here. The signature file is written beside its target and renamed into place. Key files are read in both forms minisign writes, encrypted (scrypt, as minisign sets it) or not; settings in a key file that ask scrypt for more memory or time than minisign's own are refused.

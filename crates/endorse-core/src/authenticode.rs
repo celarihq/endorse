@@ -654,6 +654,17 @@ pub(crate) fn check_request<B: CryptoBackend>(
     })
 }
 
+/// The file digest in a request's content, which must hold a `digest`
+/// hash; the content isn't otherwise checked.
+pub(crate) fn request_file_digest(
+    content: &[u8],
+    digest: DigestAlgorithm,
+) -> Result<Vec<u8>, Error> {
+    read_indirect_data(content, digest)
+        .map(|(_, file_digest)| file_digest.to_vec())
+        .map_err(in_request("content"))
+}
+
 fn bad_request(what: &str) -> Error {
     Error::Malformed(format!("the request's {what}"))
 }

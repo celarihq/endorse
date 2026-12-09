@@ -1463,6 +1463,16 @@ fn show_checkpoints(cli: &Cli, plan: &Plan) {
         }
     }
     for (server, note, _) in latest {
+        // The signatures are good, and stay; only the checkpoint, which
+        // the server wrote, isn't shown.
+        if tlog::check_printable(&note).is_err() {
+            eprintln!(
+                "{} recorded these signatures in its audit log, but its checkpoint isn't one \
+                 endorse can show, so it isn't printed",
+                server.url
+            );
+            continue;
+        }
         eprintln!(
             "{} recorded these signatures in its audit log; keep this checkpoint to check the \
              log against later:",
@@ -2079,6 +2089,7 @@ fn lines(n: u64) -> String {
 fn log_show(cli: &Cli, args: &LogShowArgs) -> Result<(), String> {
     let server = server_log(cli, "log show", &args.input)?;
     let state = server.log.show().map_err(|e| e.to_string())?;
+    printable_checkpoint(&server, &state.note)?;
     eprintln!("{}'s audit log", server.url);
     if !state.signature_checked {
         eprintln!(
@@ -2108,6 +2119,18 @@ fn log_show(cli: &Cli, args: &LogShowArgs) -> Result<(), String> {
     println!();
     print!("{}", state.note);
     Ok(())
+}
+
+/// Refuses a checkpoint from `server` that endorse can't print or save as
+/// it is ([`tlog::check_printable`]), without quoting it: the server wrote
+/// it, and it could act on the terminal or the CI job that shows it.
+fn printable_checkpoint(server: &ServerLog, note: &str) -> Result<(), String> {
+    tlog::check_printable(note).map_err(|_| {
+        format!(
+            "{}: the server's checkpoint isn't one endorse can show, so it isn't printed or saved",
+            server.url
+        )
+    })
 }
 
 /// The longest key text written as one string; an ML-DSA-44 key, at some
@@ -2175,6 +2198,7 @@ fn log_check(cli: &Cli, args: &LogCheckArgs) -> Result<bool, String> {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && args.update => {
                 let state = server.log.show().map_err(|e| e.to_string())?;
+                printable_checkpoint(&server, &state.note)?;
                 replace_file(&args.file, &state.note)?;
                 println!(
                     "{}: the log's checkpoint ({}) was saved to {shown}; later runs check \
@@ -2263,6 +2287,7 @@ fn log_check(cli: &Cli, args: &LogCheckArgs) -> Result<bool, String> {
         );
     }
     if held && args.update {
+        printable_checkpoint(&server, &check.current_note)?;
         replace_file(&args.file, &check.current_note)?;
         if cli.verbose {
             eprintln!("saved the log's checkpoint ({}) to {shown}", lines(has));

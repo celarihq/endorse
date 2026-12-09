@@ -187,6 +187,9 @@ pub(crate) struct ServerModel {
     /// Sent with every request to the server, for a proxy in front of it.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// The server's audit log keys, pinned for every profile that signs
+    /// through it, beside the profile's own `log_key`.
+    pub log_key: Option<LogKeyModel>,
 }
 
 /// `timestamp = false`, or a `[profiles.X.timestamp]` table.

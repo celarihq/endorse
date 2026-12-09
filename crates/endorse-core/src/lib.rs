@@ -434,6 +434,35 @@ pub(crate) fn counted(n: usize, noun: &str) -> String {
     }
 }
 
+/// Whether `c` can act on a terminal, start a line, or hide or reorder the
+/// text around it: a control character (C0, which holds the line break
+/// and the tab, DEL and C1), or a bidirectional or invisible formatting
+/// character.
+pub(crate) fn hides_or_moves(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
+/// `text`, which someone else wrote (a signing server, a repository), made
+/// safe to show on one line: each character [`hides_or_moves`] finds is
+/// written as its `\u{…}` escape, so the text can't send a terminal escape
+/// sequence, start a line of its own (where GitHub Actions would read `::`
+/// as a command), or hide part of itself.
+pub fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hides_or_moves(c) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Object identifiers used across the crate.
 pub(crate) mod oids {
     use der::asn1::ObjectIdentifier as Oid;
@@ -503,6 +532,35 @@ mod tests {
             assert_shareable::<remote::RemoteKey<&'static dyn web::Web>>();
             assert_shareable::<remote::RemoteLog<&'static dyn web::Web>>();
         }
+    }
+
+    #[test]
+    fn one_line_escapes_what_could_act_on_a_terminal_or_hide_text() {
+        // C0, with the line break and the tab.
+        assert_eq!(
+            one_line("a\nb\r\tc\u{0}\u{1b}[31m"),
+            "a\\u{a}b\\u{d}\\u{9}c\\u{0}\\u{1b}[31m"
+        );
+        assert_eq!(one_line("x\n::error::y"), "x\\u{a}::error::y");
+        // DEL and C1.
+        assert_eq!(
+            one_line("\u{7f}\u{80}\u{85}\u{9b}\u{9f}"),
+            "\\u{7f}\\u{80}\\u{85}\\u{9b}\\u{9f}"
+        );
+        // Bidirectional and invisible formatting characters.
+        for c in [
+            '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{feff}',
+        ] {
+            assert_eq!(
+                one_line(&format!("a{c}b")),
+                format!("a\\u{{{:x}}}b", u32::from(c))
+            );
+        }
+        // Everything else is left as it is, the neighbours of those ranges too.
+        let kept = "plain text, ü, é, \u{a0}, \u{2014}, \u{2065}, \u{206a}, \u{200d}, 𝄞";
+        assert_eq!(one_line(kept), kept);
+        assert_eq!(one_line(""), "");
     }
 
     #[test]

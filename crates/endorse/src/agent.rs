@@ -11,25 +11,31 @@
 //! Clients reach it over a Unix socket (Windows 10 1803 and later have
 //! them too) in a folder only this user can open: `$XDG_RUNTIME_DIR` or
 //! `~/.cache` on Linux, `$TMPDIR` on macOS, `%LOCALAPPDATA%` on Windows,
-//! or `ENDORSE_AGENT_DIR`. There's one socket per configuration file and
-//! profile. What's to be signed (a signature's attributes, not the file)
-//! goes to the agent and signatures come back; the key, PINs and tokens
-//! stay in its memory. It exits when stopped or after a spell
-//! with nothing to do.
+//! or `ENDORSE_AGENT_DIR` (which on Windows must be private already, since
+//! only Unix gets its permissions set). There's one socket per
+//! configuration file and profile. What's to be signed (a signature's
+//! attributes, not the file) goes to the agent and signatures come back;
+//! the key, PINs and tokens stay in its memory. It exits when stopped or
+//! after a spell with nothing to do, never while it's answering a request.
 //!
-//! The agent signs only what endorse builds. A client sends the structures
-//! a signature is made from (an Authenticode signature's content and signed
-//! attributes, or Minisign's hash, first signature and trusted comment),
-//! and the agent builds them again with endorse's own code
-//! ([`endorse_core::request::check`]); anything that comes out different
-//! is refused. So a process that can reach the socket can't have the key
-//! sign arbitrary bytes.
+//! A client sends the structures a signature is made from (an Authenticode
+//! signature's content and signed attributes, or Minisign's hash, first
+//! signature and trusted comment), and the agent builds them again with
+//! endorse's own code ([`endorse_core::request::check`]); anything that
+//! comes out different is refused. For Authenticode, that means a process
+//! that can reach the socket can have the key sign only what endorse
+//! builds. For Minisign it can have any 64-byte value signed, since that is
+//! what a Minisign signature of a file is made over, and so any file.
+//!
+//! Each connection is served on a thread of its own, up to
+//! [`MAX_CONNECTIONS`] at once, so one client can't hold the agent for
+//! another, even by sending part of a frame and stopping.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -45,9 +51,14 @@ use zeroize::Zeroizing;
 
 /// Largest frame either side accepts.
 const MAX_FRAME: usize = 1024 * 1024;
-/// How long one request may take to arrive or be answered. Opening a key
-/// (a Certum login) can take a while, so this is generous.
+/// How long a frame may take to arrive once its first byte has, how long a
+/// connection may wait between frames, and how long a reply may take to be
+/// written. Opening a key (a Certum login) can take a while, and a client
+/// waits through it for its reply, so this is generous.
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
+/// The most connections the agent serves at once; one more is closed at
+/// once.
+const MAX_CONNECTIONS: usize = 32;
 
 const OP_INFO: u8 = 1;
 // 2 was a signature over a digest; it's retired, so an agent from an older
@@ -75,7 +86,9 @@ const FAILED: u8 = 1;
 /// The agent holds no key yet: a client should log in through it.
 const EMPTY: u8 = 2;
 
-/// The folder sockets live in, made private to this user.
+/// The folder sockets live in. On Unix it's made private to this user; on
+/// Windows its permissions are left as they are, which for the default
+/// folder, in the user's own profile, are private already.
 pub fn socket_dir() -> Result<PathBuf, String> {
     let dir = if let Some(dir) = std::env::var_os("ENDORSE_AGENT_DIR") {
         PathBuf::from(dir)
@@ -272,14 +285,26 @@ fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
     stream.flush()
 }
 
-/// The next frame, or `None` when the other side closed cleanly.
-fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+/// The next frame, or `None` when the other side closed cleanly between
+/// frames. Its first byte is waited for up to `timeout`; from then on the
+/// whole frame must arrive within `timeout`, however it's split, so a
+/// sender can't keep the wait going a byte at a time.
+fn read_frame(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
     let mut len = [0u8; 4];
-    match stream.read_exact(&mut len) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    stream.set_read_timeout(Some(timeout))?;
+    loop {
+        match stream.read(&mut len[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
+    let deadline = Instant::now() + timeout;
+    read_by(stream, &mut len[1..], deadline)?;
     let len = u32::from_be_bytes(len) as usize;
     if len == 0 || len > MAX_FRAME {
         return Err(std::io::Error::new(
@@ -289,8 +314,32 @@ fn read_frame(stream: &mut UnixStream) -> std::io::Result<Option<Zeroizing<Vec<u
     }
     // Frames can carry inputs (a PIN, a code), so they're wiped after use.
     let mut payload = Zeroizing::new(vec![0u8; len]);
-    stream.read_exact(&mut payload)?;
+    read_by(stream, &mut payload, deadline)?;
     Ok(Some(payload))
+}
+
+/// Fills `buf` from `stream` before `deadline`.
+fn read_by(stream: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> std::io::Result<()> {
+    let mut at = 0;
+    while at < buf.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the frame didn't arrive in time",
+            ));
+        }
+        // A timeout below a millisecond could round to none, which waits
+        // for ever.
+        stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        match stream.read(&mut buf[at..]) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => at += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// What `info` reports about the agent's key.
@@ -331,6 +380,7 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
 /// Opens the profile's key from the inputs a client sent: the key, and
 /// when its login ends.
 pub type Opener<'a> = dyn FnMut(&[(String, Zeroizing<String>)]) -> Result<(Box<dyn KeySource>, Option<u64>), String>
+    + Send
     + 'a;
 
 /// The key the agent holds.
@@ -340,49 +390,187 @@ struct Held {
     expires_at: Option<u64>,
 }
 
-/// Serves on `listener`, opening the key with `open` when a client asks,
-/// until stopped or idle for `idle`; then removes the socket and exits.
-/// Clients are served one at a time, so two that find the agent empty
-/// can't both log in: the second finds the key already open.
-pub fn serve(listener: UnixListener, path: PathBuf, idle: Duration, open: &mut Opener<'_>) -> ! {
-    let last_used = Arc::new(AtomicU64::new(now()));
-    {
-        // The watchdog: exits once nothing has been asked for too long.
-        let last_used = last_used.clone();
-        let path = path.clone();
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
-                if now() >= last_used.load(Ordering::Relaxed) + idle.as_secs() {
-                    let _ = std::fs::remove_file(&path);
-                    std::process::exit(0);
+/// The key, if one is open, and what opens it.
+struct KeyState<'a, 'o> {
+    open: &'a mut Opener<'o>,
+    /// Shared, so a signature is made without holding the lock.
+    held: Option<Arc<Held>>,
+}
+
+impl KeyState<'_, '_> {
+    /// Drops a login that has ended; the next client logs in.
+    fn drop_ended(&mut self) {
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|h| h.expires_at.is_some_and(|t| now() >= t))
+        {
+            self.held = None;
+        }
+    }
+}
+
+/// When the agent was last asked something, and how many requests it is
+/// answering now.
+struct Activity {
+    /// Seconds since 1970.
+    last_used: u64,
+    busy: usize,
+}
+
+/// Whether the agent has had nothing to do for `idle` by `now`: it is
+/// answering no request, and the last one ended that long ago.
+fn idle_over(activity: &Activity, idle: Duration, now: u64) -> bool {
+    activity.busy == 0 && now >= activity.last_used.saturating_add(idle.as_secs())
+}
+
+/// What the agent's connections share.
+struct Agent<'a, 'o> {
+    idle: Duration,
+    io_timeout: Duration,
+    /// A login holds this lock until it ends, and every request that needs
+    /// the key takes it first, so a client that arrives during a login
+    /// waits for it and finds the key open: only one login happens at a
+    /// time.
+    key: Mutex<KeyState<'a, 'o>>,
+    activity: Mutex<Activity>,
+    connections: AtomicUsize,
+    /// Removes the socket and exits; a test's does nothing.
+    stop: &'a (dyn Fn() + Sync),
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic in one connection's request leaves the state as it was.
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Closes its connection's place among the [`MAX_CONNECTIONS`] when the
+/// connection ends, however it ends.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Marks a request as being answered while it lives, so the idle watchdog
+/// leaves the agent running.
+struct Busy<'a>(&'a Mutex<Activity>);
+
+impl<'a> Busy<'a> {
+    fn start(activity: &'a Mutex<Activity>) -> Self {
+        let mut a = lock(activity);
+        a.busy += 1;
+        a.last_used = now();
+        drop(a);
+        Self(activity)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        let mut a = lock(self.0);
+        a.busy -= 1;
+        a.last_used = now();
+    }
+}
+
+impl<'a, 'o> Agent<'a, 'o> {
+    fn new(
+        idle: Duration,
+        io_timeout: Duration,
+        open: &'a mut Opener<'o>,
+        stop: &'a (dyn Fn() + Sync),
+    ) -> Self {
+        Self {
+            idle,
+            io_timeout,
+            key: Mutex::new(KeyState { open, held: None }),
+            activity: Mutex::new(Activity {
+                last_used: now(),
+                busy: 0,
+            }),
+            connections: AtomicUsize::new(0),
+            stop,
+        }
+    }
+
+    /// Serves each connection on `listener` on a thread of its own, up to
+    /// [`MAX_CONNECTIONS`] at once; returns only if the listener fails.
+    fn run(&self, listener: UnixListener) {
+        std::thread::scope(|s| {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                // Only this loop adds to the count, so it can't pass the
+                // limit between the check and the add.
+                if self.connections.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    drop(stream);
+                    continue;
                 }
+                self.connections.fetch_add(1, Ordering::SeqCst);
+                let counted = Counted(&self.connections);
+                s.spawn(move || {
+                    let _counted = counted;
+                    self.connection(stream);
+                });
             }
         });
     }
-    let mut held: Option<Held> = None;
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-        while let Ok(Some(request)) = read_frame(&mut stream) {
-            last_used.store(now(), Ordering::Relaxed);
-            // A login that has ended is dropped; the next client logs in.
-            if held
-                .as_ref()
-                .is_some_and(|h| h.expires_at.is_some_and(|t| now() >= t))
-            {
-                held = None;
-            }
-            let (reply, stop) = answer(&request, &mut held, open, idle, &last_used);
+
+    /// Answers one client's requests until it closes the connection, waits
+    /// longer than the timeout between frames, or sends one too slowly.
+    fn connection(&self, mut stream: UnixStream) {
+        let _ = stream.set_write_timeout(Some(self.io_timeout));
+        while let Ok(Some(request)) = read_frame(&mut stream, self.io_timeout) {
+            let busy = Busy::start(&self.activity);
+            let (reply, stop) = self.answer(&request);
             let _ = write_frame(&mut stream, &reply);
+            drop(busy);
             if stop {
-                let _ = std::fs::remove_file(&path);
-                std::process::exit(0);
+                (self.stop)();
             }
         }
     }
-    let _ = std::fs::remove_file(&path);
+
+    /// Exits once the agent has had nothing to do for its idle time.
+    fn watch(&self) {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let activity = lock(&self.activity);
+            if idle_over(&activity, self.idle, now()) {
+                // Still holding the lock, so no request starts meanwhile.
+                (self.stop)();
+            }
+        }
+    }
+
+    /// The key, once any login in progress has ended; `None` if none is
+    /// open.
+    fn held(&self) -> Option<Arc<Held>> {
+        let mut state = lock(&self.key);
+        state.drop_ended();
+        state.held.clone()
+    }
+}
+
+/// Serves on `listener`, opening the key with `open` when a client asks,
+/// until stopped or idle for `idle`; then removes the socket and exits.
+/// Clients are served at once, each on its own connection; only one login
+/// happens at a time, and a client that finds the agent empty while
+/// another logs in waits for it and finds the key open.
+pub fn serve(listener: UnixListener, path: PathBuf, idle: Duration, open: &mut Opener<'_>) -> ! {
+    let stop = || {
+        let _ = std::fs::remove_file(&path);
+        std::process::exit(0);
+    };
+    let agent = Agent::new(idle, IO_TIMEOUT, open, &stop);
+    std::thread::scope(|s| {
+        s.spawn(|| agent.watch());
+        // Only a listener that fails ends this; nothing more can be served.
+        agent.run(listener);
+        stop();
+    });
     std::process::exit(0)
 }
 
@@ -394,88 +582,96 @@ fn failed(message: &str) -> Vec<u8> {
     out
 }
 
-/// The reply to one request, and whether to stop afterwards.
-fn answer(
-    request: &[u8],
-    held: &mut Option<Held>,
-    open: &mut Opener<'_>,
-    idle: Duration,
-    last_used: &AtomicU64,
-) -> (Vec<u8>, bool) {
-    match request.split_first() {
-        Some((&OP_INFO, [])) => {
-            let Some(h) = held else {
-                return (vec![EMPTY], false);
-            };
-            // OK, key type, login end, idle end, public key, certificates.
-            let mut out = vec![OK, algorithm_code(h.key.key_algorithm())];
-            out.extend_from_slice(&h.expires_at.unwrap_or(0).to_be_bytes());
-            let idle_until = last_used.load(Ordering::Relaxed) + idle.as_secs();
-            out.extend_from_slice(&idle_until.to_be_bytes());
-            let public = h.key.public_key();
-            out.extend_from_slice(&(public.len() as u32).to_be_bytes());
-            out.extend_from_slice(public);
-            out.extend_from_slice(&(h.chain.len() as u16).to_be_bytes());
-            for der in &h.chain {
-                out.extend_from_slice(&(der.len() as u32).to_be_bytes());
-                out.extend_from_slice(der);
-            }
-            (out, false)
+impl Agent<'_, '_> {
+    /// The reply to one request, and whether to stop afterwards.
+    fn answer(&self, request: &[u8]) -> (Vec<u8>, bool) {
+        match request.split_first() {
+            Some((&OP_INFO, [])) => (self.info(), false),
+            Some((&OP_SIGN_REQUEST, payload)) => (self.sign(payload), false),
+            Some((&OP_OPEN, inputs)) => (self.log_in(inputs), false),
+            Some((&OP_STOP, [])) => (vec![OK], true),
+            _ => (failed("unknown request"), false),
         }
-        Some((&OP_SIGN_REQUEST, payload)) => {
-            let Some(h) = held else {
-                return (vec![EMPTY], false);
-            };
-            let (scheme, request) = match decode_request(payload) {
-                Ok(r) => r,
-                Err(e) => return (failed(e), false),
-            };
-            if let Err(e) = request::check::<RustCrypto>(&request, scheme, h.key.as_ref()) {
-                return (failed(&e.to_string()), false);
-            }
-            match h.key.sign_request(scheme, &request) {
-                Ok(signature) => {
-                    let mut out = vec![OK];
-                    out.extend_from_slice(&signature);
-                    (out, false)
-                }
-                Err(e) => (failed(&e.to_string()), false),
-            }
+    }
+
+    fn info(&self) -> Vec<u8> {
+        let Some(h) = self.held() else {
+            return vec![EMPTY];
+        };
+        // OK, key type, login end, idle end, public key, certificates.
+        let mut out = vec![OK, algorithm_code(h.key.key_algorithm())];
+        out.extend_from_slice(&h.expires_at.unwrap_or(0).to_be_bytes());
+        let idle_until = lock(&self.activity).last_used + self.idle.as_secs();
+        out.extend_from_slice(&idle_until.to_be_bytes());
+        let public = h.key.public_key();
+        out.extend_from_slice(&(public.len() as u32).to_be_bytes());
+        out.extend_from_slice(public);
+        out.extend_from_slice(&(h.chain.len() as u16).to_be_bytes());
+        for der in &h.chain {
+            out.extend_from_slice(&(der.len() as u32).to_be_bytes());
+            out.extend_from_slice(der);
         }
-        Some((&OP_OPEN, inputs)) => {
-            if held.is_some() {
-                // Someone else logged in first; these inputs aren't needed.
-                return (vec![OK], false);
-            }
-            let inputs = match std::str::from_utf8(inputs)
-                .map_err(|_| "malformed inputs".to_string())
-                .and_then(decode_inputs)
-            {
-                Ok(i) => i,
-                Err(e) => return (failed(&e), false),
-            };
-            let opened = open(&inputs).and_then(|(key, expires_at)| {
-                let chain = key
-                    .certificates()
-                    .iter()
-                    .map(|c| c.to_der().map_err(|e| e.to_string()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Held {
-                    key,
-                    chain,
-                    expires_at,
-                })
-            });
-            match opened {
-                Ok(h) => {
-                    *held = Some(h);
-                    (vec![OK], false)
-                }
-                Err(e) => (failed(&e), false),
-            }
+        out
+    }
+
+    /// Signs a request once it's checked, without holding the key's lock,
+    /// so clients sign at once.
+    fn sign(&self, payload: &[u8]) -> Vec<u8> {
+        let Some(h) = self.held() else {
+            return vec![EMPTY];
+        };
+        let (scheme, request) = match decode_request(payload) {
+            Ok(r) => r,
+            Err(e) => return failed(e),
+        };
+        if let Err(e) = request::check::<RustCrypto>(&request, scheme, h.key.as_ref()) {
+            return failed(&e.to_string());
         }
-        Some((&OP_STOP, [])) => (vec![OK], true),
-        _ => (failed("unknown request"), false),
+        match h.key.sign_request(scheme, &request) {
+            Ok(signature) => {
+                let mut out = vec![OK];
+                out.extend_from_slice(&signature);
+                out
+            }
+            Err(e) => failed(&e.to_string()),
+        }
+    }
+
+    /// Opens the key with a client's inputs, holding the key's lock until
+    /// the login ends.
+    fn log_in(&self, inputs: &[u8]) -> Vec<u8> {
+        let mut state = lock(&self.key);
+        state.drop_ended();
+        if state.held.is_some() {
+            // Someone else logged in first; these inputs aren't needed.
+            return vec![OK];
+        }
+        let inputs = match std::str::from_utf8(inputs)
+            .map_err(|_| "malformed inputs".to_string())
+            .and_then(decode_inputs)
+        {
+            Ok(i) => i,
+            Err(e) => return failed(&e),
+        };
+        let opened = (state.open)(&inputs).and_then(|(key, expires_at)| {
+            let chain = key
+                .certificates()
+                .iter()
+                .map(|c| c.to_der().map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Held {
+                key,
+                chain,
+                expires_at,
+            })
+        });
+        match opened {
+            Ok(h) => {
+                state.held = Some(Arc::new(h));
+                vec![OK]
+            }
+            Err(e) => failed(&e),
+        }
     }
 }
 
@@ -509,7 +705,7 @@ pub fn running(path: &Path) -> bool {
 /// Sends one request and returns the reply.
 fn call(stream: &mut UnixStream, request: &[u8]) -> Result<Reply, String> {
     write_frame(stream, request).map_err(|e| format!("talking to the agent: {e}"))?;
-    let reply = read_frame(stream)
+    let reply = read_frame(stream, IO_TIMEOUT)
         .map_err(|e| format!("talking to the agent: {e}"))?
         .ok_or("the agent closed the connection")?;
     match reply.split_first() {
@@ -954,13 +1150,14 @@ mod tests {
         let mut open = |_: &[(String, Zeroizing<String>)]| -> Result<(Box<dyn KeySource>, Option<u64>), String> {
             Err("not in this test".into())
         };
-        let (reply, stop) = answer(
-            request,
-            held,
-            &mut open,
-            Duration::from_secs(60),
-            &AtomicU64::new(now()),
-        );
+        let stop = || panic!("nothing stops the agent in this test");
+        let agent = Agent::new(Duration::from_secs(60), IO_TIMEOUT, &mut open, &stop);
+        lock(&agent.key).held = held.take().map(Arc::new);
+        let (reply, stop) = agent.answer(request);
+        *held = lock(&agent.key)
+            .held
+            .take()
+            .map(|h| Arc::into_inner(h).expect("no one else holds the key"));
         assert!(!stop);
         reply
     }
@@ -1030,5 +1227,259 @@ mod tests {
         let back: Vec<(&str, &str)> = back.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
         assert_eq!(back, [("pin", "12=34\nx"), ("otp", ""), ("é", "ü")]);
         assert!(decode_inputs("zz=00\n").is_err());
+    }
+
+    // ---- serving ----
+
+    /// The longest any test waits for the agent: well past what each
+    /// should take, so a broken agent fails the test rather than hang it.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// A fresh socket path for a test: short, since socket paths are.
+    fn socket(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("endorse-a{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.sock"));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// An agent on a thread of its own, serving at a fresh socket with
+    /// `io_timeout`, opening the fixture key with `open`; it serves until
+    /// the tests end.
+    fn start(
+        name: &str,
+        io_timeout: Duration,
+        mut open: impl FnMut(&[(String, Zeroizing<String>)]) -> Opened + Send + 'static,
+    ) -> PathBuf {
+        let path = socket(name);
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let stop = || {};
+            let agent = Agent::new(Duration::from_secs(3600), io_timeout, &mut open, &stop);
+            agent.run(listener);
+        });
+        path
+    }
+
+    /// What an opener gives: the key, and when its login ends.
+    type Opened = Result<(Box<dyn KeySource>, Option<u64>), String>;
+
+    /// Opens the fixture key, taking `takes` and counting each login.
+    fn counting(
+        logins: Arc<AtomicUsize>,
+        takes: Duration,
+    ) -> impl FnMut(&[(String, Zeroizing<String>)]) -> Opened + Send + 'static {
+        move |_| {
+            logins.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(takes);
+            Ok((Box::new(fixture_key()) as Box<dyn KeySource>, None))
+        }
+    }
+
+    fn client(path: &Path) -> UnixStream {
+        let stream = UnixStream::connect(path).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        stream
+    }
+
+    /// Sends `request` and waits up to [`WAIT`] for the reply.
+    fn ask(stream: &mut UnixStream, request: &[u8]) -> Vec<u8> {
+        write_frame(stream, request).unwrap();
+        read_frame(stream, WAIT)
+            .unwrap()
+            .expect("an answer, not a closed connection")
+            .to_vec()
+    }
+
+    /// Whether the agent closed `stream` within [`WAIT`], reading (and
+    /// throwing away) anything it sent first; how long that took.
+    fn closed_within_wait(stream: &mut UnixStream) -> (bool, Duration) {
+        let started = Instant::now();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut buf = [0u8; 64];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => return (true, started.elapsed()),
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return (false, started.elapsed());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                // Windows may report a closed socket as reset.
+                Err(_) => return (true, started.elapsed()),
+            }
+        }
+    }
+
+    fn open_request() -> Vec<u8> {
+        let mut request = vec![OP_OPEN];
+        request.extend_from_slice(encode_inputs(std::iter::empty()).as_bytes());
+        request
+    }
+
+    #[test]
+    fn two_clients_are_answered_while_the_first_stays_connected() {
+        let logins = Arc::new(AtomicUsize::new(0));
+        let path = start("two", IO_TIMEOUT, counting(logins.clone(), Duration::ZERO));
+        let mut first = client(&path);
+        assert_eq!(ask(&mut first, &[OP_INFO]), [EMPTY]);
+        assert_eq!(ask(&mut first, &open_request()), [OK]);
+        // The first keeps its connection, as a run does; the second is
+        // answered all the same, and then the first again.
+        let mut second = client(&path);
+        assert_eq!(ask(&mut second, &[OP_INFO])[0], OK);
+        assert_eq!(ask(&mut first, &[OP_INFO])[0], OK);
+        assert_eq!(ask(&mut second, &[OP_INFO])[0], OK);
+        assert_eq!(logins.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_client_that_sends_part_of_a_frame_holds_no_one_up_and_is_dropped() {
+        let timeout = Duration::from_secs(2);
+        let path = start("part", timeout, counting(Arc::default(), Duration::ZERO));
+        let mut stalled = client(&path);
+        stalled.write_all(&[0, 0, 0, 9, OP_INFO]).unwrap();
+        let sent = Instant::now();
+
+        let mut other = client(&path);
+        assert_eq!(ask(&mut other, &[OP_INFO]), [EMPTY]);
+        assert!(sent.elapsed() < timeout, "{:?}", sent.elapsed());
+
+        let (closed, _) = closed_within_wait(&mut stalled);
+        assert!(closed, "the stalled client is dropped");
+        let waited = sent.elapsed();
+        assert!(waited >= timeout - Duration::from_millis(100), "{waited:?}");
+        // The agent still serves. (The other connection has been idle as
+        // long, so it's gone too.)
+        assert_eq!(ask(&mut client(&path), &[OP_INFO]), [EMPTY]);
+    }
+
+    #[test]
+    fn a_frame_must_arrive_whole_within_the_timeout_of_its_first_byte() {
+        // Each byte comes well within the timeout of the last, but the
+        // frame takes three times the timeout in all.
+        let timeout = Duration::from_millis(600);
+        let path = start("drip", timeout, counting(Arc::default(), Duration::ZERO));
+        let mut dripping = client(&path);
+        let mut writer = dripping.try_clone().unwrap();
+        let started = Instant::now();
+        let drip = std::thread::spawn(move || {
+            for byte in [0, 0, 0, 8, OP_INFO, 0, 0, 0, 0, 0, 0, 0] {
+                if writer.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        let (closed, _) = closed_within_wait(&mut dripping);
+        let took = started.elapsed();
+        assert!(closed, "dropped, not answered");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        drip.join().unwrap();
+    }
+
+    #[test]
+    fn an_idle_connection_is_dropped_after_the_timeout() {
+        let timeout = Duration::from_millis(500);
+        let path = start("idle", timeout, counting(Arc::default(), Duration::ZERO));
+        let mut idle = client(&path);
+        assert_eq!(ask(&mut idle, &[OP_INFO]), [EMPTY]);
+        let (closed, took) = closed_within_wait(&mut idle);
+        assert!(closed);
+        assert!(took >= timeout - Duration::from_millis(100), "{took:?}");
+    }
+
+    #[test]
+    fn the_33rd_connection_is_closed_at_once() {
+        let path = start("many", IO_TIMEOUT, counting(Arc::default(), Duration::ZERO));
+        let mut held: Vec<UnixStream> = (0..MAX_CONNECTIONS)
+            .map(|_| {
+                let mut c = client(&path);
+                // Answered, so the agent counts it.
+                assert_eq!(ask(&mut c, &[OP_INFO]), [EMPTY]);
+                c
+            })
+            .collect();
+        let mut extra = client(&path);
+        // It may get the request in before it's closed; no answer comes.
+        let _ = write_frame(&mut extra, &[OP_INFO]);
+        let (closed, took) = closed_within_wait(&mut extra);
+        assert!(closed, "the 33rd is closed");
+        assert!(took < WAIT / 2, "{took:?}");
+
+        // Once one leaves, another is served.
+        drop(held.pop());
+        let limit = Instant::now() + WAIT;
+        loop {
+            let mut c = client(&path);
+            if write_frame(&mut c, &[OP_INFO]).is_ok()
+                && let Ok(Some(reply)) = read_frame(&mut c, WAIT)
+            {
+                assert_eq!(*reply, [EMPTY]);
+                break;
+            }
+            assert!(Instant::now() < limit, "no place came free");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn two_clients_that_arrive_together_log_in_once() {
+        let logins = Arc::new(AtomicUsize::new(0));
+        let path = start(
+            "login",
+            IO_TIMEOUT,
+            counting(logins.clone(), Duration::from_millis(500)),
+        );
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let both: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, gate) = (path.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let mut c = client(&path);
+                    gate.wait();
+                    ask(&mut c, &open_request())
+                })
+            })
+            .collect();
+
+        // A client that asks while the login is under way waits for it and
+        // finds the key open, rather than being told to log in itself.
+        let limit = Instant::now() + WAIT;
+        while logins.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < limit, "no login started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut during = client(&path);
+        assert_eq!(ask(&mut during, &[OP_INFO])[0], OK);
+
+        for c in both {
+            assert_eq!(c.join().unwrap(), [OK]);
+        }
+        assert_eq!(logins.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_idle_watchdog_waits_for_requests_being_answered() {
+        let idle = Duration::from_secs(60);
+        let quiet = Activity {
+            last_used: 1000,
+            busy: 0,
+        };
+        assert!(!idle_over(&quiet, idle, 1059));
+        assert!(idle_over(&quiet, idle, 1060));
+        // A request that began long ago, such as a slow login, is still
+        // being answered.
+        let busy = Activity {
+            last_used: 1000,
+            busy: 1,
+        };
+        assert!(!idle_over(&busy, idle, 5000));
     }
 }

@@ -13,9 +13,11 @@
 //!    itself. Those asked for while a list is in flight form the next.
 //!
 //! Before a signature is used, the proof that comes with it is checked: the
-//! server's audit log line for it, the line's place in the log's Merkle
-//! tree, and the checkpoint the tree's root is signed in ([`crate::tlog`]),
-//! with every key the profile's `log_key` pins when it has any.
+//! server's audit log line for it, which must name the key asked for and
+//! the digest of the file the request signs, the line's place in the log's
+//! Merkle tree, and the checkpoint the tree's root is signed in
+//! ([`crate::tlog`]), with every key the profile's `log_key` pins when it
+//! has any.
 //!
 //! [`RemoteLog`] asks about the log itself, with no key needed: its keys and
 //! latest checkpoint (`GET /v1/log`), and the proof that it still starts
@@ -25,7 +27,10 @@
 //! The caller proves who it is with a bearer token: one it was given, or
 //! GitHub Actions' ID token made out to the server's URL, which only that
 //! server can use. Tokens and the configured header values are credentials:
-//! no error from here quotes one. HTTP goes through
+//! no error from here quotes one. Text the server writes (its messages, its
+//! keys' names) reaches the person only through [`one_line`], so a server,
+//! or anything answering in its place, can't act on their terminal or
+//! start a line of its own. HTTP goes through
 //! [`Web`](crate::web::Web), which the caller provides; every request goes
 //! to the server, or for GitHub's token to the runner's ID token URL.
 
@@ -43,7 +48,7 @@ use zeroize::Zeroizing;
 use crate::request::Request as SignRequest;
 use crate::tlog::{self, Checkpoint, Hash, Verifier};
 use crate::web::{Method, Request, Response, Web, percent_encode};
-use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme};
+use crate::{DigestAlgorithm, Error, KeyAlgorithm, KeySource, Scheme, one_line};
 
 /// How long one signature may take, ticket and all, before it is withdrawn.
 const LIMIT_SECS: u64 = 30 * 60;
@@ -204,9 +209,10 @@ impl<W: Web> RemoteKey<W> {
             .get("keys")
             .and_then(Value::as_array)
             .ok_or_else(|| client.unexpected("its list of keys"))?;
-        let names: Vec<&str> = keys
+        let names: Vec<String> = keys
             .iter()
             .filter_map(|k| k.get("name").and_then(Value::as_str))
+            .map(one_line)
             .collect();
         let Some(entry) = keys
             .iter()
@@ -349,10 +355,10 @@ impl<W: Web> Client<W> {
         loop {
             let request = self.request(method, url, &token, body, idempotency_key);
             let response = self.web.send(&request).map_err(|e| {
-                Error::Provider(self.hide_secrets(&format!(
+                Error::Provider(one_line(&self.hide_secrets(&format!(
                     "can't reach the signing server at {}: {e}",
                     self.server
-                )))
+                ))))
             })?;
             match response.status {
                 401 if !refreshed && matches!(self.source, TokenSource::GitHubActions { .. }) => {
@@ -435,12 +441,13 @@ impl<W: Web> Client<W> {
         }
     }
 
-    /// An error with the server's own message.
+    /// An error with the server's own message, on one line and with
+    /// nothing in it that could act on a terminal.
     fn server_error(&self, message: &str) -> Error {
         let message: String = message.chars().take(MAX_MESSAGE).collect();
         Error::Provider(format!(
             "the signing server: {}",
-            self.hide_secrets(&message)
+            one_line(&self.hide_secrets(&message))
         ))
     }
 
@@ -484,24 +491,26 @@ impl<W: Web> Client<W> {
 }
 
 impl<W: Web> RemoteKey<W> {
-    /// Each item's signature in a finished ticket of `sent` items, in
+    /// Each item's signature in a finished ticket of the items `sent`, in
     /// order; an error for all of them when the ticket holds another
     /// number of items.
     fn signatures(
         &self,
         reply: &Map<String, Value>,
-        sent: usize,
+        sent: &[Arc<Call>],
     ) -> Result<Vec<Result<Vec<u8>, Error>>, Error> {
         match reply.get("items").and_then(Value::as_array) {
-            Some(items) if items.len() == sent => {
-                Ok(items.iter().map(|item| self.signature(item)).collect())
-            }
+            Some(items) if items.len() == sent.len() => Ok(items
+                .iter()
+                .zip(sent)
+                .map(|(item, call)| self.signature(item, call))
+                .collect()),
             _ => Err(self.client.unexpected("its finished ticket")),
         }
     }
 
-    /// The signature in one item of a finished ticket.
-    fn signature(&self, item: &Value) -> Result<Vec<u8>, Error> {
+    /// The signature in one item of a finished ticket, the answer to `call`.
+    fn signature(&self, item: &Value, call: &Call) -> Result<Vec<u8>, Error> {
         let client = &self.client;
         match item.get("state").and_then(Value::as_str) {
             Some("done") => {
@@ -510,7 +519,7 @@ impl<W: Web> RemoteKey<W> {
                     .and_then(Value::as_str)
                     .and_then(|b| Base64::decode_vec(b).ok())
                     .ok_or_else(|| client.unexpected("the signature"))?;
-                self.check_recorded(item, &signature)?;
+                self.check_recorded(item, &signature, call.file_digest.as_deref())?;
                 Ok(signature)
             }
             Some("failed") => Err(client.server_error(
@@ -523,13 +532,20 @@ impl<W: Web> RemoteKey<W> {
     }
 
     /// Checks the proof in a done item's `log` that `signature` was written
-    /// to the server's audit log: its line records this signature, and the
-    /// line is in the tree whose root the checkpoint signs. Then keeps the
-    /// checkpoint, if it covers more of the log than the one held. With
-    /// `log_key`, the checkpoint must be signed by every key it pins. With
-    /// none, the checkpoint's signatures can't be checked, and an item with
-    /// no proof is taken as servers before the log had proofs sent it.
-    fn check_recorded(&self, item: &Value, signature: &[u8]) -> Result<(), Error> {
+    /// to the server's audit log: its line records this signature, made
+    /// with the key asked for over the file whose digest (in hex) is
+    /// `file_digest`, and the line is in the tree whose root the checkpoint
+    /// signs. Then keeps the checkpoint, if it covers more of the log than
+    /// the one held. With `log_key`, the checkpoint must be signed by every
+    /// key it pins. With none, the checkpoint's signatures can't be
+    /// checked, and an item with no proof is taken as servers before the
+    /// log had proofs sent it.
+    fn check_recorded(
+        &self,
+        item: &Value,
+        signature: &[u8],
+        file_digest: Option<&str>,
+    ) -> Result<(), Error> {
         let not_proved = |why: &str| {
             Error::Provider(self.client.hide_secrets(&format!(
                 "the signing server's answer doesn't prove the signature was recorded in its \
@@ -579,6 +595,20 @@ impl<W: Web> RemoteKey<W> {
             .and_then(|b| Base64::decode_vec(b).ok());
         if logged.as_deref() != Some(signature) {
             return Err(not_proved("its log line records another signature"));
+        }
+        // A line that records this signature for another request would
+        // prove nothing about this one.
+        if record.get("key").and_then(Value::as_str) != Some(self.key.as_str()) {
+            return Err(not_proved("its log line is for another key"));
+        }
+        let logged_digest = record.get("file_digest").and_then(Value::as_str);
+        if !matches!(
+            (logged_digest, file_digest),
+            (Some(logged), Some(asked)) if logged.eq_ignore_ascii_case(asked)
+        ) {
+            return Err(not_proved(
+                "its log line is for another file's digest than the one this request signs",
+            ));
         }
 
         let text = if self.log_keys.is_empty() {
@@ -651,6 +681,7 @@ impl<W: Web> KeySource for RemoteKey<W> {
         }
         let call = Arc::new(Call {
             item: item(scheme, request)?,
+            file_digest: request.file_digest(scheme).ok().map(|d| hex(&d)),
             state: Mutex::new(CallState::Waiting),
             changed: Condvar::new(),
         });
@@ -700,6 +731,10 @@ impl<W: Web> KeySource for RemoteKey<W> {
 /// One caller's item, waiting to be sent in a list, and then its result.
 struct Call {
     item: Value,
+    /// The digest of the file the request signs, in hex, which the log
+    /// line that proves the signature must hold; `None` when the request's
+    /// content can't be read for it, so no line can prove it.
+    file_digest: Option<String>,
     state: Mutex<CallState>,
     changed: Condvar,
 }
@@ -796,8 +831,7 @@ impl<W: Web> RemoteKey<W> {
             None => gathering.gatherer = false,
         }
         drop(gathering);
-        let items: Vec<&Value> = list.0.iter().map(|call| &call.item).collect();
-        match self.send_list(&items) {
+        match self.send_list(&list.0) {
             Ok(results) => {
                 for (call, result) in list.0.iter().zip(results) {
                     call.finish(result);
@@ -811,9 +845,11 @@ impl<W: Web> RemoteKey<W> {
         }
     }
 
-    /// Sends `items` as one request and follows its ticket until it
-    /// finishes: each item's result, or the error that ended the request.
-    fn send_list(&self, items: &[&Value]) -> Result<Vec<Result<Vec<u8>, Error>>, Error> {
+    /// Sends the items of `calls` as one request and follows its ticket
+    /// until it finishes: each item's result, or the error that ended the
+    /// request.
+    fn send_list(&self, calls: &[Arc<Call>]) -> Result<Vec<Result<Vec<u8>, Error>>, Error> {
+        let items: Vec<&Value> = calls.iter().map(|call| &call.item).collect();
         let body = json!({ "items": items }).to_string().into_bytes();
         let idempotency_key = idempotency_key()?;
         let client = &self.client;
@@ -825,7 +861,7 @@ impl<W: Web> RemoteKey<W> {
         loop {
             if response.status == 200 {
                 let reply = client.expect(&response, 200)?;
-                return self.signatures(&reply, items.len());
+                return self.signatures(&reply, calls);
             }
             let reply = client.expect(&response, 202)?;
             let ticket = reply
@@ -956,8 +992,9 @@ impl<W: Web> RemoteLog<W> {
                 Verifier::parse(text).map_err(|e| {
                     Error::Provider(format!(
                         "the signing server at {} gave a key for its audit log that endorse \
-                         can't read: {e}",
-                        client.server
+                         can't read: {}",
+                        client.server,
+                        one_line(&e.to_string())
                     ))
                 })
             })
@@ -965,16 +1002,16 @@ impl<W: Web> RemoteLog<W> {
         let name = keys[0].name();
         if let Some(other) = keys.iter().find(|k| k.name() != name) {
             return Err(Error::Provider(format!(
-                "the signing server at {} gave keys for its audit log with different names, {:?} \
-                 and {:?}, where a log has one",
+                "the signing server at {} gave keys for its audit log with different names, \"{}\" \
+                 and \"{}\", where a log has one",
                 client.server,
-                name,
-                other.name()
+                one_line(name),
+                one_line(other.name())
             )));
         }
         for pinned in &self.log_keys {
             if !keys.contains(pinned) {
-                let stated: Vec<String> = keys.iter().map(Verifier::describe).collect();
+                let stated: Vec<String> = keys.iter().map(|k| one_line(&k.describe())).collect();
                 return Err(Error::Provider(format!(
                     "the signing server at {} gives {} as its audit log's keys, but the profile's \
                      `log_key` pins {}, which isn't among them: the server's log isn't the one \
@@ -992,8 +1029,12 @@ impl<W: Web> RemoteLog<W> {
             ))
         };
         // Every pinned key is among these, so the note is signed by each.
-        let text = tlog::open_note_by_all(note, &keys.iter().collect::<Vec<_>>())
-            .map_err(|e| bad(format!("doesn't open with the keys it gave: {e}")))?;
+        let text = tlog::open_note_by_all(note, &keys.iter().collect::<Vec<_>>()).map_err(|e| {
+            bad(format!(
+                "doesn't open with the keys it gave: {}",
+                one_line(&e.to_string())
+            ))
+        })?;
         let checkpoint =
             Checkpoint::parse(text).map_err(|e| bad(format!("endorse can't read: {e}")))?;
         if checkpoint.origin != name {
@@ -1254,6 +1295,11 @@ fn seconds(response: &Response) -> Option<u64> {
     }
     let secs = value.parse::<u64>().unwrap_or(MAX_WAIT_SECS);
     Some(secs.clamp(MIN_WAIT_SECS, MAX_WAIT_SECS))
+}
+
+/// `bytes` in lowercase hex, as a signer's audit log writes a digest.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn now() -> u64 {
