@@ -218,6 +218,9 @@ pub struct Watch {
     /// How many times a key was opened, by any thread.
     pub opens: AtomicUsize,
     pub open_fails: AtomicBool,
+    /// When set, the error a failed signature or opening gives instead of
+    /// its own.
+    pub error_text: Mutex<Option<String>>,
     /// When not zero, when each key's login is said to end.
     pub expires_at: AtomicU64,
     /// When not zero, how many milliseconds each opening takes.
@@ -281,7 +284,10 @@ impl KeySource for Watched {
             panic!("the test made the key panic");
         }
         if self.watch.fail.load(Ordering::SeqCst) {
-            return Err(CoreError::Provider("the token was unplugged".into()));
+            let text = self.watch.error_text.lock().unwrap().clone();
+            return Err(CoreError::Provider(
+                text.unwrap_or_else(|| "the token was unplugged".into()),
+            ));
         }
         self.watch.signed.fetch_add(1, Ordering::SeqCst);
         self.inner.sign_request(scheme, request)
@@ -407,7 +413,8 @@ impl Setup {
                         ms => std::thread::sleep(Duration::from_millis(ms)),
                     }
                     if watch.open_fails.load(Ordering::SeqCst) {
-                        return Err("the card was taken out".into());
+                        let text = watch.error_text.lock().unwrap().clone();
+                        return Err(text.unwrap_or_else(|| "the card was taken out".into()));
                     }
                     Ok(match watch.expires_at.load(Ordering::SeqCst) {
                         0 => reported,

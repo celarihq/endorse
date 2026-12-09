@@ -30,7 +30,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use endorse_core::DigestAlgorithm;
 use endorse_core::backend::{CryptoBackend, RustCrypto};
 use endorse_core::tlog::{self, Algorithm, Checkpoint, Hash, Signer, Tree, Verifier};
-use endorse_keys::redact;
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
@@ -242,12 +241,12 @@ impl Log {
     /// waits and goes with the next group, whose checkpoint it shares. A
     /// line that can't be written is reported through `notes`, leaves the
     /// log broken, and gives `None`.
-    pub fn write(&self, mut fields: Map<String, Value>, notes: &dyn Fn(&str)) -> Option<Receipt> {
-        // Whatever the line quotes (a key's name, a reason, a claim) may
-        // hold a value the server filled in from its environment.
-        for value in fields.values_mut() {
-            redact_strings(value);
-        }
+    ///
+    /// The line is written as given. Its callers hide filled-in values in
+    /// the error text they put in it, where that text is made: hiding them
+    /// here would also change what a caller sent, which would tell the
+    /// caller when a guess was a secret, and could change a signature.
+    pub fn write(&self, fields: Map<String, Value>, notes: &dyn Fn(&str)) -> Option<Receipt> {
         let mut lines = lock(&self.lines);
         let number = lines.next;
         lines.next += 1;
@@ -723,16 +722,6 @@ fn check_checkpoint(note: &str, verifiers: &[Verifier], tree: &Tree) -> Result<C
         ));
     }
     Ok(checkpoint)
-}
-
-/// Every string in `value`, however deep, through [`redact::text`].
-fn redact_strings(value: &mut Value) {
-    match value {
-        Value::String(s) => *s = redact::text(s),
-        Value::Array(values) => values.iter_mut().for_each(redact_strings),
-        Value::Object(map) => map.values_mut().for_each(redact_strings),
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
 }
 
 /// Lowercase hex of the SHA-256 of `bytes`.

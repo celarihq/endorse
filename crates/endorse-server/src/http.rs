@@ -653,7 +653,7 @@ fn item(wire: WireItem) -> Result<Item, String> {
         let names: Vec<&str> = SCHEMES.iter().map(|(name, _)| *name).collect();
         format!(
             "the scheme {:?} isn't one of {}",
-            wire.scheme,
+            short(&wire.scheme),
             names.join(", ")
         )
     })?;
@@ -664,8 +664,9 @@ fn item(wire: WireItem) -> Result<Item, String> {
         "minisign-global" => &["hash", "signature", "trusted_comment"],
         _ => {
             return Err(format!(
-                "the format {format:?} isn't \"authenticode\", \"minisign-hash\" or \
-                 \"minisign-global\""
+                "the format {:?} isn't \"authenticode\", \"minisign-hash\" or \
+                 \"minisign-global\"",
+                short(format)
             ));
         }
     };
@@ -712,6 +713,12 @@ fn item(wire: WireItem) -> Result<Item, String> {
     })
 }
 
+/// The first 64 characters of `text`, a caller's own, to echo back in an
+/// answer, as [`endorse_core::oidc`] cuts the token header's values.
+fn short(text: &str) -> String {
+    text.chars().take(64).collect()
+}
+
 /// A key as `GET /v1/keys` lists it; `None` for a key of a type the wire
 /// has no name for, which no client could use.
 fn key_json(key: &KeyInfo) -> Option<Value> {
@@ -735,8 +742,8 @@ fn ticket(view: TicketView) -> Answer {
         .iter()
         .map(|item| match item {
             ItemState::Waiting => json!({ "state": "waiting" }),
-            // The line goes as it is in the log, already through
-            // `redact::text`: any change would spoil its proof.
+            // The line goes as it is in the log: any change would spoil
+            // its proof.
             ItemState::Done { signature, receipt } => json!({
                 "state": "done",
                 "signature": Base64::encode_string(signature),
@@ -752,9 +759,10 @@ fn ticket(view: TicketView) -> Answer {
                     "checkpoint": receipt.checkpoint,
                 },
             }),
+            // Hidden where it was made, by the key's worker.
             ItemState::Failed { message } => json!({
                 "state": "failed",
-                "message": redact::text(message),
+                "message": message,
             }),
         })
         .collect();
@@ -802,9 +810,12 @@ fn unauthenticated(mut answer: Answer) -> Answer {
     answer
 }
 
-/// `{"error": message}`, with any value the server filled in hidden.
+/// `{"error": message}`, as it is. Values the server filled in are hidden
+/// where an error from its own work is made into text; hiding them here
+/// would also change what the caller sent, and so tell the caller when a
+/// guess it sent was one of them.
 fn error(status: StatusCode, message: &str) -> Answer {
-    json(status, &json!({ "error": redact::text(message) }))
+    json(status, &json!({ "error": message }))
 }
 
 fn json(status: StatusCode, body: &Value) -> Answer {

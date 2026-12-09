@@ -123,6 +123,49 @@ fn the_client_checks_the_proof_against_the_logs_keys() {
     assert_eq!(key.log_checkpoint(), None);
 }
 
+/// A signature or a file digest that happens to hold a value filled in is
+/// logged and given as it is: anything else would no longer be the
+/// signature, and the client would reject a good one.
+#[test]
+fn generated_values_are_logged_as_they_are() {
+    use endorse_core::tlog::Signer;
+
+    let setup = Setup::new("client-intact");
+    let running = Running::start(&setup, &config(), LONG);
+    let key_file = crate::audit::beside(&setup.log_path(), "key");
+    let log_keys: Vec<_> = std::fs::read_to_string(key_file)
+        .unwrap()
+        .lines()
+        .map(|l| Signer::parse(l).unwrap().verifier())
+        .collect();
+    let pinned = RemoteOptions {
+        log_keys,
+        ..options(&running, "rsa")
+    };
+    let key = RemoteKey::open(ServiceWeb::new(), &pinned).unwrap();
+    sign_authenticode(&key, Some("My App")).unwrap();
+    let first = setup.log_lines().pop().unwrap();
+    let signature = first["signature"].as_str().unwrap().to_string();
+    let digest = first["file_digest"].as_str().unwrap().to_string();
+
+    // An RSA PKCS#1 v1.5 signature of the same request is the same again,
+    // so the next one holds these. Labels unique to this test: the record
+    // of values filled in is the whole process's.
+    endorse_keys::redact::note("${env.INTACT_TEST_SIGNATURE}", &signature[40..56]);
+    endorse_keys::redact::note("${env.INTACT_TEST_DIGEST}", &digest[16..32]);
+    // The client checks that the receipt's line records this signature.
+    sign_authenticode(&key, Some("My App")).unwrap();
+    drop(running);
+
+    let lines = setup.log_lines();
+    assert_eq!(lines.len(), 2);
+    let second = &lines[1];
+    assert_eq!(second["event"], "signed");
+    assert_eq!(second["signature"], signature);
+    assert_eq!(second["file_digest"], digest);
+    assert_eq!(verify(&setup.log_path()), Ok(2));
+}
+
 #[test]
 fn signatures_asked_for_together_go_as_lists() {
     use endorse_core::tlog::Signer;

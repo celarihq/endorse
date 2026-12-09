@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use endorse_core::oidc::{self, Claims, Issuer};
 use endorse_core::web::Web;
+use endorse_keys::redact;
 use serde_json::Value;
 
 use crate::config::Settings;
@@ -142,7 +143,13 @@ impl Issuers {
             };
             if refetch {
                 let fetched = Issuer::fetch(&web, &entry.url).map_err(|e| {
-                    let message = format!("can't get the keys of the issuer \"{name}\": {e}");
+                    // The network's error may quote a value filled in from
+                    // the environment; it alone is hidden, for the answer
+                    // and the log line alike.
+                    let message = format!(
+                        "can't get the keys of the issuer \"{name}\": {}",
+                        redact::text(&e.to_string())
+                    );
                     (Refusal::new(RefusalKind::Unavailable, &message), message)
                 })?;
                 cached.issuer = Some(Arc::new(fetched));

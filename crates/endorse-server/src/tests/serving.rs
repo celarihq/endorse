@@ -761,8 +761,11 @@ fn forwarded_for_is_taken_only_from_the_trusted_proxy() {
     }
 }
 
+/// The notes hide a value filled in, here a key's name; a caller that sends
+/// that name gets its own text back as it sent it, in the answer and the
+/// log alike, so it can't tell its guess from any other.
 #[test]
-fn values_filled_in_are_hidden_everywhere() {
+fn notes_hide_values_filled_in_and_a_callers_text_stays_as_sent() {
     const SECRET: &str = "s3cr3t-value-123";
     const LABEL: &str = "${env.TEST_SECRET}";
     endorse_keys::redact::note(LABEL, SECRET);
@@ -784,7 +787,7 @@ fn values_filled_in_are_hidden_everywhere() {
     assert_eq!(reply.status, 403, "{}", reply.said());
     assert_eq!(
         reply.error(),
-        format!("you may not sign with the key \"{LABEL}\"")
+        format!("you may not sign with the key \"{SECRET}\"")
     );
     drop(running);
 
@@ -793,18 +796,243 @@ fn values_filled_in_are_hidden_everywhere() {
         notes.contains(&format!("opened the key of profile \"{LABEL}\"")),
         "{notes}"
     );
+    assert!(!notes.contains(SECRET), "{notes}");
     let log = setup.log_text();
     let refused = setup.log_lines().pop().unwrap();
     assert_eq!(refused["event"], "refused");
-    assert_eq!(refused["key"], LABEL);
+    assert_eq!(refused["key"], SECRET);
     assert_eq!(verify(&setup.log_path()), Ok(1));
-    for (what, text) in [
-        ("the answer", reply.body.to_string()),
-        ("the notes", notes),
-        ("the log", log),
-    ] {
-        assert!(!text.contains(SECRET), "{what}: {text}");
+    for (what, text) in [("the answer", reply.body.to_string()), ("the log", log)] {
+        assert!(!text.contains(LABEL), "{what}: {text}");
     }
+}
+
+/// `token` with `header` for its header; its signature no longer matches,
+/// but the server reads the header before checking.
+fn with_header(token: &str, header: &Value) -> String {
+    let rest = token.split_once('.').unwrap().1;
+    format!(
+        "{}.{rest}",
+        Base64UrlUnpadded::encode_string(header.to_string().as_bytes())
+    )
+}
+
+/// A caller that puts a guess at a secret anywhere a request carries text
+/// gets that text back as it sent it, wherever it is echoed, in the answer
+/// and in the log; never the label that would say the guess was right.
+#[test]
+fn a_guess_at_a_secret_comes_back_as_it_was_sent() {
+    use endorse_core::authenticode::{self, SignOptions, Subject};
+
+    // Unique to this test: the record of values filled in is the whole
+    // process's, and the tests run side by side.
+    const SECRET: &str = "guess-0f3a9c-oracle-test";
+    const LABEL: &str = "${env.ORACLE_TEST_SECRET}";
+    endorse_keys::redact::note(LABEL, SECRET);
+    let setup = Setup::new("http-oracle");
+    let running = Running::start(&setup, &config(), LONG);
+    let token = rs256();
+    let lines = || setup.log_lines().len();
+    // The answer holds no label, and neither does any line it wrote.
+    let check = |what: &str, reply: &Reply, before: usize| {
+        let body = reply.body.to_string();
+        assert!(body.contains(SECRET), "{what}: {body}");
+        assert!(!body.contains(LABEL), "{what}: {body}");
+        for line in &setup.log_text().lines().collect::<Vec<_>>()[before..] {
+            assert!(!line.contains(LABEL), "{what}: {line}");
+        }
+    };
+
+    // The token header's algorithm and key ID.
+    let before = lines();
+    let header = json!({ "alg": SECRET, "kid": "oidc-rsa" });
+    let reply = running.get("/v1/keys", Some(&with_header(&token, &header)));
+    assert_eq!(reply.status, 401, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        format!("token refused: the algorithm \"{SECRET}\" isn't accepted (RS256 and ES256 are)")
+    );
+    check("alg", &reply, before);
+    let before = lines();
+    let reply = running.get("/v1/keys", Some(&with_kid(&token, SECRET)));
+    assert_eq!(reply.status, 401, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        format!("token refused: the issuer has no key \"{SECRET}\"")
+    );
+    check("kid", &reply, before);
+
+    // An item's scheme and format.
+    let sign = "/v1/keys/mini/signatures";
+    let mut item = hash_item(1);
+    item["scheme"] = SECRET.into();
+    let before = lines();
+    let reply = running.post(sign, &token, &[], &json!({ "items": [item] }));
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    assert!(
+        reply
+            .error()
+            .starts_with(&format!("item 1: the scheme \"{SECRET}\" isn't one of ")),
+        "{}",
+        reply.said()
+    );
+    check("scheme", &reply, before);
+    let mut item = hash_item(1);
+    item["format"] = SECRET.into();
+    let before = lines();
+    let reply = running.post(sign, &token, &[], &json!({ "items": [item] }));
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        format!(
+            "item 1: the format \"{SECRET}\" isn't \"authenticode\", \"minisign-hash\" or \
+             \"minisign-global\""
+        )
+    );
+    check("format", &reply, before);
+
+    // The key's name in the path.
+    let before = lines();
+    let reply = running.post(
+        &format!("/v1/keys/{SECRET}/signatures"),
+        &token,
+        &[],
+        &json!({ "items": [hash_item(1)] }),
+    );
+    assert_eq!(reply.status, 403, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        format!("you may not sign with the key \"{SECRET}\"")
+    );
+    check("key", &reply, before);
+    let refused = setup.log_lines().pop().unwrap();
+    assert_eq!(refused["event"], "refused");
+    assert_eq!(refused["key"], SECRET);
+
+    // An Authenticode item's description, URL and file name, signed: the
+    // answer's log line and the log hold them as sent.
+    let ec = ViaHttp::new(&running, "ec");
+    authenticode::sign::<RustCrypto>(
+        Subject::PeImage,
+        &[0x5a; 32],
+        endorse_core::DigestAlgorithm::Sha256,
+        &ec,
+        &SignOptions {
+            description: Some(SECRET.into()),
+            url: Some(SECRET.into()),
+            ..SignOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    let mut item = ec.sent.lock().unwrap().pop().unwrap();
+    item["file"] = SECRET.into();
+    let before = lines();
+    let reply = running.post(
+        "/v1/keys/ec/signatures",
+        &token,
+        &[],
+        &json!({ "items": [item] }),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.said());
+    check("description, url and file", &reply, before);
+    let line = reply.body["items"][0]["log"]["line"].as_str().unwrap();
+    let logged: Value = serde_json::from_str(line).unwrap();
+    for field in ["description", "url", "file"] {
+        assert_eq!(logged[field], SECRET, "{field}: {line}");
+    }
+    assert_eq!(setup.log_text().lines().last(), Some(line));
+
+    // A Minisign item's trusted comment.
+    let mini = ViaHttp::new(&running, "mini");
+    let public =
+        PublicKey::from_text(&std::fs::read_to_string(fixture("minisign-nopw.pub")).unwrap())
+            .unwrap();
+    let message = fixture("minisign-message.txt");
+    let output = setup.dir.0.join("oracle.minisig");
+    let staged = minisign::stage_file(
+        &message,
+        &message,
+        &output,
+        &mini,
+        &public,
+        &minisign::SignOptions {
+            trusted_comment: Some(SECRET.into()),
+            untrusted_comment: None,
+        },
+    )
+    .unwrap();
+    drop(staged);
+    let item = mini.sent.lock().unwrap().pop().unwrap();
+    assert_eq!(item["format"], "minisign-global");
+    let before = lines();
+    let reply = running.post(sign, &token, &[], &json!({ "items": [item] }));
+    assert_eq!(reply.status, 200, "{}", reply.said());
+    check("trusted_comment", &reply, before);
+    let line = reply.body["items"][0]["log"]["line"].as_str().unwrap();
+    let logged: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(logged["trusted_comment"], SECRET, "{line}");
+
+    drop(running);
+    let log = setup.log_text();
+    assert!(!log.contains(LABEL), "{log}");
+    assert!(verify(&setup.log_path()).is_ok());
+}
+
+/// An error from the server's own work, here a key's, that quotes a value
+/// filled in shows the value's label, to the caller and in the log.
+#[test]
+fn a_keys_own_errors_hide_values_filled_in() {
+    // Unique to this test, as above.
+    const SECRET: &str = "pin-7d41e2-server-side";
+    const LABEL: &str = "${env.SERVER_SIDE_TEST_PIN}";
+    endorse_keys::redact::note(LABEL, SECRET);
+    let setup = Setup::new("http-key-errors");
+    let watch = &setup.watch;
+    watch.expires_at.store(NOW + 100, Ordering::SeqCst);
+    *watch.error_text.lock().unwrap() = Some(format!("the PIN {SECRET} was refused"));
+    let running = Running::start(&setup, &config(), LONG);
+    let token = rs256();
+    let sign = "/v1/keys/mini/signatures";
+    let failed = |reply: &Reply| {
+        assert_eq!(reply.status, 200, "{}", reply.said());
+        let item = &reply.body["items"][0];
+        assert_eq!(item["state"], "failed", "{item}");
+        item["message"].as_str().unwrap().to_string()
+    };
+
+    // A signature that fails.
+    watch.fail.store(true, Ordering::SeqCst);
+    let reply = running.post(sign, &token, &[], &json!({ "items": [hash_item(1)] }));
+    assert_eq!(failed(&reply), format!("the PIN {LABEL} was refused"));
+    watch.fail.store(false, Ordering::SeqCst);
+
+    // An opening that fails, once the key's login has ended.
+    setup.advance(100);
+    watch.open_fails.store(true, Ordering::SeqCst);
+    let reply = running.post(sign, &token, &[], &json!({ "items": [hash_item(2)] }));
+    assert_eq!(
+        failed(&reply),
+        format!("the key couldn't be opened again: the PIN {LABEL} was refused")
+    );
+    drop(running);
+
+    let lines = setup.log_lines();
+    let reasons: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["event"] == "failed")
+        .map(|l| l["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            format!("the PIN {LABEL} was refused"),
+            format!("the key couldn't be opened again: the PIN {LABEL} was refused"),
+        ]
+    );
+    let log = setup.log_text();
+    assert!(!log.contains(SECRET), "{log}");
+    assert_eq!(verify(&setup.log_path()), Ok(2));
 }
 
 #[test]

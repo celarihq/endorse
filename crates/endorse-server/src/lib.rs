@@ -19,8 +19,11 @@
 //! Nothing here prints: messages go to the sink the caller gives in
 //! [`Deps`], and no secret (a token, a PIN, a password) reaches one, an
 //! error or the log. A profile's values filled in from the environment are
-//! recorded as they are read, and everything the server says, logs or
-//! answers goes through [`endorse_keys::redact::text`] on its way out.
+//! recorded as they are read. What the server tells the person who runs it
+//! goes through [`endorse_keys::redact::text`] whole. Answers and log lines
+//! don't: only the error text of the server's own work (a key, the system,
+//! the network) goes through it, where that text is made, so what a caller
+//! sent comes back as sent and never tells it whether a guess was a secret.
 
 mod anchors;
 mod audit;
@@ -504,7 +507,10 @@ impl Server {
         let id = new_id().map_err(|e| {
             Refusal::new(
                 RefusalKind::Unavailable,
-                &format!("no random numbers for a ticket: {e}"),
+                &format!(
+                    "no random numbers for a ticket: {}",
+                    redact::text(&e.to_string())
+                ),
             )
         })?;
         let facts = lock(&handle.facts).clone();

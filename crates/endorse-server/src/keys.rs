@@ -344,7 +344,10 @@ fn key_for(context: &Context, id: &str) -> Result<Arc<dyn KeySource>, String> {
             Ok(key)
         }
         Err(e) => {
-            let message = format!("the key couldn't be opened again: {e}");
+            // The error is the provider's or the system's, and may quote a
+            // value filled in from the environment. It alone is hidden: the
+            // item's slot and its log line both take this message.
+            let message = format!("the key couldn't be opened again: {}", redact::text(&e));
             shared.failed = Some((id.to_string(), message.clone()));
             Err(message)
         }
@@ -391,7 +394,9 @@ fn sign_item(context: &Context, key: &dyn KeySource, id: &str, started: Started)
             }
         }
         Err(e) => {
-            let message = e.to_string();
+            // The key's own error may quote a value filled in from the
+            // environment; hidden once, for the slot and the log line alike.
+            let message = redact::text(&e.to_string());
             write_ended(context, started.record, Err(&message));
             SlotState::Failed(message)
         }
