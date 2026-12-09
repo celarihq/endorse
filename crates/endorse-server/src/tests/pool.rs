@@ -411,12 +411,20 @@ fn no_signature_is_released_whose_line_failed() {
     let unrecorded = ItemState::Failed {
         message: "the signature couldn't be recorded in the audit log, so it isn't released".into(),
     };
-    assert!(
-        done.items.iter().all(|i| *i == unrecorded),
+    // The four being signed when the log failed were made and not
+    // released. The four still waiting never reached the key: a worker
+    // looks at the log before it signs.
+    let unsigned = ItemState::Failed {
+        message: "the audit log can't be written, so nothing is signed until it can".into(),
+    };
+    let count = |state: &ItemState| done.items.iter().filter(|i| *i == state).count();
+    assert_eq!(
+        (count(&unrecorded), count(&unsigned)),
+        (4, 4),
         "{:?}",
         done.items
     );
-    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 8);
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 4);
 
     // Once the log can be written, signing resumes.
     setup.watch.log_fails.store(false, Ordering::SeqCst);
@@ -438,6 +446,52 @@ fn no_signature_is_released_whose_line_failed() {
         .collect();
     assert_eq!(events, ["resumed", "signed", "signed", "signed", "signed"]);
     assert!(check_log(&setup.log_path(), &[], &[]).is_ok());
+}
+
+#[test]
+fn no_key_is_used_once_the_log_cant_be_written() {
+    let setup = Setup::new("pool-log-broken");
+    let server = setup.start(&config_text()).unwrap();
+    let who = principal(&server);
+    let opened = setup.watch.opens.load(Ordering::SeqCst);
+    setup.watch.gate.close();
+    // The Minisign key signs one at a time: the first item is in hand, the
+    // other two wait behind it.
+    let view = submit(&server, &who, "mini", hashes(3, 0));
+    setup.watch.gate.wait_for_held_within(1, LONG);
+    setup.watch.log_fails.store(true, Ordering::SeqCst);
+    setup.watch.gate.open();
+    let done = server.ticket(&who, &view.id, LONG).unwrap();
+    assert!(done.finished);
+    let unrecorded = ItemState::Failed {
+        message: "the signature couldn't be recorded in the audit log, so it isn't released".into(),
+    };
+    let broken = ItemState::Failed {
+        message: LOG_BROKEN.into(),
+    };
+    assert_eq!(done.items, [unrecorded, broken.clone(), broken]);
+    // The item in hand when the log broke was signed; the two after it
+    // never reached the key, which wasn't opened again either.
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 1);
+    assert_eq!(setup.watch.opens.load(Ordering::SeqCst), opened);
+    // A new request is told the same.
+    let r = refusal(server.submit(&who, "mini", hashes(1, 9), None, LONG, &peer()));
+    assert_eq!(r.kind, RefusalKind::Unavailable);
+    assert_eq!(r.message, LOG_BROKEN);
+
+    // Once the log can be written, items queued are signed again.
+    setup.watch.log_fails.store(false, Ordering::SeqCst);
+    let view = server
+        .submit(&who, "mini", hashes(2, 20), None, LONG, &peer())
+        .unwrap();
+    assert!(
+        view.items
+            .iter()
+            .all(|i| matches!(i, ItemState::Done { .. })),
+        "{:?}",
+        view.items
+    );
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 3);
 }
 
 #[test]

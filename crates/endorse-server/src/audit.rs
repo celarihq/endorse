@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -66,6 +66,56 @@ pub(crate) fn beside(path: &Path, extension: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Opens the log at `path` to read and write, making it if it isn't there,
+/// readable and writable by its owner alone where the system says who may,
+/// and has it to itself for as long as the file is open: lines from two
+/// servers would break each other's chain. Others may still read it, as
+/// `check-log` does.
+///
+/// On Unix that is an exclusive lock, which other readers don't take. On
+/// Windows a lock would keep everyone else from reading the file too, so
+/// the file is opened instead in a way that lets no one else open it to
+/// write while it is open.
+fn open_log(path: &Path) -> Result<File, Error> {
+    let shown = path.display();
+    let held = || {
+        Error(format!(
+            "another endorse-server has the audit log {shown} open, so this one won't start: a \
+             log has one writer"
+        ))
+    };
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_DELETE: not FILE_SHARE_WRITE.
+        options.share_mode(0x1 | 0x4);
+    }
+    let file = options.open(path).map_err(|e| {
+        // ERROR_SHARING_VIOLATION: someone has it open to write.
+        if cfg!(windows) && e.raw_os_error() == Some(32) {
+            held()
+        } else {
+            Error(format!("opening the audit log {shown}: {e}"))
+        }
+    })?;
+    #[cfg(unix)]
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(held()),
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(Error(format!("locking the audit log {shown}: {e}")));
+        }
+    }
+    Ok(file)
+}
+
 /// What callers of [`Log::write`] share: the lines waiting to be written,
 /// and the results of those written.
 #[derive(Default)]
@@ -86,7 +136,8 @@ struct Lines {
 /// The file and what only the writer uses. The state lock isn't held while
 /// the disk is busy, so callers can queue lines meanwhile.
 struct Disk {
-    /// Open for appending only.
+    /// The log, held by this server alone while it runs ([`open_log`]).
+    /// Each write goes at `end`.
     file: File,
     /// Where the last line written whole ends.
     end: u64,
@@ -154,11 +205,13 @@ impl Log {
         notes: &dyn Fn(&str),
     ) -> Result<Self, Error> {
         let shown = path.display();
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(Error(format!("reading the audit log {shown}: {e}"))),
-        };
+        // Opened, and held, before anything else is read or written, so a
+        // second server started on the log changes nothing, not even its
+        // key file, before it stops.
+        let mut file = open_log(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| Error(format!("reading the audit log {shown}: {e}")))?;
         if !bytes.is_empty() && !bytes.ends_with(b"\n") {
             return Err(Error(format!(
                 "the audit log {shown} doesn't end with a line break, so its last line may be \
@@ -190,6 +243,17 @@ impl Log {
                         ))
                     })?;
                 }
+                // A configured anchor with nothing in it, when the log has
+                // lines, may have been emptied to hide lines taken from the
+                // end; only a new one is taken as it is.
+                Ok(None) if !lines.is_empty() && anchor.expected() => {
+                    return Err(Error(format!(
+                        "there's no checkpoint in the anchor {name}, though the audit log {shown} \
+                         has {} lines, so the server won't start; if the anchor is new, name it \
+                         with --new-anchor PATH: --new-anchor {name}",
+                        lines.len()
+                    )));
+                }
                 Ok(None) if !lines.is_empty() => notes(&format!(
                     "there's no checkpoint in {name} yet to check the audit log against"
                 )),
@@ -202,13 +266,8 @@ impl Log {
             }
         }
 
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| Error(format!("opening the audit log {shown}: {e}")))?;
         let checkpoint = sign_checkpoint(&signers, &tree, now());
-        queue.send(checkpoint.clone());
+        queue.send(tree.size(), checkpoint.clone());
         Ok(Self {
             path: path.to_path_buf(),
             lines: Mutex::new(Lines::default()),
@@ -361,7 +420,8 @@ impl Log {
             lines.push(line);
         }
         disk.torn = true;
-        if let Err(e) = self.put(&mut disk.file, &bytes) {
+        let end = disk.end;
+        if let Err(e) = self.put(&mut disk.file, end, &bytes) {
             return failed(match self.cut_back(&mut disk) {
                 Ok(()) => format!("error: writing the audit log {shown}: {e}"),
                 Err(cut) => format!(
@@ -379,12 +439,14 @@ impl Log {
         receipts.into_iter().map(Some).collect()
     }
 
-    /// Writes `bytes` at the end of the file and has them on disk.
-    fn put(&self, file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+    /// Writes `bytes` at `end`, the end of the file's last whole line, and
+    /// has them on disk.
+    fn put(&self, file: &mut File, end: u64, bytes: &[u8]) -> std::io::Result<()> {
         let asked = |hook: &Option<FailWrites>| hook.as_ref().is_some_and(|says| says());
         if asked(&self.hooks.fail_writes) {
             return Err(std::io::Error::other("the test made it fail"));
         }
+        file.seek(SeekFrom::Start(end))?;
         if asked(&self.hooks.tear_writes) {
             file.write_all(&bytes[..bytes.len() / 2])?;
             return Err(std::io::Error::other("the test cut the write short"));
@@ -406,13 +468,10 @@ impl Log {
         if self.hooks.fail_cuts.as_ref().is_some_and(|fail| fail()) {
             return Err(std::io::Error::other("the test made it fail"));
         }
-        // A handle of its own: the log's is for appending only, which on
-        // Windows may not change the file's length.
-        let file = OpenOptions::new().write(true).open(&self.path)?;
         // Never longer: a file shorter than it was isn't this write's doing.
-        if file.metadata()?.len() > disk.end {
-            file.set_len(disk.end)?;
-            file.sync_data()?;
+        if disk.file.metadata()?.len() > disk.end {
+            disk.file.set_len(disk.end)?;
+            disk.file.sync_data()?;
         }
         disk.torn = false;
         Ok(())
@@ -444,7 +503,7 @@ impl Log {
             .collect();
         state.checkpoint = checkpoint.clone();
         state.size = size;
-        self.queue.send(checkpoint);
+        self.queue.send(size, checkpoint);
         receipts
     }
 
@@ -473,6 +532,29 @@ impl Log {
             .iter()
             .map(|signer| signer.verifier().to_text())
             .collect()
+    }
+
+    /// Whether `note`, a checkpoint an anchor holds, is an earlier state of
+    /// this log than the checkpoint of `size` lines that would replace it:
+    /// signed by one of the log's keys, for no more lines than that, and
+    /// over the lines the log has.
+    pub fn holds_earlier(&self, note: &str, size: u64) -> Result<(), String> {
+        let verifiers: Vec<Verifier> = self.signers.iter().map(Signer::verifier).collect();
+        let checkpoint = open_checkpoint(note, &verifiers)?;
+        if checkpoint.size > size {
+            return Err(format!(
+                "it's for {} lines, more than the {size} of the checkpoint that would replace it",
+                checkpoint.size
+            ));
+        }
+        let state = lock(&self.state);
+        if state.tree.root_at(checkpoint.size) != Some(checkpoint.root) {
+            return Err(format!(
+                "this log's first {} lines aren't the ones it was made over",
+                checkpoint.size
+            ));
+        }
+        Ok(())
     }
 
     /// The latest checkpoint, signed.
@@ -630,9 +712,10 @@ fn key_file_text(signers: &[Signer]) -> Zeroizing<String> {
     text
 }
 
-/// The options for a key file, which only its owner may read where the
-/// system says who may.
-fn key_file_options() -> OpenOptions {
+/// The options for a new file that only its owner may read and write,
+/// where the system says who may: the log's key file, and each copy of its
+/// checkpoint. A file already at the path is an error, never followed.
+pub(crate) fn private_file() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -643,9 +726,24 @@ fn key_file_options() -> OpenOptions {
     options
 }
 
+/// Gives `file`, made to be renamed over `path`, the mode of the file at
+/// `path`, if there is one, so a file replaced keeps the mode its owner
+/// gave it.
+pub(crate) fn keep_mode(path: &Path, file: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    match std::fs::metadata(path) {
+        Ok(metadata) => file.set_permissions(metadata.permissions())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    #[cfg(not(unix))]
+    let _ = (path, file);
+    Ok(())
+}
+
 /// Writes a new key file.
 fn write_new_key(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut file = key_file_options().open(path)?;
+    let mut file = private_file().open(path)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
 }
@@ -691,21 +789,7 @@ fn sign_checkpoint(signers: &[Signer], tree: &Tree, time: u64) -> String {
 /// those it was made over. One signature is enough: a checkpoint from
 /// before the log had its ML-DSA-44 key has only the Ed25519 one.
 fn check_checkpoint(note: &str, verifiers: &[Verifier], tree: &Tree) -> Result<Checkpoint, String> {
-    let text = match verifiers.first() {
-        Some(_) => tlog::open_note(note, &verifiers.iter().collect::<Vec<_>>())
-            .map_err(|e| format!("the checkpoint isn't signed by this log's keys: {e}"))?,
-        None => tlog::split_note(note).map_err(|e| e.to_string())?.0,
-    };
-    let checkpoint = Checkpoint::parse(text).map_err(|e| e.to_string())?;
-    if let Some(verifier) = verifiers.first()
-        && checkpoint.origin != verifier.name()
-    {
-        return Err(format!(
-            "the checkpoint is for the log {:?}, but this log's keys are named {:?}",
-            checkpoint.origin,
-            verifier.name()
-        ));
-    }
+    let checkpoint = open_checkpoint(note, verifiers)?;
     let lines = tree.size();
     if checkpoint.size > lines {
         return Err(format!(
@@ -719,6 +803,28 @@ fn check_checkpoint(note: &str, verifiers: &[Verifier], tree: &Tree) -> Result<C
             "the log's first {} lines aren't the ones the checkpoint was made over, so a line \
              was changed or replaced",
             checkpoint.size
+        ));
+    }
+    Ok(checkpoint)
+}
+
+/// The checkpoint in `note`, once it is found to be signed by one of
+/// `verifiers`, when there are any, with no line by another of them that
+/// doesn't verify, and to name their log.
+fn open_checkpoint(note: &str, verifiers: &[Verifier]) -> Result<Checkpoint, String> {
+    let text = match verifiers.first() {
+        Some(_) => tlog::open_note(note, &verifiers.iter().collect::<Vec<_>>())
+            .map_err(|e| format!("the checkpoint isn't signed by this log's keys: {e}"))?,
+        None => tlog::split_note(note).map_err(|e| e.to_string())?.0,
+    };
+    let checkpoint = Checkpoint::parse(text).map_err(|e| e.to_string())?;
+    if let Some(verifier) = verifiers.first()
+        && checkpoint.origin != verifier.name()
+    {
+        return Err(format!(
+            "the checkpoint is for the log {:?}, but this log's keys are named {:?}",
+            checkpoint.origin,
+            verifier.name()
         ));
     }
     Ok(checkpoint)

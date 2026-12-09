@@ -20,7 +20,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,8 +41,8 @@ use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::{
-    Consistency, Error, Item, ItemState, KeyInfo, OwnedRequest, Peer, Refusal, RefusalKind, Server,
-    TicketView, short,
+    Consistency, Error, Item, ItemState, KeyInfo, Listen, OwnedRequest, Peer, Refusal, RefusalKind,
+    Server, TicketView, short,
 };
 
 /// The largest request body taken.
@@ -57,6 +57,12 @@ const MAX_CONNECTIONS: usize = 256;
 const MAX_IDEMPOTENCY_KEY: usize = 128;
 /// The longest file name an item may give, in bytes.
 const MAX_FILE: usize = 1024;
+/// The most an Authenticode item's signed attributes and content may be,
+/// in bytes once decoded. endorse's attributes are a few hundred bytes,
+/// most of it the description and URL; its content, the file's digest and
+/// what kind of file it is, about a hundred.
+const MAX_ATTRIBUTES: usize = 4096;
+const MAX_CONTENT: usize = 512;
 /// The most of serde's message about a body that isn't JSON that is echoed,
 /// in characters: it may quote the body.
 const MAX_JSON_ERROR: usize = 200;
@@ -144,7 +150,7 @@ pub async fn serve(server: Arc<Server>, options: Options) -> Result<(), Error> {
 /// A server's addresses, listened on but not yet served.
 pub struct Listening {
     shared: Arc<Shared>,
-    listeners: Vec<(TcpListener, Option<IpAddr>)>,
+    listeners: Vec<(TcpListener, Arc<Listen>)>,
 }
 
 /// What every request needs.
@@ -173,7 +179,7 @@ impl Listening {
                      HTTP there; only the proxy that ends TLS should be able to reach it"
                 ));
             }
-            listeners.push((listener, listen.trusted_proxy));
+            listeners.push((listener, Arc::new(listen.clone())));
         }
         Ok(Self {
             shared: Arc::new(Shared {
@@ -205,10 +211,10 @@ impl Listening {
         let tasks: Vec<_> = self
             .listeners
             .into_iter()
-            .map(|(listener, trusted_proxy)| {
+            .map(|(listener, listen)| {
                 tokio::spawn(accept(
                     listener,
-                    trusted_proxy,
+                    listen,
                     self.shared.clone(),
                     connections.clone(),
                 ))
@@ -224,7 +230,7 @@ impl Listening {
 /// Accepts connections on `listener` for as long as it is polled.
 async fn accept(
     listener: TcpListener,
-    trusted_proxy: Option<IpAddr>,
+    listen: Arc<Listen>,
     shared: Arc<Shared>,
     connections: Arc<Semaphore>,
 ) {
@@ -246,11 +252,13 @@ async fn accept(
             }
         };
         let shared = shared.clone();
+        let listen = listen.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let service = service_fn(move |request| {
                 let shared = shared.clone();
-                async move { Ok::<_, Infallible>(shared.answer(request, remote, trusted_proxy).await) }
+                let listen = listen.clone();
+                async move { Ok::<_, Infallible>(shared.answer(request, remote, &listen).await) }
             });
             let mut builder = http1::Builder::new();
             builder
@@ -328,9 +336,9 @@ impl Shared {
         self: Arc<Self>,
         request: Request<Incoming>,
         remote: SocketAddr,
-        trusted_proxy: Option<IpAddr>,
+        listen: &Listen,
     ) -> Answer {
-        match self.route(request, remote, trusted_proxy).await {
+        match self.route(request, remote, listen).await {
             Ok(answer) | Err(answer) => answer,
         }
     }
@@ -339,7 +347,7 @@ impl Shared {
         &self,
         request: Request<Incoming>,
         remote: SocketAddr,
-        trusted_proxy: Option<IpAddr>,
+        listen: &Listen,
     ) -> Result<Answer, Answer> {
         let (parts, body) = request.into_parts();
         let Some(route) = Route::parse(parts.uri.path()) else {
@@ -360,7 +368,7 @@ impl Shared {
             return Ok(health());
         }
 
-        let peer = peer_of(remote, trusted_proxy, &parts.headers);
+        let peer = peer_of(remote, listen, &parts.headers);
         let bearer = bearer(&parts.headers)?;
         let who = {
             let peer = peer.clone();
@@ -440,22 +448,38 @@ impl Shared {
 }
 
 /// Where a request came from: the connection's address and, when that is
-/// the listener's trusted proxy, the first address the proxy forwarded for.
-fn peer_of(remote: SocketAddr, trusted_proxy: Option<IpAddr>, headers: &HeaderMap) -> Peer {
+/// the listener's trusted proxy, the client's address as the proxy says it.
+/// That is the listener's `client_address_header`, when it names one, and
+/// nothing unless the request has exactly one of it holding an IP address;
+/// otherwise the last entry of the last `X-Forwarded-For`, the one the
+/// proxy added itself. Entries before it are whatever the client sent.
+fn peer_of(remote: SocketAddr, listen: &Listen, headers: &HeaderMap) -> Peer {
     // A proxy reaching a dual-stack listener over IPv4 shows as an
     // IPv4-mapped IPv6 address.
-    let from_proxy = trusted_proxy.is_some_and(|proxy| proxy == remote.ip().to_canonical());
+    let from_proxy = listen
+        .trusted_proxy
+        .is_some_and(|proxy| proxy == remote.ip().to_canonical());
     let forwarded_for = from_proxy
-        .then(|| {
-            headers
-                .get("x-forwarded-for")?
+        .then(|| match &listen.client_address_header {
+            Some(name) => {
+                let mut values = headers.get_all(name.as_str()).iter();
+                let value = values.next()?;
+                if values.next().is_some() {
+                    return None;
+                }
+                value.to_str().ok()?.trim().parse().ok()
+            }
+            None => headers
+                .get_all("x-forwarded-for")
+                .iter()
+                .next_back()?
                 .to_str()
                 .ok()?
-                .split(',')
+                .rsplit(',')
                 .next()?
                 .trim()
                 .parse()
-                .ok()
+                .ok(),
         })
         .flatten();
     Peer {
@@ -699,10 +723,22 @@ fn item(wire: WireItem) -> Result<Item, String> {
             .try_into()
             .map_err(|v: Vec<u8>| format!("`{field}` is {} bytes, not 64", v.len()))
     };
+    // An item waits in memory until it is signed, up to 1024 of them on a
+    // key, so what it carries is held to what endorse sends, with room.
+    let at_most = |field: &str, value: Option<&str>, limit: usize| {
+        let decoded = bytes(field, value)?;
+        if decoded.len() > limit {
+            return Err(format!(
+                "`{field}` is {} bytes once decoded, more than the {limit} it may be",
+                decoded.len()
+            ));
+        }
+        Ok(decoded)
+    };
     let request = match format {
         "authenticode" => OwnedRequest::Authenticode {
-            content: bytes("content", wire.content.as_deref())?,
-            attributes: bytes("attributes", wire.attributes.as_deref())?,
+            content: at_most("content", wire.content.as_deref(), MAX_CONTENT)?,
+            attributes: at_most("attributes", wire.attributes.as_deref(), MAX_ATTRIBUTES)?,
         },
         "minisign-hash" => OwnedRequest::MinisignHash {
             hash: exactly_64("hash", wire.hash.as_deref())?,

@@ -4,7 +4,6 @@
 //! has and skips the rest, so an anchor that is slow or failing falls
 //! behind but never holds up signing.
 
-use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,7 +13,7 @@ use std::thread::JoinHandle;
 use serde_json::Map;
 
 use crate::Error;
-use crate::audit::Log;
+use crate::audit::{Log, keep_mode, private_file};
 use crate::keys::lock;
 
 /// Somewhere a checkpoint is kept.
@@ -25,6 +24,11 @@ pub(crate) trait Anchor: Send {
     fn put(&self, note: &str) -> Result<(), String>;
     /// The checkpoint kept here; `None` when there's none yet.
     fn stored(&self) -> Result<Option<String>, String>;
+    /// Whether a log with lines must find a checkpoint here at start: one
+    /// missing may have been taken away to hide lines removed from the end.
+    fn expected(&self) -> bool {
+        false
+    }
 }
 
 impl<T: Anchor + Sync + ?Sized> Anchor for Arc<T> {
@@ -39,41 +43,59 @@ impl<T: Anchor + Sync + ?Sized> Anchor for Arc<T> {
     fn stored(&self) -> Result<Option<String>, String> {
         (**self).stored()
     }
+
+    fn expected(&self) -> bool {
+        (**self).expected()
+    }
 }
 
 /// A file that holds the latest checkpoint.
-pub(crate) struct FileAnchor(pub PathBuf);
+pub(crate) struct FileAnchor {
+    pub path: PathBuf,
+    /// Set for a configured anchor not named new as the server starts.
+    pub expected: bool,
+}
 
 impl Anchor for FileAnchor {
     fn name(&self) -> String {
-        self.0.display().to_string()
+        self.path.display().to_string()
     }
 
     fn put(&self, note: &str) -> Result<(), String> {
         // Written beside the file and renamed over it, so whoever reads it
         // finds the old checkpoint or the new one, never part of one.
         let name = self
-            .0
+            .path
             .file_name()
             .ok_or_else(|| "it isn't a file's path".to_string())?;
         let mut temporary_name = std::ffi::OsString::from(".");
         temporary_name.push(name);
         temporary_name.push(".new");
-        let temporary = self.0.with_file_name(temporary_name);
-        let written = File::create(&temporary)
+        let temporary = self.path.with_file_name(temporary_name);
+        // Whatever is there, a link planted to send the checkpoint over
+        // another file included, goes first; the file is then made new, so
+        // nothing at that path is followed.
+        let _ = std::fs::remove_file(&temporary);
+        let written = private_file()
+            .open(&temporary)
             .and_then(|mut file| {
+                keep_mode(&self.path, &file)?;
                 file.write_all(note.as_bytes())?;
                 file.sync_data()
             })
-            .and_then(|()| std::fs::rename(&temporary, &self.0));
+            .and_then(|()| std::fs::rename(&temporary, &self.path));
         written.map_err(|e| {
             let _ = std::fs::remove_file(&temporary);
             e.to_string()
         })
     }
 
+    fn expected(&self) -> bool {
+        self.expected
+    }
+
     fn stored(&self) -> Result<Option<String>, String> {
-        match std::fs::read_to_string(&self.0) {
+        match std::fs::read_to_string(&self.path) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.to_string()),
@@ -83,8 +105,9 @@ impl Anchor for FileAnchor {
 
 /// What the anchors' thread is sent.
 pub(crate) enum Message {
-    /// A signed checkpoint, numbered in the order they were made.
-    Checkpoint(u64, String),
+    /// A signed checkpoint, numbered in the order they were made, and the
+    /// number of lines it covers.
+    Checkpoint(u64, u64, String),
     Stop,
 }
 
@@ -120,15 +143,16 @@ impl Queue {
         }
     }
 
-    /// Hands `note` to the anchors' thread, without waiting for it.
-    pub fn send(&self, note: String) {
+    /// Hands `note`, a checkpoint of `size` lines, to the anchors' thread,
+    /// without waiting for it.
+    pub fn send(&self, size: u64, note: String) {
         let number = {
             let mut counts = lock(&self.progress.counts);
             counts.0 += 1;
             counts.0
         };
         // Once the thread has stopped, there's no one left to tell.
-        let _ = self.sender.send(Message::Checkpoint(number, note));
+        let _ = self.sender.send(Message::Checkpoint(number, size, note));
     }
 
     /// Waits until the anchors have been given the latest checkpoint.
@@ -185,6 +209,26 @@ impl Drop for Anchoring {
     }
 }
 
+/// Puts `note`, a checkpoint of `size` lines, in `anchor`, once the
+/// checkpoint there, if any, is found to be an earlier state of `log`. One
+/// that isn't (larger, from another log, not signed by the log's keys) is
+/// left as it is, since replacing it would roll the anchor back or carry
+/// on a copy someone else has made, and hide whatever it shows.
+fn replace(anchor: &dyn Anchor, log: &Log, size: u64, note: &str) -> Result<(), String> {
+    let stored = anchor
+        .stored()
+        .map_err(|e| format!("reading the checkpoint there: {e}"))?;
+    if let Some(stored) = stored {
+        log.holds_earlier(&stored, size).map_err(|e| {
+            format!(
+                "the checkpoint there isn't an earlier state of this log, so it's left as it is: \
+                 {e}"
+            )
+        })?;
+    }
+    anchor.put(note)
+}
+
 fn run(
     anchors: &[Box<dyn Anchor>],
     receiver: &Receiver<Message>,
@@ -199,15 +243,15 @@ fn run(
         let mut stop = false;
         for message in std::iter::once(first).chain(receiver.try_iter()) {
             match message {
-                Message::Checkpoint(number, note) => newest = Some((number, note)),
+                Message::Checkpoint(number, size, note) => newest = Some((number, size, note)),
                 Message::Stop => stop = true,
             }
         }
-        if let Some((number, note)) = newest {
+        if let Some((number, size, note)) = newest {
             for (anchor, working) in anchors.iter().zip(&mut working) {
                 // Only a change is told, so the lines these write, each
                 // with a checkpoint of its own, can't set off more.
-                match (anchor.put(&note), *working) {
+                match (replace(anchor.as_ref(), log, size, &note), *working) {
                     (Err(reason), true) => {
                         *working = false;
                         let name = anchor.name();

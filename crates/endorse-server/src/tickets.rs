@@ -23,8 +23,9 @@ const MAX_HINT_SECS: u64 = 30;
 /// Each item's share of the hint before the key has signed anything.
 const UNMEASURED_SECS: u64 = 2;
 
-/// Who a ticket belongs to: the issuer's name and the token's `sub`.
-pub(crate) type Owner = (String, String);
+/// Who a ticket belongs to: the issuer's name, the token's `sub` and the
+/// workloads the token matched, in name order.
+pub(crate) type Owner = (String, String, Vec<String>);
 
 /// An item of a ticket, as kept.
 pub(crate) struct Slot {

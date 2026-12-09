@@ -38,6 +38,7 @@ fn a_good_file_loads_and_starts() {
         [Listen {
             address: "127.0.0.1:8080".parse().unwrap(),
             trusted_proxy: Some("10.0.0.1".parse().unwrap()),
+            client_address_header: None,
         }]
     );
     let workload = &settings.workloads["release-ci"];
@@ -155,6 +156,28 @@ fn listeners_are_checked() {
 }
 
 #[test]
+fn a_client_address_header_needs_a_trusted_proxy() {
+    let proxy = "trusted_proxy = \"10.0.0.1\"\n";
+    let with_header =
+        |name: &str| changed(proxy, &format!("{proxy}client_address_header = {name}\n"));
+    let settings = parse(&with_header("\"CF-Connecting-IP\"")).unwrap();
+    assert_eq!(
+        settings.listen[0].client_address_header.as_deref(),
+        Some("cf-connecting-ip")
+    );
+    refused(
+        &changed(proxy, "client_address_header = \"CF-Connecting-IP\"\n"),
+        "[[listen]] number 1: `client_address_header` is set but `trusted_proxy` isn't; the \
+         header is taken only from the proxy named there, so name it",
+    );
+    refused(
+        &with_header("\"CF Connecting IP\""),
+        "[[listen]] number 1: `client_address_header` is \"CF Connecting IP\", which isn't a \
+         header's name",
+    );
+}
+
+#[test]
 fn issuers_and_workloads_are_checked() {
     refused(
         &changed(
@@ -200,8 +223,9 @@ fn a_github_workload_must_name_its_repository_by_number() {
         refused(&github.replace(claims, bad), expected);
     }
     for good in [
-        "claims = { repository_owner_id = 1234567 }",
-        "claims = { repository_owner_id = \"1234567\", repository = \"example/*\" }",
+        "claims = { repository_owner_id = 1234567 }\nany_repository = true",
+        "claims = { repository_owner_id = \"1234567\", repository = \"example/*\" }\n\
+         any_repository = true",
     ] {
         assert!(parse(&github.replace(claims, good)).is_ok(), "{good}");
     }
@@ -212,6 +236,91 @@ fn a_github_workload_must_name_its_repository_by_number() {
             "claims = { repository = \"example/app\" }"
         ))
         .is_ok()
+    );
+}
+
+#[test]
+fn every_github_issuer_is_held_to_the_github_rules() {
+    let claims = "claims = { repository_id = 812345678, ref = \"refs/tags/v*\", environment = \
+                  \"release\" }";
+    let issuer = format!("url = \"{ISSUER}\"");
+    let expected = "[workloads.release-ci]: a GitHub Actions workload must match \
+                    `repository_id` or `repository_owner_id` exactly, with no *";
+    for github in [
+        // An enterprise's own issuer under GitHub's.
+        changed(
+            &issuer,
+            "url = \"https://token.actions.githubusercontent.com/example-enterprise\"",
+        ),
+        // GitHub Enterprise Server's, which says what it is.
+        changed(
+            &issuer,
+            "url = \"https://github.example.com/_services/token\"\nkind = \"github\"",
+        ),
+    ] {
+        assert!(parse(&github).is_ok());
+        refused(
+            &github.replace(claims, "claims = { repository = \"example/app\" }"),
+            expected,
+        );
+    }
+    // A URL that only starts the same isn't GitHub's.
+    assert!(
+        parse(
+            &changed(
+                &issuer,
+                "url = \"https://token.actions.githubusercontent.com.example\""
+            )
+            .replace(claims, "claims = { repository = \"example/app\" }")
+        )
+        .is_ok()
+    );
+    refused(
+        &changed(&issuer, &format!("{issuer}\nkind = \"gitlab\"")),
+        "[issuers.test]: `kind` is \"gitlab\"; the only kind there is yet is \"github\", for \
+         GitHub Enterprise Server's issuer",
+    );
+}
+
+#[test]
+fn a_github_workload_for_every_repository_of_an_owner_says_so() {
+    let github = changed(
+        &format!("url = \"{ISSUER}\""),
+        "url = \"https://token.actions.githubusercontent.com\"",
+    );
+    let claims = "claims = { repository_id = 812345678, ref = \"refs/tags/v*\", environment = \
+                  \"release\" }";
+    let owner = "claims = { repository_owner_id = 1234567, environment = \"release\" }";
+    refused(
+        &github.replace(claims, owner),
+        "[workloads.release-ci]: this workload matches `repository_owner_id` but not \
+         `repository_id`, so it matches every repository of that owner, and any of them can set \
+         the other claims (an environment, a ref) to what it asks for; match `repository_id` \
+         too, or if every repository of the owner is meant, add any_repository = true",
+    );
+    // A repository_id with a * doesn't pin one either.
+    refused(
+        &github.replace(
+            claims,
+            "claims = { repository_owner_id = 1234567, repository_id = \"8123*\" }",
+        ),
+        "matches every repository of that owner",
+    );
+    refused(
+        &github.replace(claims, &format!("{owner}\nany_repository = false")),
+        "matches every repository of that owner",
+    );
+    assert!(parse(&github.replace(claims, &format!("{owner}\nany_repository = true"))).is_ok());
+    refused(
+        &github.replace(claims, &format!("{claims}\nany_repository = true")),
+        "[workloads.release-ci]: `any_repository = true` is for a workload that matches every \
+         repository of an owner, but this one matches `repository_id` exactly; leave it out",
+    );
+    // It means nothing for another issuer.
+    refused(
+        &changed(claims, &format!("{claims}\nany_repository = true")),
+        "[workloads.release-ci]: `any_repository` is only for a workload of a GitHub Actions \
+         issuer, and \"test\" isn't one",
     );
 }
 
@@ -541,6 +650,44 @@ fn anchors_are_files_of_their_own() {
         &with("[[anchors]]\ntype = \"file\"\npath = \"x\"\nfsync = true\n"),
         "unknown field `fsync`",
     );
+}
+
+#[test]
+fn an_anchor_is_found_to_be_the_log_by_any_spelling() {
+    // Real folders, which the check resolves.
+    let dir = TempDir::new("anchor-spellings");
+    std::fs::create_dir_all(dir.0.join("sub")).unwrap();
+    let path = dir.0.join("endorse-server.toml");
+    let with = |anchors: &str| format!("{}\n{anchors}", config_text());
+    let anchor = |path: &str| format!("[[anchors]]\ntype = \"file\"\npath = \"{path}\"\n");
+    let refused_here = |text: &str, expected: &str| {
+        let err = Settings::parse(text, &path)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+    };
+    for (spelling, what) in [
+        ("sub/../audit.jsonl", "the audit log itself"),
+        (
+            "./sub/../audit.jsonl.checkpoint",
+            "the log's own checkpoint file",
+        ),
+        ("sub/./../audit.jsonl.key", "the log's key file"),
+    ] {
+        refused_here(&with(&anchor(spelling)), &format!("which is {what}"));
+    }
+    refused_here(
+        &with(&format!(
+            "{}{}",
+            anchor("a.checkpoint"),
+            anchor("sub/../a.checkpoint")
+        )),
+        "[[anchors]] number 2: `path` is",
+    );
+    // A file of its own in the folder below is fine, and kept as written.
+    let settings = Settings::parse(&with(&anchor("sub/audit.jsonl")), &path).unwrap();
+    assert_eq!(settings.anchors, [dir.0.join("sub/audit.jsonl")]);
 }
 
 #[test]

@@ -6,6 +6,7 @@
 //! worker takes a job, then one of the server's places (`[server]
 //! concurrent`, across all keys), then the ticket's next waiting item; it
 //! signs it, writes its line to the audit log, and only then releases it.
+//! While the log can't be written, the item fails without the key.
 //!
 //! When a key's login has ended, the first worker to need it opens it again
 //! while the others wait for it, so one key never logs in twice at once.
@@ -27,7 +28,7 @@ use x509_cert::der::Encode;
 use crate::audit::{Log, hex};
 use crate::config::Settings;
 use crate::tickets::{SlotState, Started, Tickets};
-use crate::{Error, Hooks, KeyInfo, Receipt};
+use crate::{Error, Hooks, KeyInfo, LOG_BROKEN, Receipt};
 
 /// How many of a key's latest signatures its average is taken over.
 const MEASURED: usize = 8;
@@ -304,6 +305,19 @@ fn work(context: &Context) {
         let Some(started) = context.tickets.start_next(&id, now()) else {
             continue;
         };
+        // An item queued before the log broke is held to what a new request
+        // is: a signature the log can't record is never released, so the
+        // key isn't used for it, nor opened again.
+        if context.log.is_broken() && !context.log.resume(now(), &*context.notes) {
+            write_ended(context, started.record, Err(LOG_BROKEN));
+            context.tickets.finish(
+                &id,
+                started.index,
+                SlotState::Failed(LOG_BROKEN.into()),
+                now(),
+            );
+            continue;
+        }
         match key_for(context, &id) {
             Ok(key) => sign_item(context, key.as_ref(), &id, started),
             Err(message) => {

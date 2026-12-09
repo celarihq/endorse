@@ -41,7 +41,7 @@ mod tickets;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,7 +60,7 @@ pub use identity::Principal;
 
 use anchors::{Anchor, Anchoring, FileAnchor, Queue};
 use audit::{Log, beside, hex};
-use config::{Settings, Strictness};
+use config::{Settings, Strictness, resolved};
 use identity::Issuers;
 use keys::{Facts, Keys, lock};
 use refusals::Refusals;
@@ -78,6 +78,10 @@ const MAX_KEY_NAME: usize = 128;
 /// doesn't free; a poll past either limit answers at once.
 const MAX_POLLS: usize = 64;
 const MAX_POLLS_PER_OWNER: usize = 8;
+/// What a request is told, and an item queued before the log broke fails
+/// with, while the audit log can't be written.
+pub(crate) const LOG_BROKEN: &str =
+    "the audit log can't be written, so nothing is signed until it can";
 
 /// A problem starting the server or reading its log, worded for the person
 /// who runs it.
@@ -105,6 +109,10 @@ pub struct Listen {
     pub address: SocketAddr,
     /// The proxy whose word on the client's address is taken.
     pub trusted_proxy: Option<IpAddr>,
+    /// The header, in lowercase, that the proxies in front set to the
+    /// client's address and overwrite whatever the client sent in it; read
+    /// in place of `X-Forwarded-For`, and only from `trusted_proxy`.
+    pub client_address_header: Option<String>,
 }
 
 /// Where a request came from, for the audit log.
@@ -344,24 +352,76 @@ pub struct Server {
 impl Server {
     /// Reads the configuration, opens the keys and the log.
     pub fn start(config_path: &Path, deps: Deps) -> Result<Server, Error> {
-        Self::start_with(config_path, deps, Hooks::default())
+        Self::start_with_new_anchors(config_path, deps, &[])
     }
 
-    fn start_with(config_path: &Path, deps: Deps, hooks: Hooks) -> Result<Server, Error> {
+    /// As [`Server::start`], with `new_anchors` taken to be new: each must
+    /// be one of the configured anchors, and may hold no checkpoint yet
+    /// though the log has lines. Any other configured anchor that holds
+    /// none then stops the server from starting, since the checkpoint there
+    /// may have been taken away.
+    pub fn start_with_new_anchors(
+        config_path: &Path,
+        deps: Deps,
+        new_anchors: &[PathBuf],
+    ) -> Result<Server, Error> {
+        Self::start_with(config_path, deps, new_anchors, Hooks::default())
+    }
+
+    fn start_with(
+        config_path: &Path,
+        deps: Deps,
+        new_anchors: &[PathBuf],
+        hooks: Hooks,
+    ) -> Result<Server, Error> {
         let notes = deps.notes.clone();
         let deps = Deps {
             notes: Arc::new(move |message: &str| notes(&redact::text(message))),
             ..deps
         };
-        Self::open(config_path, deps, hooks).map_err(|e| Error(redact::text(&e.0)))
+        Self::open(config_path, deps, new_anchors, hooks).map_err(|e| Error(redact::text(&e.0)))
     }
 
-    fn open(config_path: &Path, deps: Deps, hooks: Hooks) -> Result<Server, Error> {
+    fn open(
+        config_path: &Path,
+        deps: Deps,
+        new_anchors: &[PathBuf],
+        hooks: Hooks,
+    ) -> Result<Server, Error> {
         let settings = Arc::new(Settings::load(config_path)?);
-        let mut anchors: Vec<Box<dyn Anchor>> =
-            vec![Box::new(FileAnchor(beside(&settings.log, "checkpoint")))];
-        for path in &settings.anchors {
-            anchors.push(Box::new(FileAnchor(path.clone())));
+        let configured: Vec<PathBuf> = settings.anchors.iter().map(|p| resolved(p)).collect();
+        let mut new = Vec::new();
+        for path in new_anchors {
+            match configured.iter().position(|c| *c == resolved(path)) {
+                Some(i) => new.push(i),
+                None => {
+                    let names: Vec<String> = settings
+                        .anchors
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    return Err(Error(format!(
+                        "--new-anchor {} isn't one of the anchors in {}; they are: {}",
+                        path.display(),
+                        settings.path.display(),
+                        if names.is_empty() {
+                            "none".to_string()
+                        } else {
+                            names.join(", ")
+                        }
+                    )));
+                }
+            }
+        }
+        let mut anchors: Vec<Box<dyn Anchor>> = vec![Box::new(FileAnchor {
+            path: beside(&settings.log, "checkpoint"),
+            expected: false,
+        })];
+        for (i, path) in settings.anchors.iter().enumerate() {
+            anchors.push(Box::new(FileAnchor {
+                path: path.clone(),
+                expected: !new.contains(&i),
+            }));
         }
         if let Some(anchor) = &hooks.anchor {
             anchors.push(Box::new(anchor.clone()));
@@ -478,10 +538,7 @@ impl Server {
         };
         // Nothing is signed that the log can't record.
         if self.log.is_broken() && !self.log.resume(self.now(), &*self.deps.notes) {
-            return Err(Refusal::new(
-                RefusalKind::Unavailable,
-                "the audit log can't be written, so nothing is signed until it can",
-            ));
+            return Err(Refusal::new(RefusalKind::Unavailable, LOG_BROKEN));
         }
         // An unknown key gets the same answer as one the caller may not
         // use, so key names aren't given away. The name is the caller's
@@ -579,20 +636,26 @@ impl Server {
                 self.log.write(record, &*self.deps.notes);
             }
         }
-        self.view(&owner, &id, wait)
+        // The first wait for a new ticket holds a thread as a poll does, so
+        // it takes a place as one.
+        self.wait_for(&owner, &id, wait)
     }
 
     /// The ticket `id`, once finished or after `wait`. Only its owner may
     /// see it.
-    /// A poll that would pass [`MAX_POLLS`] waiting, or
-    /// [`MAX_POLLS_PER_OWNER`] of its owner's, answers at once instead.
     pub fn ticket(&self, who: &Principal, id: &str, wait: Duration) -> Result<TicketView, Refusal> {
-        let owner = owner_of(who);
+        self.wait_for(&owner_of(who), id, wait)
+    }
+
+    /// The view of `owner`'s ticket `id`, once finished or after `wait`. A
+    /// wait that would pass [`MAX_POLLS`] waiting, or [`MAX_POLLS_PER_OWNER`]
+    /// of its owner's, answers at once instead.
+    fn wait_for(&self, owner: &Owner, id: &str, wait: Duration) -> Result<TicketView, Refusal> {
         let poll = (!wait.is_zero())
-            .then(|| self.tickets.polls.enter(&owner))
+            .then(|| self.tickets.polls.enter(owner))
             .flatten();
         let wait = if poll.is_some() { wait } else { Duration::ZERO };
-        self.view(&owner, id, wait)
+        self.view(owner, id, wait)
     }
 
     /// Withdraws the items of ticket `id` that haven't started; one being
@@ -855,8 +918,13 @@ pub(crate) fn short(text: &str) -> String {
     text.chars().take(64).collect()
 }
 
+/// Whose a ticket is: the whole caller, so two workloads whose tokens share
+/// a subject, as GitHub's often do, don't share their tickets.
 fn owner_of(who: &Principal) -> Owner {
-    (who.issuer.clone(), who.subject.clone())
+    let mut workloads = who.workloads.clone();
+    workloads.sort();
+    workloads.dedup();
+    (who.issuer.clone(), who.subject.clone(), workloads)
 }
 
 fn not_found() -> Refusal {

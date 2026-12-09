@@ -823,7 +823,7 @@ fn a_callers_text_has_size_limits() {
 #[test]
 fn forwarded_for_is_taken_only_from_the_trusted_proxy() {
     for (name, proxy, expected) in [
-        ("http-proxy-trusted", Some("127.0.0.1"), Some("203.0.113.9")),
+        ("http-proxy-trusted", Some("127.0.0.1"), Some("10.9.8.7")),
         ("http-proxy-other", Some("10.0.0.1"), None),
         ("http-proxy-none", None, None),
     ] {
@@ -851,6 +851,150 @@ fn forwarded_for_is_taken_only_from_the_trusted_proxy() {
             "{name}"
         );
     }
+}
+
+/// The `forwarded_for_by_proxy` of each line that records a signature, in
+/// order.
+fn forwarded_for_signed(setup: &Setup) -> Vec<Option<String>> {
+    setup
+        .log_lines()
+        .iter()
+        .filter(|l| l["event"] == "signed")
+        .map(|l| {
+            l["peer"]
+                .get("forwarded_for_by_proxy")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+#[test]
+fn the_last_forwarded_entry_is_the_one_the_proxy_added() {
+    let setup = Setup::new("http-proxy-last");
+    let running = Running::start(&setup, &config_with_proxy(Some("127.0.0.1")), LONG);
+    let sign = "/v1/keys/mini/signatures";
+    // A proxy that appends leaves whatever the client sent before its own
+    // entry, in the header or in one of its own.
+    for (byte, headers) in [
+        (1, vec![("X-Forwarded-For", "203.0.113.9, 198.51.100.4")]),
+        (
+            2,
+            vec![
+                ("X-Forwarded-For", "203.0.113.9"),
+                ("X-Forwarded-For", "192.0.2.1, 198.51.100.7"),
+            ],
+        ),
+        (3, vec![("X-Forwarded-For", "198.51.100.4, not an address")]),
+    ] {
+        let reply = running.post(
+            sign,
+            &rs256(),
+            &headers,
+            &json!({ "items": [hash_item(byte)] }),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.said());
+    }
+    drop(running);
+    assert_eq!(
+        forwarded_for_signed(&setup),
+        [
+            Some("198.51.100.4".into()),
+            Some("198.51.100.7".into()),
+            None
+        ]
+    );
+}
+
+#[test]
+fn a_named_header_gives_the_clients_address_in_place_of_x_forwarded_for() {
+    let setup = Setup::new("http-proxy-header");
+    let trusted = "trusted_proxy = \"127.0.0.1\"\n";
+    let text = config_with_proxy(Some("127.0.0.1")).replace(
+        trusted,
+        &format!("{trusted}client_address_header = \"CF-Connecting-IP\"\n"),
+    );
+    let running = Running::start(&setup, &text, LONG);
+    let sign = "/v1/keys/mini/signatures";
+    let forwarded = ("X-Forwarded-For", "203.0.113.9, 198.51.100.4");
+    for (byte, headers) in [
+        // Present, in any case, and X-Forwarded-For isn't read.
+        (1, vec![("CF-Connecting-IP", "192.0.2.10"), forwarded]),
+        (2, vec![("cf-connecting-ip", " 2001:db8::1 ")]),
+        // Missing: nothing, whatever X-Forwarded-For says.
+        (3, vec![forwarded]),
+        // Given twice: nothing, since one of them isn't the proxy's.
+        (
+            4,
+            vec![
+                ("CF-Connecting-IP", "192.0.2.10"),
+                ("CF-Connecting-IP", "192.0.2.11"),
+            ],
+        ),
+        // Not an address: nothing.
+        (5, vec![("CF-Connecting-IP", "192.0.2.10, 192.0.2.11")]),
+        (6, vec![("CF-Connecting-IP", "somewhere")]),
+    ] {
+        let reply = running.post(
+            sign,
+            &rs256(),
+            &headers,
+            &json!({ "items": [hash_item(byte)] }),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.said());
+    }
+    drop(running);
+    assert_eq!(
+        forwarded_for_signed(&setup),
+        [
+            Some("192.0.2.10".into()),
+            Some("2001:db8::1".into()),
+            None,
+            None,
+            None,
+            None
+        ]
+    );
+}
+
+#[test]
+fn an_authenticode_items_attributes_and_content_have_size_limits() {
+    let setup = Setup::new("http-authenticode-sizes");
+    let running = Running::start(&setup, &config(), LONG);
+    let sign = "/v1/keys/rsa/signatures";
+    let item = |content: usize, attributes: usize| {
+        json!({ "items": [{
+            "scheme": "rsa-pkcs1-sha256",
+            "format": "authenticode",
+            "content": b64(&vec![0x30; content]),
+            "attributes": b64(&vec![0x31; attributes]),
+        }] })
+    };
+    let reply = running.post(sign, &rs256(), &[], &item(100, 4097));
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        "item 1: `attributes` is 4097 bytes once decoded, more than the 4096 it may be"
+    );
+    let reply = running.post(sign, &rs256(), &[], &item(513, 100));
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        "item 1: `content` is 513 bytes once decoded, more than the 512 it may be"
+    );
+    // At the limits they are read, and refused only as requests endorse
+    // wouldn't make.
+    let reply = running.post(sign, &rs256(), &[], &item(512, 4096));
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    assert!(reply.error().starts_with("item 1: "), "{}", reply.said());
+    assert!(!reply.error().contains("it may be"), "{}", reply.said());
+
+    // What endorse sends is well inside them.
+    let via = ViaHttp::new(&running, "rsa");
+    sign_authenticode(&via, Some("My App")).unwrap();
+    let sent = via.sent.lock().unwrap().pop().unwrap();
+    assert!(unb64(&sent["content"]).len() <= 128, "{sent}");
+    assert!(unb64(&sent["attributes"]).len() <= 512, "{sent}");
 }
 
 /// The notes hide a value filled in, here a key's name; a caller that sends

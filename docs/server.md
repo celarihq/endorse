@@ -134,17 +134,48 @@ endorse-server --config /srv/endorse/endorse-server.toml
 endorse-server check-log /srv/endorse/audit.jsonl
 ```
 
-A token must come from one of the `[issuers]`, signed with a key it publishes and made out to `url`; its claims make it one or more workloads, and `[[allow]]` says which keys they may use. A GitHub Actions workload must match `repository_id` or `repository_owner_id` exactly, since a name can change hands.
+A token must come from one of the `[issuers]`, signed with a key it publishes and made out to `url`; its claims make it one or more workloads, and `[[allow]]` says which keys they may use. A ticket belongs to the whole caller: the issuer, the token's subject and the workloads it matched, so two workflows whose tokens share a subject don't see or withdraw each other's tickets.
+
+A GitHub Actions workload must match `repository_id` or `repository_owner_id` exactly, since a name can change hands. That holds for every GitHub issuer: `https://token.actions.githubusercontent.com`, an enterprise's own issuer under it (`https://token.actions.githubusercontent.com/NAME`), and GitHub Enterprise Server's, whose table says so with `kind = "github"` (the only kind there is yet). A workload that matches `repository_owner_id` but not `repository_id` matches every repository of that owner, and any of them can set the other claims, such as an environment or a ref, to what the workload asks for. Such a workload must say that's meant with `any_repository = true`; one that matches `repository_id` can't set it:
+
+```toml
+[workloads.any-of-ours]
+issuer = "github"
+claims = { repository_owner_id = 1234567, environment = "release" }
+any_repository = true
+```
 
 The server serves plain HTTP. Put a proxy that ends TLS in front of it and listen on a loopback address; it warns when it listens on any other. `GET /v1/health` needs no token, for the proxy's health check.
 
+The audit log records where each request came from: the connection's address, and, when that is the listener's `trusted_proxy`, the client's address as the proxy says it. By default that is the last entry of the last `X-Forwarded-For` header, the one the trusted proxy added itself; the entries before it are whatever the client sent. Behind a chain of proxies (Cloudflare, then Traefik, say) the last entry is the proxy before the trusted one, not the client. For that, name the header the outer proxy sets and overwrites, and it is read in place of `X-Forwarded-For`:
+
+```toml
+[[listen]]
+address = "127.0.0.1:8080"
+tls = "off"
+trusted_proxy = "127.0.0.1"
+client_address_header = "CF-Connecting-IP"
+```
+
+Nothing is recorded then when the header is missing, given more than once, or isn't an IP address. Every proxy between it and the server must pass the header on unchanged, and nothing else may reach the trusted proxy, or a client can set the header itself. `client_address_header` needs `trusted_proxy`.
+
 ## The audit log
 
-Everything signed or failed is a line of JSON in the audit log, and so is a refusal, up to a limit: each caller's first 10 refusals in a minute, and the first in a minute of those refused before the server knows who they are (no token, or one it doesn't accept). The rest are counted, and once the minute is over one line says how many there were, for what reasons, and, for those the server didn't know, from where. A line holds the time, the key and its certificate's serial number, the file's hash, the description and URL or trusted comment, who asked (issuer, subject and workloads) and from where. Each line holds the SHA-256 of the line before it, so `check-log` finds a line that was changed or taken out, unless every line after it was rewritten to match. Nothing is signed while the log can't be written.
+Everything signed or failed is a line of JSON in the audit log, and so is a refusal, up to a limit: each caller's first 10 refusals in a minute, and the first in a minute of those refused before the server knows who they are (no token, or one it doesn't accept). The rest are counted, and once the minute is over one line says how many there were, for what reasons, and, for those the server didn't know, from where. A line holds the time, the key and its certificate's serial number, the file's hash, the description and URL or trusted comment, who asked (issuer, subject and workloads) and from where. Each line holds the SHA-256 of the line before it, so `check-log` finds a line that was changed or taken out, unless every line after it was rewritten to match. Nothing is signed while the log can't be written, not even what was asked for before it broke: those items fail without the key being used. The log, its checkpoint file and each anchor file are made readable and writable by their owner only on Unix (mode 0600), as the key file is; a file that is already there keeps its mode. While the server runs it has the log to itself: on Unix it holds an exclusive lock on it, and on Windows no one else may open it to write. A second server started on the same log says another endorse-server has it open and doesn't start. `check-log` only reads, so it works while the server runs.
 
 The lines are also the leaves of a Merkle tree (RFC 6962). After each write the server signs a checkpoint, the tree's size and root, with the log's own keys: Ed25519 first, then ML-DSA-44, as a C2SP tlog-cosignature at the server's time. The keys are in `audit.jsonl.key`, one on each line, made at the first start: keep it with the log, and back it up. A log from before the second key has only the Ed25519 line there; at its next start the server adds an ML-DSA-44 key by the same name, rewriting the file in one step, and says so. The latest checkpoint goes to `audit.jsonl.checkpoint` and to each `[[anchors]]` file (`type = "file"` is the only kind yet; a relative `path` is taken from the config file's folder). Every signature's answer holds its log line, the line's place in the tree, and the checkpoint. Lines that arrive while the log is writing are written together, with one sync to disk and one checkpoint for them all, and each still gets its own proof, so a signature's checkpoint may cover lines after its own. A write that fails fails every line in it and leaves the log as it was, cut back to its last whole line if the write got part way. `GET /v1/log` returns `{"keys": [...], "checkpoint": "..."}`, the log's public keys, Ed25519 first, and its latest checkpoint, to anyone the server knows.
 
-At start the server checks the log against `audit.jsonl.checkpoint` and each anchor, and won't start if lines were removed from the end, a line was changed or replaced, or a checkpoint isn't signed by the log's keys. One signature is enough there, so a checkpoint from before the second key still holds, but a signature by one of the log's keys that doesn't verify is an error. `check-log` does the same, with `--checkpoint` for each saved checkpoint and `--key` for each public key. Without `--key` it uses `audit.jsonl.key` if it's there, and otherwise says it didn't check the signatures. An anchor that can't be written doesn't stop signing; the log records it once (`anchor_failed`), and again when it works (`anchor_resumed`).
+At start the server checks the log against `audit.jsonl.checkpoint` and each anchor, and won't start if lines were removed from the end, a line was changed or replaced, or a checkpoint isn't signed by the log's keys. One signature is enough there, so a checkpoint from before the second key still holds, but a signature by one of the log's keys that doesn't verify is an error. `check-log` does the same, with `--checkpoint` for each saved checkpoint and `--key` for each public key. Without `--key` it uses `audit.jsonl.key` if it's there, and otherwise says it didn't check the signatures. With no checkpoint at all, neither beside the log nor given, it says the lines are chained and exits 0, but warns that nothing shows whether lines were removed from the end.
+
+A configured anchor that holds no checkpoint while the log has lines stops the server from starting, since the checkpoint there may have been taken away to hide lines removed from the end. When the anchor is new, name it for that start, once for each new anchor; the path must be one of the `[[anchors]]`:
+
+```sh
+endorse-server --config /srv/endorse/endorse-server.toml --new-anchor /mnt/backup/endorse.checkpoint
+```
+
+`audit.jsonl.checkpoint` beside the log is only noted when it's missing. Before an anchor's checkpoint is replaced, the one there is checked: it must be signed by one of the log's keys, cover no more lines than the new one, and be an earlier state of this log. One that isn't (a larger one, another log's, one not signed) is left as it is. An anchor's path is compared with the log, its key and its checkpoint file once its folder is resolved, so the log by another spelling (`sub/../audit.jsonl`) isn't taken as an anchor.
+
+An anchor that can't be written, or that holds a checkpoint that isn't an earlier state of the log, doesn't stop signing; the log records it once (`anchor_failed`), and again when it works (`anchor_resumed`).
 
 What this catches: an edit, a removal or a rewrite of anything a checkpoint already covers, by anyone who holds that checkpoint: the server at start, an anchor, or a CI job's log where endorse printed it. What it doesn't: changes after the last checkpoint someone outside holds, and someone who can rewrite the log, its key and every copy of the checkpoints. `audit.jsonl.checkpoint` sits beside the log, so against someone who can rewrite the server's own disk, only an anchor on another volume or machine helps.
 

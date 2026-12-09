@@ -402,6 +402,16 @@ impl Setup {
     }
 
     pub fn start(&self, text: &str) -> Result<Server, Error> {
+        self.start_with_new_anchors(text, &[])
+    }
+
+    /// As [`Setup::start`], with `new_anchors` named as `--new-anchor` names
+    /// them.
+    pub fn start_with_new_anchors(
+        &self,
+        text: &str,
+        new_anchors: &[PathBuf],
+    ) -> Result<Server, Error> {
         std::fs::write(self.config_path(), text).unwrap();
         let clock = self.clock.clone();
         let notes = self.notes.clone();
@@ -450,7 +460,7 @@ impl Setup {
                 Arc::new(move || watch.closed.store(true, Ordering::SeqCst))
             }),
         };
-        Server::start_with(&self.config_path(), deps, hooks)
+        Server::start_with(&self.config_path(), deps, new_anchors, hooks)
     }
 
     pub fn advance(&self, secs: u64) {

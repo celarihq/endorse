@@ -14,8 +14,9 @@ use serde::de::{self, Visitor};
 use crate::audit::beside;
 use crate::{Error, Listen};
 
-/// GitHub Actions' issuer, whose workloads must name a repository by number.
-pub(crate) const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
+/// GitHub Actions' issuer, whose workloads must name a repository by number;
+/// an enterprise's own issuer is this followed by `/` and its name.
+const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// Signatures in progress at once across all keys, unless `[server]` says.
 const DEFAULT_CONCURRENT: usize = 16;
 const MAX_CONCURRENT: usize = 256;
@@ -68,12 +69,14 @@ struct ListenModel {
     address: String,
     tls: Option<String>,
     trusted_proxy: Option<String>,
+    client_address_header: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IssuerModel {
     url: String,
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +84,7 @@ struct IssuerModel {
 struct WorkloadModel {
     issuer: String,
     claims: BTreeMap<String, ClaimValue>,
+    any_repository: Option<bool>,
 }
 
 /// A claim's pattern: a string, or an integer compared as its decimal text.
@@ -245,11 +249,17 @@ impl Settings {
         };
 
         // [[anchors]]
+        // Compared as resolved, so the same file by another spelling
+        // (`sub/../audit.jsonl`, a link to the folder) is found.
         let mut anchors: Vec<PathBuf> = Vec::new();
+        let mut seen: Vec<PathBuf> = Vec::new();
         let own = [
-            (log.clone(), "the audit log itself"),
-            (beside(&log, "checkpoint"), "the log's own checkpoint file"),
-            (beside(&log, "key"), "the log's key file"),
+            (resolved(&log), "the audit log itself"),
+            (
+                resolved(&beside(&log, "checkpoint")),
+                "the log's own checkpoint file",
+            ),
+            (resolved(&beside(&log, "key")), "the log's key file"),
         ];
         for (i, a) in file.anchors.iter().enumerate() {
             let table = format!("[[anchors]] number {}", i + 1);
@@ -269,7 +279,8 @@ impl Settings {
                 }
                 Some(path) => dir.join(path),
             };
-            if let Some((_, what)) = own.iter().find(|(p, _)| *p == path) {
+            let resolved_path = resolved(&path);
+            if let Some((_, what)) = own.iter().find(|(p, _)| *p == resolved_path) {
                 return Err(err(
                     &table,
                     format!(
@@ -279,7 +290,7 @@ impl Settings {
                     ),
                 ));
             }
-            if anchors.contains(&path) {
+            if seen.contains(&resolved_path) {
                 return Err(err(
                     &table,
                     format!(
@@ -288,6 +299,7 @@ impl Settings {
                     ),
                 ));
             }
+            seen.push(resolved_path);
             anchors.push(path);
         }
 
@@ -339,20 +351,70 @@ impl Settings {
                     )
                 })?),
             };
+            let client_address_header = match &l.client_address_header {
+                None => None,
+                Some(name) => {
+                    if hyper::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+                        return Err(err(
+                            &table,
+                            format!(
+                                "`client_address_header` is {name:?}, which isn't a header's name"
+                            ),
+                        ));
+                    }
+                    if trusted_proxy.is_none() {
+                        return Err(err(
+                            &table,
+                            "`client_address_header` is set but `trusted_proxy` isn't; the header \
+                             is taken only from the proxy named there, so name it"
+                                .into(),
+                        ));
+                    }
+                    Some(name.to_ascii_lowercase())
+                }
+            };
             listen.push(Listen {
                 address,
                 trusted_proxy,
+                client_address_header,
             });
         }
 
         // [issuers]
         let mut issuers = BTreeMap::new();
+        // The issuers whose tokens are GitHub Actions': GitHub's own, an
+        // enterprise's own issuer under it, and those that say so (GitHub
+        // Enterprise Server's, at a URL of its own).
+        let mut github = BTreeSet::new();
         for (name, issuer) in file.issuers {
+            let table = format!("[issuers.{name}]");
             if !issuer.url.starts_with("https://") {
                 return Err(err(
-                    &format!("[issuers.{name}]"),
+                    &table,
                     format!("`url` is {:?}; it must start with https://", issuer.url),
                 ));
+            }
+            match issuer.kind.as_deref() {
+                None => {}
+                Some("github") => {
+                    github.insert(name.clone());
+                }
+                Some(other) => {
+                    return Err(err(
+                        &table,
+                        format!(
+                            "`kind` is {other:?}; the only kind there is yet is \"github\", for \
+                             GitHub Enterprise Server's issuer"
+                        ),
+                    ));
+                }
+            }
+            let under_github = issuer
+                .url
+                .strip_prefix(GITHUB_ISSUER)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+            if under_github {
+                github.insert(name.clone());
             }
             issuers.insert(name, issuer.url);
         }
@@ -361,7 +423,7 @@ impl Settings {
         let mut workloads = BTreeMap::new();
         for (name, w) in file.workloads {
             let table = format!("[workloads.{name}]");
-            let Some(issuer_url) = issuers.get(&w.issuer) else {
+            if !issuers.contains_key(&w.issuer) {
                 return Err(err(
                     &table,
                     format!(
@@ -370,7 +432,7 @@ impl Settings {
                         list_or_none(issuers.keys().map(String::as_str))
                     ),
                 ));
-            };
+            }
             if w.claims.is_empty() {
                 return Err(err(
                     &table,
@@ -381,18 +443,49 @@ impl Settings {
             }
             let claims: Vec<(String, String)> =
                 w.claims.into_iter().map(|(k, v)| (k, v.0)).collect();
-            if issuer_url == GITHUB_ISSUER
-                && !claims.iter().any(|(claim, pattern)| {
-                    matches!(claim.as_str(), "repository_id" | "repository_owner_id")
-                        && !pattern.contains('*')
-                })
-            {
+            let pins = |name: &str| {
+                claims
+                    .iter()
+                    .any(|(claim, pattern)| claim == name && !pattern.contains('*'))
+            };
+            let any_repository = w.any_repository.unwrap_or(false);
+            if github.contains(&w.issuer) {
+                if !pins("repository_id") && !pins("repository_owner_id") {
+                    return Err(err(
+                        &table,
+                        "a GitHub Actions workload must match `repository_id` or \
+                         `repository_owner_id` exactly, with no *: a repository's or owner's name \
+                         can be taken over by someone else, its number can't"
+                            .into(),
+                    ));
+                }
+                if pins("repository_id") && any_repository {
+                    return Err(err(
+                        &table,
+                        "`any_repository = true` is for a workload that matches every repository \
+                         of an owner, but this one matches `repository_id` exactly; leave it out"
+                            .into(),
+                    ));
+                }
+                if !pins("repository_id") && !any_repository {
+                    return Err(err(
+                        &table,
+                        "this workload matches `repository_owner_id` but not `repository_id`, so \
+                         it matches every repository of that owner, and any of them can set the \
+                         other claims (an environment, a ref) to what it asks for; match \
+                         `repository_id` too, or if every repository of the owner is meant, add \
+                         any_repository = true"
+                            .into(),
+                    ));
+                }
+            } else if w.any_repository.is_some() {
                 return Err(err(
                     &table,
-                    "a GitHub Actions workload must match `repository_id` or \
-                     `repository_owner_id` exactly, with no *: a repository's or owner's name can \
-                     be taken over by someone else, its number can't"
-                        .into(),
+                    format!(
+                        "`any_repository` is only for a workload of a GitHub Actions issuer, and \
+                         \"{}\" isn't one",
+                        w.issuer
+                    ),
                 ));
             }
             workloads.insert(
@@ -624,6 +717,20 @@ impl Settings {
             granted_keys,
             profiles: config,
         })
+    }
+}
+
+/// `path` with its folder resolved (links followed, `..` taken out), so two
+/// spellings of one file compare equal; as written when the folder can't be
+/// resolved, as when it isn't there yet.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    let folder = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    match (std::fs::canonicalize(folder), path.file_name()) {
+        (Ok(folder), Some(name)) => folder.join(name),
+        _ => path.to_path_buf(),
     }
 }
 

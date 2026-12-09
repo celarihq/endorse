@@ -257,7 +257,7 @@ fn a_finished_ticket_keeps_only_what_a_poll_returns() {
 #[test]
 fn finished_tickets_are_kept_up_to_256_an_owner_and_4096_in_all() {
     let tickets = Tickets::new();
-    let owner = |n: usize| ("test".to_string(), format!("owner-{n}"));
+    let owner = |n: usize| ("test".to_string(), format!("owner-{n}"), Vec::new());
     let add = |id: &str, owner: Owner| {
         let slot = Slot {
             scheme: Scheme::Ed25519,
@@ -277,7 +277,7 @@ fn finished_tickets_are_kept_up_to_256_an_owner_and_4096_in_all() {
     };
     fn owner_of_id(id: &str) -> Owner {
         let n = id.split_once('-').unwrap().0;
-        ("test".to_string(), format!("owner-{n}"))
+        ("test".to_string(), format!("owner-{n}"), Vec::new())
     }
 
     // Three of the first owner's that never finish, made first, so they
@@ -358,6 +358,160 @@ fn polls_past_the_limits_answer_at_once() {
     for thread in waiting {
         assert!(thread.join().unwrap().finished);
     }
+    assert_eq!(server.tickets.polls.waiting(), 0);
+}
+
+/// The test configuration with a second workload, `other-ci`, that may
+/// sign with the Minisign key.
+fn with_other_workload() -> String {
+    format!(
+        "{}\n[workloads.other-ci]\nissuer = \"test\"\nclaims = {{ environment = \"other\" }}\n\n\
+         [[allow]]\nwho = [\"other-ci\"]\nkeys = [\"mini\"]\n",
+        config_text()
+    )
+}
+
+#[test]
+fn callers_with_one_subject_and_other_workloads_dont_share_tickets() {
+    let setup = Setup::new("tickets-workloads");
+    let server = setup.start(&with_other_workload()).unwrap();
+    let who = principal(&server);
+    // The same issuer and subject, as two workflows of one repository can
+    // have on GitHub, matching other workloads.
+    let with_workloads = |names: &[&str]| Principal {
+        workloads: names.iter().map(|n| n.to_string()).collect(),
+        ..who.clone()
+    };
+    let other = with_workloads(&["other-ci"]);
+    let both = with_workloads(&["other-ci", "release-ci"]);
+    setup.watch.gate.close();
+    let view = server
+        .submit(
+            &who,
+            "mini",
+            hashes(2),
+            Some("build-17"),
+            Duration::ZERO,
+            &peer(),
+        )
+        .unwrap();
+
+    // Neither sees the ticket or can withdraw it: to them it isn't there.
+    let unknown = refusal(server.ticket(&who, &"0".repeat(32), Duration::ZERO));
+    for stranger in [&other, &both] {
+        assert_eq!(
+            refusal(server.ticket(stranger, &view.id, Duration::ZERO)),
+            unknown
+        );
+        assert_eq!(refusal(server.cancel(stranger, &view.id)), unknown);
+    }
+
+    // The same idempotency key from each makes a ticket of each.
+    let theirs = server
+        .submit(
+            &other,
+            "mini",
+            hashes(2),
+            Some("build-17"),
+            Duration::ZERO,
+            &peer(),
+        )
+        .unwrap();
+    let ours = server
+        .submit(
+            &both,
+            "mini",
+            hashes(2),
+            Some("build-17"),
+            Duration::ZERO,
+            &peer(),
+        )
+        .unwrap();
+    assert_ne!(theirs.id, view.id);
+    assert_ne!(ours.id, view.id);
+    assert_ne!(ours.id, theirs.id);
+    // A repeat by the first is still the first's ticket.
+    let again = server
+        .submit(
+            &who,
+            "mini",
+            hashes(2),
+            Some("build-17"),
+            Duration::ZERO,
+            &peer(),
+        )
+        .unwrap();
+    assert_eq!(again.id, view.id);
+    assert_eq!(server.tickets.count(NOW), 3);
+    // The workloads in another order are the same caller.
+    let reordered = with_workloads(&["release-ci", "other-ci"]);
+    server.ticket(&reordered, &ours.id, Duration::ZERO).unwrap();
+
+    setup.watch.gate.open();
+    for (owner, id) in [(&who, &view.id), (&other, &theirs.id), (&both, &ours.id)] {
+        assert!(server.ticket(owner, id, LONG).unwrap().finished);
+    }
+    assert_eq!(setup.watch.signed.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn a_new_requests_first_wait_takes_a_place_as_a_poll_does() {
+    let setup = Setup::new("tickets-first-wait");
+    let server = Arc::new(setup.start(&config_text()).unwrap());
+    let who = principal(&server);
+    setup.watch.gate.close();
+    let patient = Duration::from_secs(30);
+    let waiting: Vec<_> = (0..8u8)
+        .map(|n| {
+            let (server, who) = (server.clone(), who.clone());
+            let item = Item {
+                scheme: Scheme::Ed25519,
+                request: OwnedRequest::MinisignHash { hash: [n; 64] },
+                file: None,
+            };
+            std::thread::spawn(move || {
+                server
+                    .submit(&who, "mini", vec![item], None, patient, &peer())
+                    .unwrap()
+            })
+        })
+        .collect();
+    wait_until(LONG, "8 new requests waiting", || {
+        server.tickets.polls.waiting() == 8
+    });
+
+    // The owner's ninth is answered at once, as a poll with no wait is,
+    // and so is a poll of it.
+    let began = std::time::Instant::now();
+    let view = server
+        .submit(&who, "mini", hashes(1), None, patient, &peer())
+        .unwrap();
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(!view.finished);
+    assert_eq!(view.items, [ItemState::Waiting]);
+    assert!(view.check_back.is_some());
+    let polled = server.ticket(&who, &view.id, patient).unwrap();
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(!polled.finished);
+    // Another owner still has places of their own.
+    let stranger = other_owner(&who);
+    let theirs = std::thread::spawn({
+        let server = server.clone();
+        move || {
+            server
+                .submit(&stranger, "mini", hashes(1), None, patient, &peer())
+                .unwrap()
+        }
+    });
+    wait_until(LONG, "the other owner's request waiting", || {
+        server.tickets.polls.waiting() == 9
+    });
+
+    setup.watch.gate.open();
+    for thread in waiting {
+        assert!(thread.join().unwrap().finished);
+    }
+    assert!(theirs.join().unwrap().finished);
     assert_eq!(server.tickets.polls.waiting(), 0);
 }
 

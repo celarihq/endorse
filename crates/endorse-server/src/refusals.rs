@@ -3,10 +3,10 @@
 //! caller with no token, or with one that matches no workload, could grow
 //! the log as fast as it can send requests.
 //!
-//! Each owner (issuer and subject) has its own allowance of lines a minute,
-//! and every refusal with no owner shares one, "nobody". Refusals past the
-//! allowance are counted, and once the minute is over one line says how
-//! many there were and why.
+//! Each owner (issuer, subject and workloads) has its own allowance of
+//! lines a minute, and every refusal with no owner shares one, "nobody".
+//! Refusals past the allowance are counted, and once the minute is over one
+//! line says how many there were and why.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -132,7 +132,7 @@ impl Window {
         }
         record.insert("reasons".into(), reasons.into());
         match whose {
-            Whose::Owner((issuer, subject)) => {
+            Whose::Owner((issuer, subject, _)) => {
                 let mut who = Map::new();
                 who.insert("issuer".into(), issuer.as_str().into());
                 who.insert("sub".into(), subject.as_str().into());

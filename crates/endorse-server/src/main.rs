@@ -17,6 +17,12 @@ struct Cli {
     /// The server's configuration.
     #[arg(long, value_name = "FILE", default_value = "endorse-server.toml")]
     config: PathBuf,
+    /// An anchor from the configuration that is new, so it holds no
+    /// checkpoint yet though the log has lines; may be given more than
+    /// once. Without it, such an anchor stops the server from starting,
+    /// since its checkpoint may have been taken away.
+    #[arg(long = "new-anchor", value_name = "PATH")]
+    new_anchors: Vec<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -49,7 +55,7 @@ fn main() -> ExitCode {
             checkpoints,
             keys,
         }) => run_check_log(&path, &checkpoints, &keys),
-        None => run(&cli.config),
+        None => run(&cli.config, &cli.new_anchors),
     }
 }
 
@@ -68,21 +74,29 @@ fn run_check_log(path: &std::path::Path, checkpoints: &[PathBuf], keys: &[String
                     file.display()
                 );
             }
-            if !found.checkpoints.is_empty() {
-                if found.keys.is_empty() {
-                    println!(
-                        "their signatures weren't checked: pass --key with each of the log's \
-                         public keys, or keep {}.key beside the log",
-                        path.display()
-                    );
-                } else {
-                    let keys: Vec<String> = found.keys.iter().map(|k| k.describe()).collect();
-                    println!(
-                        "their signatures were checked with {}, each signed by one of them at \
-                         least",
-                        keys.join(" and ")
-                    );
-                }
+            if found.checkpoints.is_empty() {
+                // The chain shows a line changed or taken out between
+                // others, but not lines cut from the end: only a checkpoint
+                // made before they were removed does.
+                eprintln!(
+                    "warning: there's no checkpoint to check {} against, so nothing shows \
+                     whether lines were removed from its end; keep {}.checkpoint beside it, or \
+                     pass --checkpoint with one saved earlier",
+                    path.display(),
+                    path.display()
+                );
+            } else if found.keys.is_empty() {
+                println!(
+                    "their signatures weren't checked: pass --key with each of the log's public \
+                     keys, or keep {}.key beside the log",
+                    path.display()
+                );
+            } else {
+                let keys: Vec<String> = found.keys.iter().map(|k| k.describe()).collect();
+                println!(
+                    "their signatures were checked with {}, each signed by one of them at least",
+                    keys.join(" and ")
+                );
             }
             ExitCode::SUCCESS
         }
@@ -93,7 +107,7 @@ fn run_check_log(path: &std::path::Path, checkpoints: &[PathBuf], keys: &[String
     }
 }
 
-fn run(config: &std::path::Path) -> ExitCode {
+fn run(config: &std::path::Path, new_anchors: &[PathBuf]) -> ExitCode {
     let deps = Deps {
         web: Arc::new(ServiceWeb::new()),
         now: Arc::new(unix_now),
@@ -101,7 +115,7 @@ fn run(config: &std::path::Path) -> ExitCode {
     };
     // The keys are opened before any other thread starts: opening a
     // PKCS#11 key sets environment variables.
-    let server = match Server::start(config, deps) {
+    let server = match Server::start_with_new_anchors(config, deps, new_anchors) {
         Ok(server) => Arc::new(server),
         Err(e) => {
             eprintln!("{}", redact::text(&format!("error: {e}")));

@@ -585,6 +585,309 @@ fn a_failing_anchor_neither_stops_nor_slows_signing() {
     assert_eq!(verify(&setup.log_path()), Ok(11));
 }
 
+fn anchor_file(setup: &Setup) -> PathBuf {
+    setup.dir.0.join("backup/endorse.checkpoint")
+}
+
+/// Starts a server with a file anchor, signs twice, and puts `planted`,
+/// given the setup, in the anchor while it runs; then signs twice more.
+/// The anchor must keep what was planted, and the log record the failure
+/// once, with a reason that holds `expected`.
+fn kept_after(name: &str, planted: impl FnOnce(&Setup) -> String, expected: &str) {
+    let setup = Setup::new(name);
+    std::fs::create_dir_all(setup.dir.0.join("backup")).unwrap();
+    let server = setup.start(&with_anchor()).unwrap();
+    sign(&server, 1);
+    sign(&server, 2);
+    server.wait_for_anchors();
+    let planted = planted(&setup);
+    std::fs::write(anchor_file(&setup), &planted).unwrap();
+    for byte in 3..=4 {
+        sign(&server, byte);
+        server.wait_for_anchors();
+    }
+    assert_eq!(
+        std::fs::read_to_string(anchor_file(&setup)).unwrap(),
+        planted
+    );
+    let failed: Vec<Value> = setup
+        .log_lines()
+        .into_iter()
+        .filter(|l| l["event"] == "anchor_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(
+        failed[0]["anchor"],
+        anchor_file(&setup).display().to_string()
+    );
+    let reason = failed[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with(
+            "the checkpoint there isn't an earlier state of this log, so it's left as it is: "
+        ),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(expected),
+        "expected {expected:?} in: {reason}"
+    );
+    let notes = setup.notes.lock().unwrap().join("\n");
+    assert!(
+        notes.contains(&format!(
+            "warning: the checkpoint couldn't be copied to the anchor {}: the checkpoint there \
+             isn't an earlier state of this log",
+            anchor_file(&setup).display()
+        )),
+        "{notes}"
+    );
+    // The log's own checkpoint file, which held an earlier state, went on.
+    assert_eq!(
+        std::fs::read_to_string(checkpoint_file(&setup)).unwrap(),
+        server.log_checkpoint()
+    );
+
+    // Once the file is taken away, the anchor is written again.
+    std::fs::remove_file(anchor_file(&setup)).unwrap();
+    sign(&server, 5);
+    server.wait_for_anchors();
+    assert_eq!(
+        std::fs::read_to_string(anchor_file(&setup)).unwrap(),
+        server.log_checkpoint()
+    );
+    let resumed = setup
+        .log_lines()
+        .into_iter()
+        .filter(|l| l["event"] == "anchor_resumed")
+        .count();
+    assert_eq!(resumed, 1);
+}
+
+#[test]
+fn an_anchor_holding_a_larger_checkpoint_isnt_rolled_back() {
+    kept_after(
+        "tlog-anchor-larger",
+        |setup| {
+            // Signed by the log's own keys, for more lines than it has.
+            let signers = key_file_signers(setup);
+            let checkpoint = Checkpoint {
+                origin: "sign.example.com".into(),
+                size: 50,
+                root: [7; 32],
+            };
+            tlog::sign_note(&checkpoint.to_text(), &[&signers[0], &signers[1]], NOW).unwrap()
+        },
+        "it's for 50 lines, more than the",
+    );
+}
+
+#[test]
+fn an_anchor_holding_another_logs_lines_isnt_replaced() {
+    kept_after(
+        "tlog-anchor-other-lines",
+        |setup| {
+            // Signed by the log's own keys, over lines it doesn't have.
+            let signers = key_file_signers(setup);
+            let checkpoint = Checkpoint {
+                origin: "sign.example.com".into(),
+                size: 2,
+                root: [7; 32],
+            };
+            tlog::sign_note(&checkpoint.to_text(), &[&signers[0], &signers[1]], NOW).unwrap()
+        },
+        "this log's first 2 lines aren't the ones it was made over",
+    );
+}
+
+#[test]
+fn an_anchor_holding_another_logs_checkpoint_isnt_replaced() {
+    let other = Setup::new("tlog-anchor-other-server");
+    let server = other.start(&config_text()).unwrap();
+    sign(&server, 9);
+    let theirs = server.log_checkpoint();
+    drop(server);
+    kept_after(
+        "tlog-anchor-other-log",
+        |_| theirs,
+        "the checkpoint isn't signed by this log's keys",
+    );
+}
+
+#[test]
+fn an_anchor_holding_an_unsigned_checkpoint_isnt_replaced() {
+    kept_after(
+        "tlog-anchor-unsigned",
+        |setup| {
+            // The log's own lines, with no signature at all.
+            let mut tree = tlog::Tree::new();
+            for line in lines_of(setup) {
+                tree.push(tlog::leaf_hash(line.as_bytes()));
+            }
+            let checkpoint = Checkpoint {
+                origin: "sign.example.com".into(),
+                size: tree.size(),
+                root: tree.root(),
+            };
+            checkpoint.to_text()
+        },
+        "the checkpoint isn't signed by this log's keys",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_at_an_anchors_temporary_path_isnt_followed() {
+    let setup = Setup::new("tlog-anchor-link");
+    std::fs::create_dir_all(setup.dir.0.join("backup")).unwrap();
+    let elsewhere = setup.dir.0.join("elsewhere.txt");
+    std::fs::write(&elsewhere, "someone else's").unwrap();
+    let temporary = setup.dir.0.join("backup/.endorse.checkpoint.new");
+    std::os::unix::fs::symlink(&elsewhere, &temporary).unwrap();
+    let server = setup.start(&with_anchor()).unwrap();
+    let receipt = sign(&server, 1);
+    server.wait_for_anchors();
+    assert_eq!(
+        std::fs::read_to_string(&elsewhere).unwrap(),
+        "someone else's"
+    );
+    assert_eq!(
+        std::fs::read_to_string(anchor_file(&setup)).unwrap(),
+        receipt.checkpoint
+    );
+    assert!(
+        !std::fs::symlink_metadata(anchor_file(&setup))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(std::fs::symlink_metadata(&temporary).is_err());
+}
+
+#[test]
+fn an_anchor_with_no_checkpoint_must_be_named_new() {
+    let setup = Setup::new("tlog-anchor-new");
+    std::fs::create_dir_all(setup.dir.0.join("backup")).unwrap();
+    let anchor = anchor_file(&setup);
+    // No anchor yet: a log with lines and its own checkpoint.
+    let server = setup.start(&config_text()).unwrap();
+    sign(&server, 1);
+    sign(&server, 2);
+    drop(server);
+
+    let err = setup.start(&with_anchor()).err().unwrap().to_string();
+    assert_eq!(
+        err,
+        format!(
+            "there's no checkpoint in the anchor {anchor}, though the audit log {log} has 2 \
+             lines, so the server won't start; if the anchor is new, name it with --new-anchor \
+             PATH: --new-anchor {anchor}",
+            anchor = anchor.display(),
+            log = setup.log_path().display()
+        )
+    );
+    assert!(!anchor.exists());
+
+    // A path that isn't a configured anchor is refused, whatever is there.
+    let elsewhere = setup.dir.0.join("elsewhere.checkpoint");
+    let err = setup
+        .start_with_new_anchors(&with_anchor(), std::slice::from_ref(&elsewhere))
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        err,
+        format!(
+            "--new-anchor {} isn't one of the anchors in {}; they are: {}",
+            elsewhere.display(),
+            setup.config_path().display(),
+            anchor.display()
+        )
+    );
+
+    // Named new, by any spelling, it is taken and written.
+    let spelled = setup.dir.0.join("backup/../backup/endorse.checkpoint");
+    let server = setup
+        .start_with_new_anchors(&with_anchor(), &[spelled])
+        .unwrap();
+    let third = sign(&server, 3);
+    server.wait_for_anchors();
+    assert_eq!(std::fs::read_to_string(&anchor).unwrap(), third.checkpoint);
+    drop(server);
+
+    // From then on it starts as any other anchor does.
+    let server = setup.start(&with_anchor()).unwrap();
+    assert_eq!(sign(&server, 4).index, 3);
+    drop(server);
+    // The log's own checkpoint file, missing, is still only noted.
+    std::fs::remove_file(checkpoint_file(&setup)).unwrap();
+    setup.notes.lock().unwrap().clear();
+    drop(setup.start(&with_anchor()).unwrap());
+    let notes = setup.notes.lock().unwrap().join("\n");
+    assert!(notes.contains("there's no checkpoint in"), "{notes}");
+}
+
+#[test]
+fn a_second_server_on_one_log_doesnt_start() {
+    let setup = Setup::new("tlog-one-writer");
+    let first = setup.start(&config_text()).unwrap();
+    sign(&first, 1);
+    let key = std::fs::read_to_string(key_file(&setup)).unwrap();
+    let err = setup.start(&config_text()).err().unwrap().to_string();
+    assert_eq!(
+        err,
+        format!(
+            "another endorse-server has the audit log {} open, so this one won't start: a log \
+             has one writer",
+            setup.log_path().display()
+        )
+    );
+    // It changed nothing, and the first goes on, while check-log, which
+    // takes no lock, reads the log.
+    assert_eq!(std::fs::read_to_string(key_file(&setup)).unwrap(), key);
+    assert_eq!(sign(&first, 2).index, 1);
+    first.wait_for_anchors();
+    assert_eq!(check_log(&setup.log_path(), &[], &[]).unwrap().lines, 2);
+    drop(first);
+
+    // Once the first has stopped, another may start.
+    let server = setup.start(&config_text()).unwrap();
+    assert_eq!(sign(&server, 3).index, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_logs_files_are_its_owners_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let setup = Setup::new("tlog-modes");
+    std::fs::create_dir_all(setup.dir.0.join("backup")).unwrap();
+    let server = setup.start(&with_anchor()).unwrap();
+    sign(&server, 1);
+    server.wait_for_anchors();
+    let files = [
+        setup.log_path(),
+        checkpoint_file(&setup),
+        anchor_file(&setup),
+        key_file(&setup),
+    ];
+    for file in &files {
+        assert_eq!(mode(file), 0o600, "{}", file.display());
+    }
+
+    // A mode its owner gives one is kept, as the checkpoints are replaced.
+    for file in &files[..3] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    sign(&server, 2);
+    server.wait_for_anchors();
+    drop(server);
+    let server = setup.start(&with_anchor()).unwrap();
+    sign(&server, 3);
+    server.wait_for_anchors();
+    for file in &files[..3] {
+        assert_eq!(mode(file), 0o640, "{}", file.display());
+    }
+}
+
 #[test]
 fn check_log_matches_the_log_with_its_checkpoints() {
     let setup = Setup::new("tlog-check-log");
