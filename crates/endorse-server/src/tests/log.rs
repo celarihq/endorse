@@ -106,7 +106,7 @@ fn every_event_is_logged_and_the_chain_holds() {
     assert!(!signed["signature"].as_str().unwrap().is_empty());
     assert_eq!(
         signed["peer"],
-        json!({"address": "10.0.0.1:41234", "forwarded_for_by_proxy": "203.0.113.5"})
+        json!({"address": "10.0.0.1:41234", "client_address_by_proxy": "203.0.113.5"})
     );
 
     let failed = &lines[1];

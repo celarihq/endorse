@@ -846,14 +846,14 @@ fn forwarded_for_is_taken_only_from_the_trusted_proxy() {
             "{peer}"
         );
         assert_eq!(
-            peer.get("forwarded_for_by_proxy").and_then(Value::as_str),
+            peer.get("client_address_by_proxy").and_then(Value::as_str),
             expected,
             "{name}"
         );
     }
 }
 
-/// The `forwarded_for_by_proxy` of each line that records a signature, in
+/// The `client_address_by_proxy` of each line that records a signature, in
 /// order.
 fn forwarded_for_signed(setup: &Setup) -> Vec<Option<String>> {
     setup
@@ -862,7 +862,7 @@ fn forwarded_for_signed(setup: &Setup) -> Vec<Option<String>> {
         .filter(|l| l["event"] == "signed")
         .map(|l| {
             l["peer"]
-                .get("forwarded_for_by_proxy")
+                .get("client_address_by_proxy")
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })

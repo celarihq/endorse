@@ -147,7 +147,7 @@ any_repository = true
 
 The server serves plain HTTP. Put a proxy that ends TLS in front of it and listen on a loopback address; it warns when it listens on any other. `GET /v1/health` needs no token, for the proxy's health check.
 
-The audit log records where each request came from: the connection's address, and, when that is the listener's `trusted_proxy`, the client's address as the proxy says it. By default that is the last entry of the last `X-Forwarded-For` header, the one the trusted proxy added itself; the entries before it are whatever the client sent. Behind a chain of proxies (Cloudflare, then Traefik, say) the last entry is the proxy before the trusted one, not the client. For that, name the header the outer proxy sets and overwrites, and it is read in place of `X-Forwarded-For`:
+The audit log records where each request came from, as two fields under `peer`: `address`, the connection the server saw itself, and, when that is the listener's `trusted_proxy`, `client_address_by_proxy`, the client's address as the proxy says it. Behind a proxy the first is always the proxy, and the second is its word. By default that is the last entry of the last `X-Forwarded-For` header, the one the trusted proxy added itself; the entries before it are whatever the client sent. Behind a chain of proxies (Cloudflare, then Traefik, say) the last entry is the proxy before the trusted one, not the client. For that, name the header the outer proxy sets and overwrites, and it is read in place of `X-Forwarded-For`:
 
 ```toml
 [[listen]]

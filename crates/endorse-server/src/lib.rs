@@ -960,7 +960,7 @@ fn peer_json(peer: &Peer) -> Value {
     if let Some(forwarded) = peer.forwarded_for {
         // The proxy's word, not something the server saw.
         out.insert(
-            "forwarded_for_by_proxy".into(),
+            "client_address_by_proxy".into(),
             forwarded.to_string().into(),
         );
     }
