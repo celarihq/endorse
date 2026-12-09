@@ -756,6 +756,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<W: Web> RemoteKey<W> {
+    /// The signatures asked for that are waiting to be sent in a list.
+    pub fn waiting(&self) -> usize {
+        lock(&self.gathering).waiting.len()
+    }
+
     /// Gathers the calls waiting, up to [`MAX_ITEMS`] in the order they
     /// came, after a moment's wait for more when `wait`; sends them as one
     /// list and gives each call its own result. Calls that arrive while the

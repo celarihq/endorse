@@ -1033,10 +1033,11 @@ fn the_largest_checkpoint_is_kept() {
 // ---- Signatures asked for together ----
 
 const SCHEME: Scheme = Scheme::RsaPkcs1v15(DigestAlgorithm::Sha256);
-/// Long enough that callers started a little apart all join one list.
+/// Long enough that callers who ask one after another all join one list.
 const LONG_GATHER: Duration = Duration::from_millis(800);
-/// The gap between callers, so they arrive in a known order.
-const STAGGER: Duration = Duration::from_millis(20);
+/// How long a caller waits for the ones before it to join the list. A test
+/// that runs into it fails on what it checks next.
+const JOIN_LIMIT: Duration = Duration::from_secs(10);
 
 /// Caller `n`'s own signed attributes.
 fn attributes(n: usize) -> Vec<u8> {
@@ -1056,18 +1057,35 @@ fn open_gathering(fake: &Fake, token: TokenSource, wait: Duration) -> RemoteKey<
     RemoteKey::open_with(fake, &options, sleep, now).unwrap()
 }
 
-/// `n` callers of `key` on threads of their own, each started `stagger`
-/// after the one before; each one's result, or its panic as an error.
-fn sign_together(
+/// `n` callers of `key` on threads of their own, joining its list in the
+/// order of their numbers: each asks once the ones before it are waiting.
+fn sign_in_order(key: &RemoteKey<&Fake>, n: usize) -> Vec<Result<Vec<u8>, String>> {
+    sign_on_threads(key, n, true)
+}
+
+/// `n` callers of `key` on threads of their own, in whatever order they come.
+fn sign_at_once(key: &RemoteKey<&Fake>, n: usize) -> Vec<Result<Vec<u8>, String>> {
+    sign_on_threads(key, n, false)
+}
+
+/// Each caller's result, or its panic as an error.
+fn sign_on_threads(
     key: &RemoteKey<&Fake>,
     n: usize,
-    stagger: Duration,
+    in_order: bool,
 ) -> Vec<Result<Vec<u8>, String>> {
     std::thread::scope(|s| {
         let callers: Vec<_> = (0..n)
             .map(|i| {
                 s.spawn(move || {
-                    std::thread::sleep(stagger * i as u32);
+                    if in_order {
+                        // No sleep decides the order: on a busy machine a
+                        // later thread can wake before an earlier one.
+                        let limit = std::time::Instant::now() + JOIN_LIMIT;
+                        while key.waiting() < i && std::time::Instant::now() < limit {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
                     let attributes = attributes(i);
                     key.sign_request(
                         SCHEME,
@@ -1100,7 +1118,7 @@ fn sent_attributes(list: &[Value]) -> Vec<Vec<u8>> {
 fn calls_that_arrive_together_go_as_one_list() {
     let fake = Fake::new(&[]);
     let key = open_gathering(&fake, fixed(), LONG_GATHER);
-    let results = sign_together(&key, 5, STAGGER);
+    let results = sign_in_order(&key, 5);
     for (i, result) in results.into_iter().enumerate() {
         assert_eq!(result.unwrap(), expected(i), "caller {i}");
     }
@@ -1118,7 +1136,7 @@ fn calls_that_arrive_together_go_as_one_list() {
 fn more_than_64_go_as_two_lists_without_another_wait() {
     let fake = Fake::new(&[]);
     let key = open_gathering(&fake, fixed(), LONG_GATHER);
-    let results = sign_together(&key, 70, Duration::ZERO);
+    let results = sign_at_once(&key, 70);
     for (i, result) in results.into_iter().enumerate() {
         assert_eq!(result.unwrap(), expected(i), "caller {i}");
     }
@@ -1192,7 +1210,7 @@ fn a_failed_item_fails_only_its_caller() {
     let fake = Fake::new(&[]);
     fake.fail_index.set(Some(1));
     let key = open_gathering(&fake, fixed(), LONG_GATHER);
-    let results = sign_together(&key, 3, STAGGER);
+    let results = sign_in_order(&key, 3);
     assert_eq!(results[0].as_ref().unwrap(), &expected(0));
     assert_eq!(
         results[1].as_ref().unwrap_err(),
@@ -1207,7 +1225,7 @@ fn an_answer_with_the_wrong_number_of_items_fails_every_caller() {
     let fake = Fake::new(&[]);
     fake.short.set(true);
     let key = open_gathering(&fake, fixed(), LONG_GATHER);
-    let results = sign_together(&key, 3, STAGGER);
+    let results = sign_in_order(&key, 3);
     let errors: Vec<&String> = results.iter().map(|r| r.as_ref().unwrap_err()).collect();
     assert!(
         errors[0].contains("its finished ticket isn't what endorse expects"),
@@ -1229,7 +1247,7 @@ fn a_proof_that_doesnt_hold_fails_only_its_caller() {
         ..options(fixed())
     };
     let key = RemoteKey::open_with(&fake, &options, sleep, now).unwrap();
-    let results = sign_together(&key, 3, STAGGER);
+    let results = sign_in_order(&key, 3);
     assert_eq!(results[0].as_ref().unwrap(), &expected(0));
     let err = results[1].as_ref().unwrap_err();
     assert!(
@@ -1248,7 +1266,7 @@ fn a_proof_that_doesnt_hold_fails_only_its_caller() {
 fn a_refused_request_fails_every_caller_alike() {
     let fake = Fake::new(&[Answer::Refused(403, None, "you may not sign with the key")]);
     let key = open_gathering(&fake, fixed(), LONG_GATHER);
-    for result in sign_together(&key, 3, STAGGER) {
+    for result in sign_in_order(&key, 3) {
         assert_eq!(
             result.unwrap_err(),
             "the signing server: you may not sign with the key"
@@ -1262,7 +1280,7 @@ fn a_list_that_never_finishes_is_withdrawn_once() {
     let mut fake = Fake::new(&[]);
     fake.never_finishes = true;
     let key = open_gathering(&fake, fixed(), LONG_GATHER);
-    let results = sign_together(&key, 3, STAGGER);
+    let results = sign_in_order(&key, 3);
     let errors: Vec<String> = results.into_iter().map(Result::unwrap_err).collect();
     assert!(errors[0].contains("within 30 minutes"), "{}", errors[0]);
     assert!(errors.iter().all(|e| *e == errors[0]), "{errors:?}");
@@ -1278,7 +1296,7 @@ fn a_list_that_never_finishes_is_withdrawn_once() {
 fn a_refused_token_and_a_busy_server_are_handled_once_for_a_list() {
     let fake = Fake::new(&[Answer::Refused(401, None, "token refused: expired")]);
     let key = open_gathering(&fake, github(), LONG_GATHER);
-    for (i, result) in sign_together(&key, 3, STAGGER).into_iter().enumerate() {
+    for (i, result) in sign_in_order(&key, 3).into_iter().enumerate() {
         assert_eq!(result.unwrap(), expected(i));
     }
     assert_eq!(fake.github_tokens.get(), 2);
@@ -1296,7 +1314,7 @@ fn a_refused_token_and_a_busy_server_are_handled_once_for_a_list() {
 
     let fake = Fake::new(&[Answer::Refused(503, Some("2"), "busy")]);
     let key = open_gathering(&fake, fixed(), LONG_GATHER);
-    for (i, result) in sign_together(&key, 3, STAGGER).into_iter().enumerate() {
+    for (i, result) in sign_in_order(&key, 3).into_iter().enumerate() {
         assert_eq!(result.unwrap(), expected(i));
     }
     let lists = fake.lists();
@@ -1313,7 +1331,7 @@ fn no_secret_reaches_any_callers_error() {
     ] {
         let fake = Fake::new(&[answer]);
         let key = open_gathering(&fake, fixed(), LONG_GATHER);
-        for result in sign_together(&key, 3, STAGGER) {
+        for result in sign_in_order(&key, 3) {
             assert_eq!(
                 result.unwrap_err(),
                 "the signing server: you sent [hidden] and [hidden]"
@@ -1329,7 +1347,7 @@ fn a_gatherer_that_panics_leaves_no_caller_waiting() {
         ..Fake::new(&[])
     };
     let key = open_gathering(&fake, fixed(), LONG_GATHER);
-    let results = sign_together(&key, 3, STAGGER);
+    let results = sign_in_order(&key, 3);
     // The first caller gathered the list and panicked with the web client.
     assert_eq!(results[0].as_ref().unwrap_err(), "the caller panicked");
     for result in &results[1..] {
