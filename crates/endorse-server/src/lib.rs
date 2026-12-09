@@ -9,8 +9,10 @@
 //! request is checked as endorse's agent checks one, rebuilt and compared
 //! ([`endorse_core::request::check`]), and against the key's profile,
 //! before anything is queued; then each key's workers sign the queued
-//! items, up to the key's limit at once. Everything signed, failed or refused is written to an audit log
-//! whose lines are chained by hash ([`verify`]) and held in a Merkle tree,
+//! items, up to the key's limit at once. Everything signed or failed is
+//! written to an audit log, and refusals up to a limit a minute for each
+//! caller, with a count of the rest. The log's lines are
+//! chained by hash ([`verify`]) and held in a Merkle tree,
 //! whose checkpoints the server signs and copies to its anchors. Each
 //! signature goes out with the proof that its line is in the log
 //! ([`Receipt`]), and the log is checked against its checkpoints at start
@@ -31,6 +33,7 @@ mod config;
 pub mod http;
 mod identity;
 mod keys;
+mod refusals;
 #[cfg(test)]
 mod tests;
 mod tickets;
@@ -60,12 +63,21 @@ use audit::{Log, beside, hex};
 use config::{Settings, Strictness};
 use identity::Issuers;
 use keys::{Facts, Keys, lock};
+use refusals::Refusals;
 use tickets::{Added, Owner, Slot, SlotState, Ticket, Tickets};
 
 /// The most items one request may hold.
 const MAX_ITEMS: usize = 64;
 /// The most items that may wait on one key, across all tickets.
 const MAX_WAITING: u64 = 1024;
+/// The longest key name taken from a caller, in characters; a longer one
+/// is refused as a key that isn't there.
+const MAX_KEY_NAME: usize = 128;
+/// The most polls of tickets that may wait at once, in all and for one
+/// owner. Each waits on a thread of its own, which a caller that hangs up
+/// doesn't free; a poll past either limit answers at once.
+const MAX_POLLS: usize = 64;
+const MAX_POLLS_PER_OWNER: usize = 8;
 
 /// A problem starting the server or reading its log, worded for the person
 /// who runs it.
@@ -319,6 +331,9 @@ pub struct Server {
     issuers: Issuers,
     tickets: Arc<Tickets>,
     log: Arc<Log>,
+    /// Dropped before the anchors' thread stops, so the summaries it
+    /// writes then are in the last checkpoint.
+    refusals: Refusals,
     keys: Keys,
     /// Kept only to be dropped, which stops the anchors' thread. Last, so
     /// the keys' workers have stopped, and written what they will, before the
@@ -376,12 +391,15 @@ impl Server {
         ));
         let tickets = Arc::new(Tickets::new());
         let keys = Keys::start(&settings, &tickets, &log, &deps, &hooks)?;
+        // After the keys, which are opened while no other thread is busy.
+        let refusals = Refusals::start(log.clone(), deps.now.clone(), deps.notes.clone())?;
         Ok(Server {
             issuers: Issuers::new(&settings),
             settings,
             deps,
             tickets,
             log,
+            refusals,
             keys,
             _anchoring: anchoring,
         })
@@ -466,13 +484,17 @@ impl Server {
             ));
         }
         // An unknown key gets the same answer as one the caller may not
-        // use, so key names aren't given away.
+        // use, so key names aren't given away. The name is the caller's
+        // text, so it is cut short wherever it is echoed.
+        let shown = short(key);
         let handle = match self.keys.get(key) {
-            Some(handle) if self.may_sign(who, key) => handle,
+            Some(handle) if key.chars().count() <= MAX_KEY_NAME && self.may_sign(who, key) => {
+                handle
+            }
             _ => {
                 return Err(refuse(
                     RefusalKind::Forbidden,
-                    format!("you may not sign with the key \"{key}\""),
+                    format!("you may not sign with the key \"{shown}\""),
                 ));
             }
         };
@@ -481,14 +503,14 @@ impl Server {
             Strictness::Deny => {
                 return Err(refuse(
                     RefusalKind::Forbidden,
-                    format!("a policy refuses your workloads the use of the key \"{key}\""),
+                    format!("a policy refuses your workloads the use of the key \"{shown}\""),
                 ));
             }
             Strictness::Approve => {
                 return Err(refuse(
                     RefusalKind::Forbidden,
                     format!(
-                        "signing with the key \"{key}\" needs someone's approval, which this \
+                        "signing with the key \"{shown}\" needs someone's approval, which this \
                          version of the server can't ask for yet"
                     ),
                 ));
@@ -562,8 +584,15 @@ impl Server {
 
     /// The ticket `id`, once finished or after `wait`. Only its owner may
     /// see it.
+    /// A poll that would pass [`MAX_POLLS`] waiting, or
+    /// [`MAX_POLLS_PER_OWNER`] of its owner's, answers at once instead.
     pub fn ticket(&self, who: &Principal, id: &str, wait: Duration) -> Result<TicketView, Refusal> {
-        self.view(&owner_of(who), id, wait)
+        let owner = owner_of(who);
+        let poll = (!wait.is_zero())
+            .then(|| self.tickets.polls.enter(&owner))
+            .flatten();
+        let wait = if poll.is_some() { wait } else { Duration::ZERO };
+        self.view(&owner, id, wait)
     }
 
     /// Withdraws the items of ticket `id` that haven't started; one being
@@ -633,19 +662,21 @@ impl Server {
             .unwrap_or(Strictness::Allow)
     }
 
+    /// Writes a refusal's line, or counts it once its owner, or everyone
+    /// with no owner, has had their lines for the minute.
     fn log_refusal(&self, reason: &str, key: Option<&str>, who: Option<&Principal>, peer: &Peer) {
         let mut record = Map::new();
         record.insert("time".into(), self.now().into());
         record.insert("event".into(), "refused".into());
         record.insert("reason".into(), reason.into());
         if let Some(key) = key {
-            record.insert("key".into(), key.into());
+            record.insert("key".into(), short(key).into());
         }
         if let Some(who) = who {
             record.insert("who".into(), who_json(who));
         }
         record.insert("peer".into(), peer_json(peer));
-        self.log.write(record, &*self.deps.notes);
+        self.refusals.refused(who.map(owner_of).as_ref(), record);
     }
 
     /// What the log says of an item, whatever becomes of it.
@@ -815,6 +846,13 @@ impl KeySource for Described<'_> {
             "a request is only checked here; the key's workers sign it".into(),
         ))
     }
+}
+
+/// The first 64 characters of `text`, a caller's own, to echo back in an
+/// answer or put in a log line, as [`endorse_core::oidc`] cuts the token
+/// header's values.
+pub(crate) fn short(text: &str) -> String {
+    text.chars().take(64).collect()
 }
 
 fn owner_of(who: &Principal) -> Owner {

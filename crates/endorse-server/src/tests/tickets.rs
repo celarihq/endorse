@@ -219,6 +219,149 @@ fn an_idempotency_key_names_one_request() {
 }
 
 #[test]
+fn a_finished_ticket_keeps_only_what_a_poll_returns() {
+    let setup = Setup::new("tickets-kept-little");
+    let server = setup.start(&config_text()).unwrap();
+    let who = principal(&server);
+    // Signed.
+    let signed = server
+        .submit(&who, "mini", hashes(2), None, LONG, &peer())
+        .unwrap();
+    assert!(signed.finished);
+    // Failed.
+    setup.watch.fail.store(true, Ordering::SeqCst);
+    let failed = server
+        .submit(&who, "mini", hashes(1), None, LONG, &peer())
+        .unwrap();
+    assert!(failed.finished);
+    setup.watch.fail.store(false, Ordering::SeqCst);
+    // Withdrawn while the first is being signed.
+    setup.watch.gate.close();
+    let view = server
+        .submit(&who, "mini", hashes(3), None, Duration::ZERO, &peer())
+        .unwrap();
+    setup.watch.gate.wait_for_held_within(1, LONG);
+    server.cancel(&who, &view.id).unwrap();
+    setup.watch.gate.open();
+    assert!(server.ticket(&who, &view.id, LONG).unwrap().finished);
+
+    assert_eq!(server.tickets.count(NOW), 3);
+    assert_eq!(server.tickets.held_after_finishing(NOW), 0);
+    // And a poll still has all it had.
+    assert_eq!(
+        server.ticket(&who, &signed.id, Duration::ZERO).unwrap(),
+        signed
+    );
+}
+
+#[test]
+fn finished_tickets_are_kept_up_to_256_an_owner_and_4096_in_all() {
+    let tickets = Tickets::new();
+    let owner = |n: usize| ("test".to_string(), format!("owner-{n}"));
+    let add = |id: &str, owner: Owner| {
+        let slot = Slot {
+            scheme: Scheme::Ed25519,
+            request: Some(OwnedRequest::MinisignHash { hash: [0; 64] }),
+            record: serde_json::Map::new(),
+            state: SlotState::Waiting,
+        };
+        let ticket = Ticket::new(owner, "mini", None, String::new(), vec![slot]);
+        assert!(matches!(
+            tickets.add(id.into(), ticket, u64::MAX, NOW),
+            Added::New(_)
+        ));
+    };
+    let finish = |id: &str| {
+        add(id, owner_of_id(id));
+        tickets.fail_waiting(id, "withdrawn", NOW);
+    };
+    fn owner_of_id(id: &str) -> Owner {
+        let n = id.split_once('-').unwrap().0;
+        ("test".to_string(), format!("owner-{n}"))
+    }
+
+    // Three of the first owner's that never finish, made first, so they
+    // are the oldest.
+    for i in 0..3 {
+        add(&format!("waiting-{i}"), owner(0));
+    }
+    // 300 of theirs that finish one after another: the oldest 44 go.
+    for i in 0..300 {
+        finish(&format!("0-{i}"));
+    }
+    let (finished, unfinished) = tickets.kept(NOW);
+    assert_eq!(finished.len(), 256);
+    assert!((44..300).all(|i| finished.contains(&format!("0-{i}"))));
+    assert_eq!(unfinished.len(), 3);
+
+    // Sixteen more owners, 256 each: past 4096 in all, the oldest go, the
+    // first owner's.
+    for n in 1..17 {
+        for i in 0..256 {
+            finish(&format!("{n}-{i}"));
+        }
+    }
+    let (finished, unfinished) = tickets.kept(NOW);
+    assert_eq!(finished.len(), 4096);
+    assert!(!finished.iter().any(|id| id.starts_with("0-")));
+    assert_eq!(unfinished.len(), 3);
+}
+
+#[test]
+fn polls_past_the_limits_answer_at_once() {
+    let setup = Setup::new("tickets-polls");
+    let server = Arc::new(setup.start(&config_text()).unwrap());
+    let who = principal(&server);
+    setup.watch.gate.close();
+    let owners: Vec<Principal> = (0..9)
+        .map(|n| owner_named(&who, &format!("poller-{n}")))
+        .collect();
+    let ids: Vec<String> = owners
+        .iter()
+        .map(|o| {
+            server
+                .submit(o, "mini", hashes(1), None, Duration::ZERO, &peer())
+                .unwrap()
+                .id
+        })
+        .collect();
+    let patient = Duration::from_secs(30);
+    let poll = |n: usize| {
+        let (server, owner, id) = (server.clone(), owners[n].clone(), ids[n].clone());
+        std::thread::spawn(move || server.ticket(&owner, &id, patient).unwrap())
+    };
+    // Answered as a poll with no wait is: as it is now, with a hint.
+    let at_once = |n: usize| {
+        let began = std::time::Instant::now();
+        let view = server.ticket(&owners[n], &ids[n], patient).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(!view.finished);
+        assert!(view.check_back.is_some());
+    };
+
+    // An owner's ninth.
+    let mut waiting: Vec<_> = (0..8).map(|_| poll(0)).collect();
+    wait_until(LONG, "8 polls waiting", || {
+        server.tickets.polls.waiting() == 8
+    });
+    at_once(0);
+    // The 65th, the first of its owner's.
+    for n in 1..8 {
+        waiting.extend((0..8).map(|_| poll(n)));
+    }
+    wait_until(LONG, "64 polls waiting", || {
+        server.tickets.polls.waiting() == 64
+    });
+    at_once(8);
+
+    setup.watch.gate.open();
+    for thread in waiting {
+        assert!(thread.join().unwrap().finished);
+    }
+    assert_eq!(server.tickets.polls.waiting(), 0);
+}
+
+#[test]
 fn a_key_takes_at_most_1024_waiting_items() {
     let setup = Setup::new("tickets-bounded");
     let server = setup.start(&config_text()).unwrap();

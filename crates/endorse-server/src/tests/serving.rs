@@ -592,12 +592,15 @@ fn bad_requests_and_other_errors() {
     let reply = running.get("/v1/keys", Some(&token));
     assert_eq!(reply.status, 503, "{}", reply.said());
     assert_eq!(reply.header("retry-after"), Some("5"));
-    assert!(
-        reply.error().contains("can't get the keys of the issuer"),
+    assert_eq!(
+        reply.error(),
+        "the server can't check tokens from this issuer right now",
         "{}",
         reply.said()
     );
     setup.web.failing.store(false, Ordering::SeqCst);
+    // No new try for a minute after one that failed.
+    setup.advance(60);
 
     let sign = "/v1/keys/mini/signatures";
     let post_raw = |body: &[u8]| running.send("POST", sign, Some(&token), &[], Some(body.to_vec()));
@@ -729,6 +732,95 @@ fn bad_requests_and_other_errors() {
 }
 
 #[test]
+fn a_callers_text_has_size_limits() {
+    // A key whose name is too long to be asked for by name, so that one
+    // that is there is seen to be refused as one that isn't.
+    let long = "k".repeat(129);
+    let text = format!(
+        "{}[profiles.{long}]\nprovider = \"file\"\nformat = \"minisign\"\n\
+         key = '{FIXTURES}/minisign-nopw.key'\n[[allow]]\nwho = [\"release-ci\"]\nkeys = [\"{long}\"]\n",
+        config()
+    );
+    let setup = Setup::new("http-sizes");
+    let running = Running::start(&setup, &text, LONG);
+    let token = rs256();
+    let sign = "/v1/keys/mini/signatures";
+    let with_file = |file: &str| {
+        let mut item = hash_item(1);
+        item["file"] = file.into();
+        running.post(sign, &token, &[], &json!({ "items": [hash_item(2), item] }))
+    };
+
+    // A file name of up to 1024 bytes, with no control characters.
+    let reply = with_file(&"é".repeat(512));
+    assert_eq!(reply.status, 200, "{}", reply.said());
+    let reply = with_file(&format!("{}x", "é".repeat(512)));
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        "item 2: `file` is 1025 bytes, more than the 1024 it may be"
+    );
+    for bad in [
+        "app.exe\n{\"event\":\"signed\"}",
+        "app\u{0}.exe",
+        "app\u{7f}",
+        "a\u{85}b",
+    ] {
+        let reply = with_file(bad);
+        assert_eq!(reply.status, 400, "{bad:?}: {}", reply.said());
+        assert_eq!(reply.error(), "item 2: `file` holds a control character");
+    }
+
+    // A key's name over 128 characters is refused as a key that isn't
+    // there, and echoed and logged cut to 64.
+    let before = setup.log_lines().len();
+    let reply = running.post(
+        &format!("/v1/keys/{long}/signatures"),
+        &token,
+        &[],
+        &json!({ "items": [hash_item(1)] }),
+    );
+    assert_eq!(reply.status, 403, "{}", reply.said());
+    let cut = "k".repeat(64);
+    assert_eq!(
+        reply.error(),
+        format!("you may not sign with the key \"{cut}\"")
+    );
+    let unknown = "u".repeat(128);
+    let reply = running.post(
+        &format!("/v1/keys/{unknown}/signatures"),
+        &token,
+        &[],
+        &json!({ "items": [hash_item(1)] }),
+    );
+    assert_eq!(reply.status, 403, "{}", reply.said());
+    assert_eq!(
+        reply.error(),
+        format!("you may not sign with the key \"{}\"", "u".repeat(64))
+    );
+    let lines = setup.log_lines();
+    assert_eq!(lines.len(), before + 2);
+    assert_eq!(lines[before]["key"], cut);
+    assert_eq!(
+        lines[before]["reason"],
+        format!("you may not sign with the key \"{cut}\"")
+    );
+    assert_eq!(lines[before + 1]["key"], "u".repeat(64));
+
+    // serde's word on a body that isn't JSON is cut to 200 characters.
+    let field = "x".repeat(1000);
+    let body = format!("{{\"items\": [], \"{field}\": 1}}");
+    let reply = running.send("POST", sign, Some(&token), &[], Some(body.into_bytes()));
+    assert_eq!(reply.status, 400, "{}", reply.said());
+    let said = reply
+        .error()
+        .strip_prefix("the body isn't a signing request's JSON: ")
+        .unwrap();
+    assert!(said.starts_with("unknown field `xxx"), "{said}");
+    assert_eq!(said.chars().count(), 200);
+}
+
+#[test]
 fn forwarded_for_is_taken_only_from_the_trusted_proxy() {
     for (name, proxy, expected) in [
         ("http-proxy-trusted", Some("127.0.0.1"), Some("203.0.113.9")),
@@ -852,7 +944,11 @@ fn a_guess_at_a_secret_comes_back_as_it_was_sent() {
         reply.error(),
         format!("token refused: the algorithm \"{SECRET}\" isn't accepted (RS256 and ES256 are)")
     );
+    assert!(lines() > before, "the refusal wrote no line to look at");
     check("alg", &reply, before);
+    // A minute on, so that this refusal is written too and not only
+    // counted with the one before.
+    setup.advance(60);
     let before = lines();
     let reply = running.get("/v1/keys", Some(&with_kid(&token, SECRET)));
     assert_eq!(reply.status, 401, "{}", reply.said());
@@ -860,6 +956,7 @@ fn a_guess_at_a_secret_comes_back_as_it_was_sent() {
         reply.error(),
         format!("token refused: the issuer has no key \"{SECRET}\"")
     );
+    assert!(lines() > before, "the refusal wrote no line to look at");
     check("kid", &reply, before);
 
     // An item's scheme and format.

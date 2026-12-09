@@ -9,6 +9,8 @@
 //!
 //! When a key's login has ended, the first worker to need it opens it again
 //! while the others wait for it, so one key never logs in twice at once.
+//! If that fails, nothing tries again for a minute, so a login that keeps
+//! failing isn't tried again for every ticket.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -34,6 +36,8 @@ const MAX_FILE_WORKERS: usize = 64;
 /// The most workers a Certum key gets, whatever its `concurrent` and
 /// `batch`.
 const MAX_CERTUM_WORKERS: usize = 64;
+/// How long after a failed opening the key isn't tried again, in seconds.
+const REOPEN_PAUSE_SECS: u64 = 60;
 
 /// What a request to a key is checked against, from when it was opened.
 #[derive(Clone)]
@@ -134,10 +138,17 @@ struct Shared {
     /// `None` once its login has ended, or opening it again failed.
     key: Option<Arc<dyn KeySource>>,
     expires_at: Option<u64>,
-    /// The ticket whose item last failed to open the key, and why. The
-    /// ticket's other items fail with it rather than try again: opening a
-    /// key can be a login that spends a one-time code.
-    failed: Option<(String, String)>,
+    /// The last failure to open the key: the ticket whose item it was, when
+    /// by the key's clock, and why. That ticket's other items fail with it,
+    /// and so does every item for [`REOPEN_PAUSE_SECS`] after, rather than
+    /// try again: opening a key can be a login that spends a one-time code.
+    failed: Option<Failed>,
+}
+
+struct Failed {
+    ticket: String,
+    at: u64,
+    message: String,
 }
 
 /// What a key's workers share with each other and with the server.
@@ -297,7 +308,7 @@ fn work(context: &Context) {
             Ok(key) => sign_item(context, key.as_ref(), &id, started),
             Err(message) => {
                 // This item fails, and so does the rest of its ticket; the
-                // next ticket's item tries again.
+                // first ticket's item a minute later tries again.
                 write_ended(context, started.record, Err(&message));
                 context.tickets.finish(
                     &id,
@@ -317,17 +328,18 @@ fn work(context: &Context) {
 /// while it opens, so the other workers wait for it rather than log in too.
 fn key_for(context: &Context, id: &str) -> Result<Arc<dyn KeySource>, String> {
     let mut shared = lock(&context.shared);
-    if shared.expires_at.is_some_and(|t| (context.now)() >= t) {
+    let now = (context.now)();
+    if shared.expires_at.is_some_and(|t| now >= t) {
         shared.key = None;
         shared.expires_at = None;
     }
     if let Some(key) = &shared.key {
         return Ok(key.clone());
     }
-    if let Some((ticket, message)) = &shared.failed
-        && ticket == id
+    if let Some(failed) = &shared.failed
+        && (failed.ticket == id || now < failed.at.saturating_add(REOPEN_PAUSE_SECS))
     {
-        return Err(message.clone());
+        return Err(failed.message.clone());
     }
     match open_key(
         &context.name,
@@ -348,7 +360,11 @@ fn key_for(context: &Context, id: &str) -> Result<Arc<dyn KeySource>, String> {
             // value filled in from the environment. It alone is hidden: the
             // item's slot and its log line both take this message.
             let message = format!("the key couldn't be opened again: {}", redact::text(&e));
-            shared.failed = Some((id.to_string(), message.clone()));
+            shared.failed = Some(Failed {
+                ticket: id.to_string(),
+                at: now,
+                message: message.clone(),
+            });
             Err(message)
         }
     }

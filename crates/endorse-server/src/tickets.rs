@@ -1,5 +1,7 @@
 //! Tickets: every signing request becomes one, kept until ten minutes
-//! after it finishes, so a caller can come back for its signatures.
+//! after it finishes, so a caller can come back for its signatures; the
+//! oldest finished go sooner past [`MAX_FINISHED_PER_OWNER`] of one owner's
+//! or [`MAX_FINISHED`] in all.
 
 use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -8,10 +10,14 @@ use std::time::{Duration, Instant};
 use endorse_core::Scheme;
 use serde_json::{Map, Value};
 
-use crate::{ItemState, OwnedRequest, Receipt, TicketView};
+use crate::{ItemState, MAX_POLLS, MAX_POLLS_PER_OWNER, OwnedRequest, Receipt, TicketView};
 
 /// How long a finished ticket is kept, in seconds.
 const KEEP_SECS: u64 = 10 * 60;
+/// The most finished tickets kept for one owner.
+const MAX_FINISHED_PER_OWNER: usize = 256;
+/// The most finished tickets kept in all.
+const MAX_FINISHED: usize = 4096;
 /// The longest a caller is told to wait before checking back, in seconds.
 const MAX_HINT_SECS: u64 = 30;
 /// Each item's share of the hint before the key has signed anything.
@@ -26,6 +32,8 @@ pub(crate) struct Slot {
     /// Taken by the key's worker that starts on the item.
     pub request: Option<OwnedRequest>,
     /// What the audit log says about the item, whatever becomes of it.
+    /// Taken with the request, or dropped when the item is withdrawn: once
+    /// an item has ended, the slot keeps only what a poll returns.
     pub record: Map<String, Value>,
     pub state: SlotState,
 }
@@ -55,6 +63,8 @@ pub(crate) struct Ticket {
     seq: u64,
     /// When its last item finished, in seconds since 1970.
     finished_at: Option<u64>,
+    /// Its place among the tickets that have finished, the first lowest.
+    finished_order: u64,
 }
 
 impl Ticket {
@@ -73,6 +83,7 @@ impl Ticket {
             items,
             seq: 0,
             finished_at: None,
+            finished_order: 0,
         }
     }
 
@@ -80,10 +91,16 @@ impl Ticket {
         self.items.iter().filter(|s| s.state.unfinished()).count() as u64
     }
 
-    fn mark_if_finished(&mut self, now: u64) {
+    /// Marks it finished once nothing is left to do, taking its place from
+    /// `next`; `true` if it was marked now.
+    fn mark_if_finished(&mut self, now: u64, next: &mut u64) -> bool {
         if self.finished_at.is_none() && self.unfinished_items() == 0 {
             self.finished_at = Some(now);
+            self.finished_order = *next;
+            *next += 1;
+            return true;
         }
+        false
     }
 }
 
@@ -116,11 +133,14 @@ pub(crate) struct Ended {
 struct State {
     tickets: HashMap<String, Ticket>,
     next_seq: u64,
+    next_finished: u64,
 }
 
 pub(crate) struct Tickets {
     state: Mutex<State>,
     changed: Condvar,
+    /// The polls waiting on a ticket now.
+    pub polls: Polls,
 }
 
 impl Tickets {
@@ -128,6 +148,7 @@ impl Tickets {
         Self {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
+            polls: Polls::default(),
         }
     }
 
@@ -184,26 +205,33 @@ impl Tickets {
             index,
             scheme: slot.scheme,
             request: slot.request.take()?,
-            record: slot.record.clone(),
+            // The worker writes the item's line; the slot needs it no more.
+            record: std::mem::take(&mut slot.record),
         })
     }
 
     /// Records how item `index` of ticket `id` ended.
     pub fn finish(&self, id: &str, index: usize, outcome: SlotState, now: u64) {
-        let mut state = self.lock(now);
+        let mut guard = self.lock(now);
+        let state = &mut *guard;
         if let Some(ticket) = state.tickets.get_mut(id)
             && let Some(slot) = ticket.items.get_mut(index)
         {
             slot.state = outcome;
-            ticket.mark_if_finished(now);
+            slot.record = Map::new();
+            if ticket.mark_if_finished(now, &mut state.next_finished) {
+                let owner = ticket.owner.clone();
+                trim(state, &owner);
+            }
         }
-        drop(state);
+        drop(guard);
         self.changed.notify_all();
     }
 
     /// Fails every waiting item of ticket `id` with `message`.
     pub fn fail_waiting(&self, id: &str, message: &str, now: u64) -> Vec<Ended> {
-        let mut state = self.lock(now);
+        let mut guard = self.lock(now);
+        let state = &mut *guard;
         let Some(ticket) = state.tickets.get_mut(id) else {
             return Vec::new();
         };
@@ -213,12 +241,15 @@ impl Tickets {
                 slot.state = SlotState::Failed(message.to_string());
                 slot.request = None;
                 ended.push(Ended {
-                    record: slot.record.clone(),
+                    record: std::mem::take(&mut slot.record),
                 });
             }
         }
-        ticket.mark_if_finished(now);
-        drop(state);
+        if ticket.mark_if_finished(now, &mut state.next_finished) {
+            let owner = ticket.owner.clone();
+            trim(state, &owner);
+        }
+        drop(guard);
         self.changed.notify_all();
         ended
     }
@@ -226,16 +257,20 @@ impl Tickets {
     /// Withdraws the items of `owner`'s ticket `id` that haven't started.
     /// `None` when there's no such ticket of theirs.
     pub fn cancel(&self, owner: &Owner, id: &str, now: u64) -> Option<()> {
-        let mut state = self.lock(now);
+        let mut guard = self.lock(now);
+        let state = &mut *guard;
         let ticket = state.tickets.get_mut(id).filter(|t| &t.owner == owner)?;
         for slot in &mut ticket.items {
             if matches!(slot.state, SlotState::Waiting) {
                 slot.state = SlotState::Failed("withdrawn".into());
                 slot.request = None;
+                slot.record = Map::new();
             }
         }
-        ticket.mark_if_finished(now);
-        drop(state);
+        if ticket.mark_if_finished(now, &mut state.next_finished) {
+            trim(state, owner);
+        }
+        drop(guard);
         self.changed.notify_all();
         Some(())
     }
@@ -277,6 +312,32 @@ impl Tickets {
     pub fn count(&self, now: u64) -> usize {
         self.lock(now).tickets.len()
     }
+
+    /// The IDs of the tickets kept, finished or not, for tests.
+    #[cfg(test)]
+    pub fn kept(&self, now: u64) -> (Vec<String>, Vec<String>) {
+        let state = self.lock(now);
+        let (finished, unfinished): (Vec<_>, Vec<_>) = state
+            .tickets
+            .iter()
+            .partition(|(_, t)| t.finished_at.is_some());
+        let ids =
+            |list: Vec<(&String, &Ticket)>| list.into_iter().map(|(id, _)| id.clone()).collect();
+        (ids(finished), ids(unfinished))
+    }
+
+    /// How many items of finished tickets still hold their log record or
+    /// their request, for tests: none should.
+    #[cfg(test)]
+    pub fn held_after_finishing(&self, now: u64) -> usize {
+        self.lock(now)
+            .tickets
+            .values()
+            .filter(|t| t.finished_at.is_some())
+            .flat_map(|t| &t.items)
+            .filter(|s| !s.record.is_empty() || s.request.is_some())
+            .count()
+    }
 }
 
 /// Drops the tickets that finished long enough ago.
@@ -285,6 +346,90 @@ fn sweep(state: &mut State, now: u64) {
         t.finished_at
             .is_none_or(|at| now < at.saturating_add(KEEP_SECS))
     });
+}
+
+/// Drops the oldest finished tickets past [`MAX_FINISHED_PER_OWNER`] of
+/// `owner`'s, whose ticket has just finished, and past [`MAX_FINISHED`] in
+/// all. Called each time a ticket finishes, so at most one goes for each
+/// limit. Unfinished tickets stay: they are bounded by the items that may
+/// wait on each key.
+fn trim(state: &mut State, owner: &Owner) {
+    let finished = |state: &State, owner: Option<&Owner>| {
+        state
+            .tickets
+            .iter()
+            .filter(|(_, t)| t.finished_at.is_some() && owner.is_none_or(|o| &t.owner == o))
+            .count()
+    };
+    let oldest = |state: &State, owner: Option<&Owner>| {
+        state
+            .tickets
+            .iter()
+            .filter(|(_, t)| owner.is_none_or(|o| &t.owner == o))
+            .filter(|(_, t)| t.finished_at.is_some())
+            .map(|(id, t)| (t.finished_order, id))
+            .min()
+            .map(|(_, id)| id.clone())
+    };
+    for (owner, limit) in [(Some(owner), MAX_FINISHED_PER_OWNER), (None, MAX_FINISHED)] {
+        while finished(state, owner) > limit {
+            let Some(id) = oldest(state, owner) else {
+                break;
+            };
+            state.tickets.remove(&id);
+        }
+    }
+}
+
+/// The polls waiting on a ticket now, in all and by owner.
+#[derive(Default)]
+pub(crate) struct Polls {
+    state: Mutex<(usize, HashMap<Owner, usize>)>,
+}
+
+impl Polls {
+    /// A place to wait for `owner`'s poll, held until dropped; `None` when
+    /// [`MAX_POLLS`] are waiting, or [`MAX_POLLS_PER_OWNER`] of theirs.
+    pub fn enter(&self, owner: &Owner) -> Option<Poll<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (all, by_owner) = &mut *state;
+        let theirs = by_owner.get(owner).copied().unwrap_or(0);
+        if *all >= MAX_POLLS || theirs >= MAX_POLLS_PER_OWNER {
+            return None;
+        }
+        *all += 1;
+        by_owner.insert(owner.clone(), theirs + 1);
+        Some(Poll {
+            polls: self,
+            owner: owner.clone(),
+        })
+    }
+
+    /// How many polls are waiting, for tests.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+}
+
+/// A poll's place to wait.
+pub(crate) struct Poll<'a> {
+    polls: &'a Polls,
+    owner: Owner,
+}
+
+impl Drop for Poll<'_> {
+    fn drop(&mut self) {
+        let mut state = self.polls.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (all, by_owner) = &mut *state;
+        *all = all.saturating_sub(1);
+        if let Some(theirs) = by_owner.get_mut(&self.owner) {
+            *theirs -= 1;
+            if *theirs == 0 {
+                by_owner.remove(&self.owner);
+            }
+        }
+    }
 }
 
 fn view_of(

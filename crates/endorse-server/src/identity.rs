@@ -2,7 +2,7 @@
 //! the workloads whose claims it matches.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use endorse_core::oidc::{self, Claims, Issuer};
 use endorse_core::web::Web;
@@ -12,10 +12,19 @@ use serde_json::Value;
 use crate::config::Settings;
 use crate::{Refusal, RefusalKind};
 
-/// How long after fetching an issuer's keys a token naming a key it doesn't
-/// have makes the server fetch them again. A token can name any key ID, so
-/// without a limit anyone could make the server fetch on every request.
+/// How long after trying to fetch an issuer's keys, whether that worked or
+/// not, the server may try again. A token can name any key ID, so without a
+/// limit anyone could make the server fetch on every request.
 const REFETCH_SECS: u64 = 60;
+/// How old an issuer's keys may be before the next token checked with them
+/// fetches them again; if that fails, they're used as they are.
+const MAX_AGE_SECS: u64 = 60 * 60;
+/// How old an issuer's keys may be before they're no longer used at all.
+const MAX_STALE_SECS: u64 = 24 * 60 * 60;
+
+/// What a caller is told when the issuer's keys can't be had; what went
+/// wrong is in the log.
+const UNAVAILABLE: &str = "the server can't check tokens from this issuer right now";
 
 /// Claims kept for the audit log, when a token has them.
 const LOGGED_CLAIMS: &[&str] = &[
@@ -72,13 +81,85 @@ impl Principal {
 /// An issuer, and its keys once fetched.
 struct Entry {
     url: String,
+    /// Never held across a fetch, so a slow issuer holds up only the
+    /// callers that need what it fetches.
     cached: Mutex<Cached>,
 }
 
+#[derive(Default)]
 struct Cached {
     issuer: Option<Arc<Issuer>>,
     /// When its keys were last fetched, in seconds since 1970.
     fetched_at: u64,
+    /// When a fetch was last tried, whatever came of it.
+    tried_at: Option<u64>,
+    /// Why the last fetch failed; `None` once one works.
+    failed: Option<String>,
+    /// The fetch under way, which callers that need it wait for.
+    fetching: Option<Arc<Fetch>>,
+}
+
+/// A fetch of an issuer's keys, whose one result its callers share.
+#[derive(Default)]
+struct Fetch {
+    result: Mutex<Option<Result<Arc<Issuer>, String>>>,
+    done: Condvar,
+}
+
+impl Fetch {
+    fn wait(&self) -> Result<Arc<Issuer>, String> {
+        let mut result = lock(&self.result);
+        loop {
+            if let Some(result) = &*result {
+                return result.clone();
+            }
+            result = self.done.wait(result).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Ends a fetch when dropped, failed if it didn't finish, so that a fetch
+/// that panics never leaves its callers waiting.
+struct Fetching<'a> {
+    entry: &'a Entry,
+    fetch: Arc<Fetch>,
+    now: u64,
+    result: Option<Result<Arc<Issuer>, String>>,
+}
+
+impl Drop for Fetching<'_> {
+    fn drop(&mut self) {
+        let result = self
+            .result
+            .take()
+            .unwrap_or_else(|| Err("fetching the keys stopped unexpectedly".into()));
+        let mut cached = lock(&self.entry.cached);
+        match &result {
+            Ok(issuer) => {
+                cached.issuer = Some(issuer.clone());
+                cached.fetched_at = self.now;
+                cached.failed = None;
+            }
+            Err(e) => cached.failed = Some(e.clone()),
+        }
+        cached.fetching = None;
+        drop(cached);
+        *lock(&self.fetch.result) = Some(result);
+        self.fetch.done.notify_all();
+    }
+}
+
+/// What a caller does about an issuer's keys.
+enum Plan {
+    /// Checks the token with these.
+    Use(Arc<Issuer>),
+    /// Fetches them itself, then checks with what it got, or with these
+    /// keys it holds already if the fetch fails.
+    Fetch(Arc<Fetch>, Option<Arc<Issuer>>),
+    /// Waits for the fetch under way.
+    Wait(Arc<Fetch>),
+    /// Is told the issuer is unavailable, for this reason.
+    Unavailable(String),
 }
 
 /// The configured issuers, each with its keys once fetched.
@@ -98,10 +179,7 @@ impl Issuers {
                         name.clone(),
                         Entry {
                             url: url.clone(),
-                            cached: Mutex::new(Cached {
-                                issuer: None,
-                                fetched_at: 0,
-                            }),
+                            cached: Mutex::new(Cached::default()),
                         },
                     )
                 })
@@ -132,30 +210,39 @@ impl Issuers {
             .find(|(_, e)| e.url == iss)
             .ok_or_else(|| refused("the token's issuer isn't one this server trusts"))?;
 
-        let issuer = {
-            let mut cached = entry.cached.lock().unwrap_or_else(|e| e.into_inner());
-            let refetch = match &cached.issuer {
-                None => true,
-                Some(issuer) => {
-                    oidc::key_id(token).is_some_and(|kid| !issuer.has_key(&kid))
-                        && now >= cached.fetched_at.saturating_add(REFETCH_SECS)
+        // The caller is told only that the issuer can't be had now; the log
+        // line says why.
+        let unavailable = |reason: &str| {
+            (
+                Refusal::new(RefusalKind::Unavailable, UNAVAILABLE),
+                format!("can't get the keys of the issuer \"{name}\": {reason}"),
+            )
+        };
+        let kid = oidc::key_id(token);
+        let issuer = match plan(entry, kid.as_deref(), now) {
+            Plan::Use(issuer) => issuer,
+            Plan::Wait(fetch) => fetch.wait().map_err(|e| unavailable(&e))?,
+            Plan::Fetch(fetch, held) => {
+                let mut fetching = Fetching {
+                    entry,
+                    fetch,
+                    now,
+                    result: None,
+                };
+                // The network's error may quote a value filled in from the
+                // environment; it alone is hidden, for every caller of the
+                // fetch and the log line alike.
+                let result = Issuer::fetch(&web, &entry.url)
+                    .map(Arc::new)
+                    .map_err(|e| redact::text(&e.to_string()));
+                fetching.result = Some(result.clone());
+                drop(fetching);
+                match (result, held) {
+                    (Ok(issuer), _) | (Err(_), Some(issuer)) => issuer,
+                    (Err(e), None) => return Err(unavailable(&e)),
                 }
-            };
-            if refetch {
-                let fetched = Issuer::fetch(&web, &entry.url).map_err(|e| {
-                    // The network's error may quote a value filled in from
-                    // the environment; it alone is hidden, for the answer
-                    // and the log line alike.
-                    let message = format!(
-                        "can't get the keys of the issuer \"{name}\": {}",
-                        redact::text(&e.to_string())
-                    );
-                    (Refusal::new(RefusalKind::Unavailable, &message), message)
-                })?;
-                cached.issuer = Some(Arc::new(fetched));
-                cached.fetched_at = now;
             }
-            cached.issuer.clone().expect("fetched above")
+            Plan::Unavailable(reason) => return Err(unavailable(&reason)),
         };
 
         let claims = issuer.verify(token, &settings.url, now).map_err(|e| {
@@ -196,6 +283,60 @@ impl Issuers {
                 .collect(),
         })
     }
+}
+
+/// What a caller whose token names key `kid` does about `entry`'s keys at
+/// `now`: uses those held when they have the key and are fresh, or when no
+/// fetch may start; else fetches, or waits for the fetch under way. One
+/// whose key is held never waits.
+fn plan(entry: &Entry, kid: Option<&str>, now: u64) -> Plan {
+    let mut cached = lock(&entry.cached);
+    let held = cached
+        .issuer
+        .clone()
+        .filter(|_| now < cached.fetched_at.saturating_add(MAX_STALE_SECS));
+    let fresh = now < cached.fetched_at.saturating_add(MAX_AGE_SECS);
+    let may_try = cached
+        .tried_at
+        .is_none_or(|at| now >= at.saturating_add(REFETCH_SECS));
+    match held {
+        Some(issuer) if kid.is_none_or(|kid| issuer.has_key(kid)) => {
+            if fresh || !may_try || cached.fetching.is_some() {
+                return Plan::Use(issuer);
+            }
+            Plan::Fetch(start(&mut cached, now), Some(issuer))
+        }
+        held => {
+            if let Some(fetch) = &cached.fetching {
+                return Plan::Wait(fetch.clone());
+            }
+            if !may_try {
+                if let Some(reason) = &cached.failed {
+                    return Plan::Unavailable(format!(
+                        "{reason}; not tried again until {REFETCH_SECS} seconds after the last try"
+                    ));
+                }
+                // Fetched less than a minute ago: the key isn't the
+                // issuer's, and checking the token says so.
+                if let Some(issuer) = held {
+                    return Plan::Use(issuer);
+                }
+            }
+            Plan::Fetch(start(&mut cached, now), None)
+        }
+    }
+}
+
+/// Marks a fetch begun at `now`, for others to wait for.
+fn start(cached: &mut Cached, now: u64) -> Arc<Fetch> {
+    let fetch = Arc::new(Fetch::default());
+    cached.fetching = Some(fetch.clone());
+    cached.tried_at = Some(now);
+    fetch
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `text` with whatever is between double quotes left out. A quoted value

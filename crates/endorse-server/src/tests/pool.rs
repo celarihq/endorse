@@ -372,7 +372,8 @@ fn an_opening_that_fails_fails_its_ticket_once() {
     // One login tried, not one for each item.
     assert_eq!(opens(), 4);
 
-    // The next ticket's item opens the key again.
+    // The next ticket's item a minute later opens the key again.
+    setup.advance(60);
     watch.open_fails.store(false, Ordering::SeqCst);
     watch.open_ms.store(0, Ordering::SeqCst);
     watch.expires_at.store(NOW + 5000, Ordering::SeqCst);

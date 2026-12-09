@@ -108,8 +108,15 @@ fn run(config: &std::path::Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Every call into the server runs on a blocking thread. Each of the 256
+    // connections served at once has one call in hand at most, and a poll of
+    // a ticket can go on waiting after its caller hangs up, up to 64 of them
+    // in all. So 256 + 64 threads are enough that a connection's call never
+    // waits behind polls left over; past that, calls queue for a thread
+    // rather than each start one.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(320)
         .build()
     {
         Ok(runtime) => runtime,

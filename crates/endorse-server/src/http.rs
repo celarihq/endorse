@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Consistency, Error, Item, ItemState, KeyInfo, OwnedRequest, Peer, Refusal, RefusalKind, Server,
-    TicketView,
+    TicketView, short,
 };
 
 /// The largest request body taken.
@@ -55,6 +55,11 @@ const BODY_TIME: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 256;
 /// The longest `Idempotency-Key`, in characters.
 const MAX_IDEMPOTENCY_KEY: usize = 128;
+/// The longest file name an item may give, in bytes.
+const MAX_FILE: usize = 1024;
+/// The most of serde's message about a body that isn't JSON that is echoed,
+/// in characters: it may quote the body.
+const MAX_JSON_ERROR: usize = 200;
 /// When to try again after `503 Service Unavailable`, in seconds.
 const UNAVAILABLE_RETRY_SECS: u64 = 5;
 /// What a caller is told when a handler fails; what went wrong is the
@@ -639,8 +644,10 @@ struct WireItem {
 
 /// The items of a signing request's body.
 fn items(body: &[u8]) -> Result<Vec<Item>, String> {
-    let body: SignBody = serde_json::from_slice(body)
-        .map_err(|e| format!("the body isn't a signing request's JSON: {e}"))?;
+    let body: SignBody = serde_json::from_slice(body).map_err(|e| {
+        let e: String = e.to_string().chars().take(MAX_JSON_ERROR).collect();
+        format!("the body isn't a signing request's JSON: {e}")
+    })?;
     body.items
         .into_iter()
         .enumerate()
@@ -706,17 +713,24 @@ fn item(wire: WireItem) -> Result<Item, String> {
             trusted_comment: wire.trusted_comment.unwrap_or_default(),
         },
     };
+    // The name goes into the log line as given, so it is kept short and to
+    // one line.
+    if let Some(file) = &wire.file {
+        if file.len() > MAX_FILE {
+            return Err(format!(
+                "`file` is {} bytes, more than the {MAX_FILE} it may be",
+                file.len()
+            ));
+        }
+        if file.chars().any(char::is_control) {
+            return Err("`file` holds a control character".into());
+        }
+    }
     Ok(Item {
         scheme,
         request,
         file: wire.file,
     })
-}
-
-/// The first 64 characters of `text`, a caller's own, to echo back in an
-/// answer, as [`endorse_core::oidc`] cuts the token header's values.
-fn short(text: &str) -> String {
-    text.chars().take(64).collect()
 }
 
 /// A key as `GET /v1/keys` lists it; `None` for a key of a type the wire

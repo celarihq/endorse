@@ -9,6 +9,7 @@ mod groups;
 mod keys;
 mod log;
 mod pool;
+mod refusals;
 mod serving;
 mod signing;
 mod tickets;
@@ -121,16 +122,20 @@ keys = ["rsa", "ec", "mini"]
     )
 }
 
-/// Serves the fixture issuer, counts requests, and fails when told to.
+/// Serves the fixture issuer, counts requests, holds them at its gate, and
+/// fails when told to.
 pub struct FakeWeb {
     pub requests: AtomicUsize,
     pub failing: AtomicBool,
+    /// Holds each request back until opened; open to begin with.
+    pub gate: Gate,
 }
 
 impl Web for FakeWeb {
     fn send(&self, request: &WebRequest) -> Result<Response, String> {
         assert_eq!(request.method, Method::Get);
         self.requests.fetch_add(1, Ordering::SeqCst);
+        self.gate.pass();
         if self.failing.load(Ordering::SeqCst) {
             return Err("connection refused".into());
         }
@@ -183,6 +188,21 @@ impl Gate {
         while state.1 < count {
             state = self.changed.wait(state).unwrap();
         }
+    }
+
+    /// Waits until `count` are held at the gate, for at most `limit`;
+    /// fails the test after that.
+    pub fn wait_for_held_within(&self, count: usize, limit: Duration) {
+        let state = self.state.lock().unwrap();
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(state, limit, |state| state.1 < count)
+            .unwrap();
+        assert!(
+            !timeout.timed_out(),
+            "{} held at the gate after {limit:?}, not {count}",
+            state.1
+        );
     }
 
     /// How many signatures are held at the gate now.
@@ -364,6 +384,7 @@ impl Setup {
             web: Arc::new(FakeWeb {
                 requests: AtomicUsize::new(0),
                 failing: AtomicBool::new(false),
+                gate: Gate::default(),
             }),
             notes: Arc::new(Mutex::new(Vec::new())),
             watch: Arc::new(Watch::default()),
@@ -595,6 +616,28 @@ pub fn rsa_item(server: &Server, who: &Principal) -> Item {
         scheme,
         request,
         file: Some("app.exe".into()),
+    }
+}
+
+/// Waits until `done` says so, looking every 10 ms, for at most `limit`;
+/// fails the test after that.
+pub fn wait_until(limit: Duration, what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + limit;
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: not after {limit:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Someone else with the same workloads, whose tickets and refusals are
+/// their own.
+pub fn owner_named(who: &Principal, subject: &str) -> Principal {
+    Principal {
+        subject: subject.into(),
+        ..who.clone()
     }
 }
 
