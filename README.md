@@ -2,7 +2,7 @@
 
 Sign Windows binaries and other files from Linux, macOS or Windows, with the key wherever it lives: a file, a PKCS#11 token, a cloud service, or a signing server of your own.
 
-endorse is pre-release. It hasn't had an independent security audit, there are no releases yet, and its commands and settings may still change. It is built and tested on Windows and Linux; the macOS code hasn't been built or run yet.
+endorse is pre-release. It hasn't had an independent security audit, there are no releases yet, and its commands and settings may still change. Every change is built and tested on Linux, Windows and macOS (Apple Silicon).
 
 ## What it does
 
@@ -84,7 +84,7 @@ The programs are `endorse` and `endorse-server`, in `target/release`.
 
 ## Not done yet
 
-- macOS builds, and releases to download.
+- Releases to download.
 - A PKCS#11 module backed by any key source, so other tools can sign through endorse.
 - Windows CNG keys, and other cloud key services.
 - Minisign 2's SLH-DSA keys.
