@@ -1,0 +1,147 @@
+# Signing through a server
+
+`endorse-server` keeps keys on one machine and signs for others: build machines, CI jobs, other people's laptops. A client sends what the signature is made from (the signed attributes, which hold the file's hash, or for Minisign the hash itself) and gets the signature back. The file never leaves the client, and the key never leaves the server. As the agent does, the server rebuilds each request with endorse's own code and signs only what comes out the same.
+
+## The client
+
+A client's profile:
+
+```toml
+[profiles.codesign]
+provider    = "remote"
+server      = "https://sign.example.com"
+key         = "codesign"      # the key's name on the server; default the profile's name
+description = "My App"
+```
+
+```sh
+endorse sign -p codesign app.exe
+```
+
+`server` must start with `https://`, or with `http://` for `localhost`, `127.0.0.1` or `[::1]`. `format`, `digest`, `description`, `url`, `timestamp`, `if_signed`, `public_key` and `trusted_comment` work as in any other profile; a Minisign profile needs `public_key`, as it does with the agent. The client timestamps each signature itself. `session = "agent"` is an error, since the server holds the key already.
+
+The client proves who it is with a token. In a GitHub Actions job, endorse asks GitHub for the job's ID token, made out to the profile's `server`:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+steps:
+  - run: endorse sign -p codesign dist/MyApp.exe
+```
+
+Elsewhere, put a token in [your own file](profiles.md#your-own-file) under the server's URL, written as the profile writes it. Headers for a proxy in front of the server (Cloudflare Access, say) go there too:
+
+```toml
+[servers."https://sign.example.com"]
+token = "${env.SIGN_TOKEN}"
+
+[servers."https://sign.example.com".headers]
+CF-Access-Client-Id     = "${env.CF_ACCESS_CLIENT_ID}"
+CF-Access-Client-Secret = "${env.CF_ACCESS_CLIENT_SECRET}"
+```
+
+A CI system that hands out a token as a variable can keep such a file in the repository's CI folder and point endorse at it with `ENDORSE_USER_CONFIG=ci/endorse-user.toml`. `[servers]` is an error in a project's `endorse.toml`, because the token and headers go to whatever address the table names. A project's file may name the `server`: GitHub's token is made out to that URL, so a file that points somewhere else gets a token only that other server would accept. Headers endorse sets itself, such as `Authorization`, `Content-Type` and `Idempotency-Key`, can't be set there.
+
+When the server is busy it says when to check back, and endorse does, for up to 30 minutes; then it withdraws the request. A GitHub token the server refuses is fetched again once, and a server that answers 503 is tried again up to five times. A request sent again carries the same idempotency key, so nothing is signed twice. Redirects aren't followed, and an answer that isn't the server's own (a proxy's login page, say) is reported without its content.
+
+## Proof that a signature was logged
+
+Each signature comes with proof that the server wrote it to its audit log ([below](#the-audit-log)), and endorse checks that proof before it uses the signature. The log signs its checkpoints twice: with Ed25519, and with ML-DSA-44, a post-quantum signature that still holds if Ed25519 falls to a quantum computer. The ML-DSA code is young and not yet audited, so the Ed25519 signature stays beside it rather than giving way to it. To check the log's signatures on the proof too, give the profile the log's public keys. The server prints them when it starts, and `GET /v1/log` returns them. They're public, so a project's file may hold them:
+
+```toml
+[profiles.codesign]
+provider = "remote"
+server   = "https://sign.example.com"
+log_key = [
+  "sign.example.com+5f1c09e2+AZ0x…",
+  """\
+    sign.example.com+9d04c1aa+BqK3…\
+    …\
+    """,
+]
+```
+
+`endorse log show` prints that setting for the profile, ready to paste, then the log's latest checkpoint. The ML-DSA-44 key is some 1,800 characters, so it's wrapped, each line ending with `\`, which TOML joins back together. Without `log_key` in the profile, the keys it prints are as the server states them. `log_key` may also be a single key, as profiles from before the second key have it; `endorse log show` then says the log also signs with a key the profile doesn't pin.
+
+With `log_key`, an answer with no proof, or with a checkpoint that isn't signed by every key the profile pins, is an error, and the file is left as it was. The second signature adds about 3.2 KB to each answer and to each checkpoint endorse prints. Once it has signed, `endorse sign` prints the log's checkpoint that covers this run's signatures. Keep it (a CI job's log does), and later check the server's log against it:
+
+```sh
+endorse-server check-log --checkpoint saved.checkpoint /srv/endorse/audit.jsonl
+```
+
+Or, without access to the server's disk, ask the server to prove its log has only grown since:
+
+```sh
+endorse log check saved.checkpoint
+```
+
+It says one of three things. The log still holds the lines the checkpoint covers, and how many it has now: it exits 0. The log has fewer lines than that, so lines were removed. Or the log's first lines aren't the ones the checkpoint was made over, so a line was changed or replaced. The last two are errors. With `log_key`, the server's checkpoint must be signed by every key it pins, and the saved one by one of them at least, since a checkpoint saved before the log had its ML-DSA-44 key carries only the Ed25519 signature; without `log_key`, their signatures aren't checked, and endorse says so. `-` reads the checkpoint from standard input.
+
+For a scheduled job, `endorse log check --update log.checkpoint` replaces the file with the latest checkpoint once the check holds, and when the file isn't there yet, saves the latest checkpoint to start with. The file has to be kept between runs; after a check that fails, it's left as it was. Asking needs a token the server accepts, which today means a job's ID token, as for signing, though no key need be granted to it. The server answers this at `GET /v1/log/consistency?from=N`, with the proof from its first N lines to the latest checkpoint, or with 409 and the latest checkpoint when it has fewer than N.
+
+## Running the server
+
+The server has a file of its own:
+
+```toml
+# endorse-server.toml
+[server]
+url = "https://sign.example.com"   # tokens must be made out to exactly this
+log = "audit.jsonl"
+
+[[listen]]
+address = "127.0.0.1:8080"
+tls = "off"
+
+[issuers.github]
+url = "https://token.actions.githubusercontent.com"
+
+[workloads.release-ci]
+issuer = "github"
+claims = { repository_id = 812345678, ref = "refs/tags/v*", environment = "release" }
+
+[profiles.codesign]                # an endorse.toml profile, nothing restricted
+provider = "file"
+key = "/srv/endorse/signer.pfx"
+password = "${env.SIGNER_PASSWORD}"
+
+[[allow]]
+who = ["release-ci"]
+keys = ["codesign"]
+
+[[anchors]]                        # another copy of each checkpoint
+type = "file"
+path = "/mnt/backup/endorse.checkpoint"
+```
+
+```sh
+endorse-server --config /srv/endorse/endorse-server.toml
+endorse-server check-log /srv/endorse/audit.jsonl
+```
+
+A token must come from one of the `[issuers]`, signed with a key it publishes and made out to `url`; its claims make it one or more workloads, and `[[allow]]` says which keys they may use. A GitHub Actions workload must match `repository_id` or `repository_owner_id` exactly, since a name can change hands.
+
+The server serves plain HTTP. Put a proxy that ends TLS in front of it and listen on a loopback address; it warns when it listens on any other. `GET /v1/health` needs no token, for the proxy's health check.
+
+## The audit log
+
+Everything signed, failed or refused is a line of JSON in the audit log: the time, the key and its certificate's serial number, the file's hash, the description and URL or trusted comment, who asked (issuer, subject and workloads) and from where. Each line holds the SHA-256 of the line before it, so `check-log` finds a line that was changed or taken out, unless every line after it was rewritten to match. Nothing is signed while the log can't be written.
+
+The lines are also the leaves of a Merkle tree (RFC 6962). After each write the server signs a checkpoint, the tree's size and root, with the log's own keys: Ed25519 first, then ML-DSA-44, as a C2SP tlog-cosignature at the server's time. The keys are in `audit.jsonl.key`, one on each line, made at the first start: keep it with the log, and back it up. A log from before the second key has only the Ed25519 line there; at its next start the server adds an ML-DSA-44 key by the same name, rewriting the file in one step, and says so. The latest checkpoint goes to `audit.jsonl.checkpoint` and to each `[[anchors]]` file (`type = "file"` is the only kind yet; a relative `path` is taken from the config file's folder). Every signature's answer holds its log line, the line's place in the tree, and the checkpoint. Lines that arrive while the log is writing are written together, with one sync to disk and one checkpoint for them all, and each still gets its own proof, so a signature's checkpoint may cover lines after its own. A write that fails fails every line in it and leaves the log as it was, cut back to its last whole line if the write got part way. `GET /v1/log` returns `{"keys": [...], "checkpoint": "..."}`, the log's public keys, Ed25519 first, and its latest checkpoint, to anyone the server knows.
+
+At start the server checks the log against `audit.jsonl.checkpoint` and each anchor, and won't start if lines were removed from the end, a line was changed or replaced, or a checkpoint isn't signed by the log's keys. One signature is enough there, so a checkpoint from before the second key still holds, but a signature by one of the log's keys that doesn't verify is an error. `check-log` does the same, with `--checkpoint` for each saved checkpoint and `--key` for each public key. Without `--key` it uses `audit.jsonl.key` if it's there, and otherwise says it didn't check the signatures. An anchor that can't be written doesn't stop signing; the log records it once (`anchor_failed`), and again when it works (`anchor_resumed`).
+
+What this catches: an edit, a removal or a rewrite of anything a checkpoint already covers, by anyone who holds that checkpoint: the server at start, an anchor, or a CI job's log where endorse printed it. What it doesn't: changes after the last checkpoint someone outside holds, and someone who can rewrite the log, its key and every copy of the checkpoints. `audit.jsonl.checkpoint` sits beside the log, so against someone who can rewrite the server's own disk, only an anchor on another volume or machine helps.
+
+Limits for now: the tree is held in memory (about 64 bytes a line) and rebuilt from the log at each start; only file anchors; one Ed25519 and one ML-DSA-44 key, with no way yet to replace either. Looking up a signature in the log, or reading its lines over HTTP, isn't there yet.
+
+## Many signatures at once
+
+A profile in the server's file may set its key's `concurrent`, `retries`, `retry_wait` and `max_wait`, and a Certum key's `batch`, which hold for every client of that key, as in endorse.toml; timestamp settings are refused there, timestamps being the client's. The server signs with each key up to its limit at once: an azure key's `concurrent`, or its provider's default; a certum key's `concurrent` times its `batch`, up to 64, so that signatures asked for together can share a task while the key still has no more than `concurrent` tasks in flight; a key file's `concurrent`, or one for each of the machine's processors, up to 64; a token, one at a time. Across all its keys it has at most `concurrent` signatures in progress, from `[server]` (16 unless it says, 1 to 256), handed out in the order they were asked for. A key whose login has ended is opened again once, however many signatures are waiting for it.
+
+When `endorse sign` signs several files at once through a server, it sends their signatures as lists, up to 64 in a request: the first waits 5 ms for the others, and those asked for while a list is in flight go in the next. Each signature, and the proof that it is in the log, is still checked by itself, and one that fails fails only its own file.
+
+## Not done yet
+
+People signing in (only workloads with ID tokens can sign), approval (a key whose policy asks for it is refused for now), timestamps through the server, and TLS of its own.

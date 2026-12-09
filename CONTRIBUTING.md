@@ -12,4 +12,4 @@ Pull requests can't be merged yet. endorse is under the AGPL, and a patch is onl
 mise run check
 ```
 
-This runs `cargo fmt --check`, clippy with `-D warnings` and the tests, with the tools pinned in `mise.toml`. The README's [Checks](README.md#checks) section says what the tests cover.
+This runs `cargo fmt --check`, clippy with `-D warnings` and the tests, with the tools pinned in `mise.toml`. [Development](docs/development.md) has the layout and what the tests cover.
