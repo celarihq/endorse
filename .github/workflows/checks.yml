@@ -23,10 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS minutes cost ten times Linux's while the repository is private,
-        # so pushes leave it out until the repository is public. Pull requests
-        # to main and manual runs always include it.
-        os: ${{ fromJSON((github.event_name != 'push' || !github.event.repository.private) && '["ubuntu-26.04", "windows-2025", "macos-26"]' || '["ubuntu-26.04", "windows-2025"]') }}
+        os: [ubuntu-26.04, windows-2025, macos-26]
     defaults:
       run:
         shell: bash

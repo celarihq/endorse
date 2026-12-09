@@ -8,7 +8,7 @@ mise run check
 
 Runs `cargo fmt --check`, clippy with `-D warnings` and the tests, with the tools pinned in `mise.toml`.
 
-GitHub runs the same three steps on Linux and Windows for every push to `main` or `develop`, and on macOS too for pull requests to `main` (`.github/workflows/checks.yml`).
+GitHub runs the same three steps on Linux, Windows and macOS for every push to `main` or `develop` and every pull request to `main` (`.github/workflows/checks.yml`).
 
 ## Layout
 
