@@ -294,7 +294,7 @@ fn read_frame(
     timeout: Duration,
 ) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
     let mut len = [0u8; 4];
-    stream.set_read_timeout(Some(timeout))?;
+    wait_up_to(stream, timeout);
     loop {
         match stream.read(&mut len[..1]) {
             Ok(0) => return Ok(None),
@@ -318,6 +318,15 @@ fn read_frame(
     Ok(Some(payload))
 }
 
+/// Sets how long the next read of `stream` may wait. macOS refuses this
+/// once the other side has closed, though what it sent can still be read:
+/// the agent answers a request to stop and is gone before the reply is
+/// read. So a refusal is left for the read to report, which then gives the
+/// rest of what was sent, or the end.
+fn wait_up_to(stream: &UnixStream, timeout: Duration) {
+    let _ = stream.set_read_timeout(Some(timeout));
+}
+
 /// Fills `buf` from `stream` before `deadline`.
 fn read_by(stream: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> std::io::Result<()> {
     let mut at = 0;
@@ -331,7 +340,7 @@ fn read_by(stream: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> std::i
         }
         // A timeout below a millisecond could round to none, which waits
         // for ever.
-        stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        wait_up_to(stream, left.max(Duration::from_millis(1)));
         match stream.read(&mut buf[at..]) {
             Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => at += n,
@@ -1305,7 +1314,7 @@ mod tests {
     /// throwing away) anything it sent first; how long that took.
     fn closed_within_wait(stream: &mut UnixStream) -> (bool, Duration) {
         let started = Instant::now();
-        stream.set_read_timeout(Some(WAIT)).unwrap();
+        wait_up_to(stream, WAIT);
         let mut buf = [0u8; 64];
         loop {
             match stream.read(&mut buf) {
