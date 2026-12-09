@@ -24,11 +24,16 @@ RUN set -eux; \
 
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p endorse-server
 
-# Offline: every crate is here already, and the notices come from the
-# crates' own files, never from a service. It fails if any crate's licence
-# can't be found or isn't one about.toml accepts.
+# Every crate the lock file names, in one step: the two after it use the
+# network for nothing. cargo-about reads the whole workspace's dependencies
+# before it picks the server's, so it needs more than the build downloads.
+RUN cargo fetch --locked
+RUN cargo build --release --frozen -p endorse-server
+
+# The notices come from the crates' own files, never from a service. It
+# fails if any crate's licence can't be found or isn't one about.toml
+# accepts.
 RUN cargo about generate --frozen --fail \
         --config about.toml \
         --manifest-path crates/endorse-server/Cargo.toml \
