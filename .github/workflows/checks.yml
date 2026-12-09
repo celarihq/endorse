@@ -1,0 +1,63 @@
+name: checks
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request replaces the run in progress.
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # macOS minutes cost ten times Linux's while the repository is private,
+        # so pushes leave it out until the repository is public. Pull requests
+        # to main and manual runs always include it.
+        os: ${{ fromJSON((github.event_name != 'push' || !github.event.repository.private) && '["ubuntu-26.04", "windows-2025", "macos-26"]' || '["ubuntu-26.04", "windows-2025"]') }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # mise.toml is the one place the Rust version is written. The toolchain
+      # goes in before the cache step, whose key follows the compiler.
+      - name: Install the pinned Rust
+        run: |
+          version=$(sed -n 's/^rust = { version = "\([^"]*\)".*/\1/p' mise.toml)
+          if [ -z "$version" ]; then
+            echo "::error::no Rust version found in mise.toml"
+            exit 1
+          fi
+          rustup toolchain install "$version" --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup default "$version"
+          rustc --version
+
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+        with:
+          version: 1.31.0
+
+      # The same three steps as `mise run check`, with cargo run through mbx.
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: mbx clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: mbx test --workspace --locked

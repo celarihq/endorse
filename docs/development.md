@@ -8,6 +8,8 @@ mise run check
 
 Runs `cargo fmt --check`, clippy with `-D warnings` and the tests, with the tools pinned in `mise.toml`.
 
+GitHub runs the same three steps on Linux and Windows for every push to `main` or `develop`, and on macOS too for pull requests to `main` (`.github/workflows/checks.yml`).
+
 ## Layout
 
 - `crates/endorse-core`: key sources (file, PKCS#11, Certum, Azure, minisign key files, a signing server), hashing (behind a backend trait; RustCrypto by default), Authenticode and Minisign signature building, timestamps, the limits on calls to a service, ID token checks, and the audit log's Merkle tree and checkpoints. No network or config code: the Certum, Azure and server protocols are here, but the caller supplies the HTTP client.
