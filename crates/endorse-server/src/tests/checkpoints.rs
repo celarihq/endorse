@@ -1002,3 +1002,191 @@ fn check_log_matches_the_log_with_its_checkpoints() {
     let found = check_log(&path, std::slice::from_ref(&saved), &[]).unwrap();
     assert_eq!(found.checkpoints, [(saved, 1)]);
 }
+
+/// `text` with `log_name` set to `name` in `[server]`.
+fn with_log_name(text: &str, name: &str) -> String {
+    let log = "log = \"audit.jsonl\"\n";
+    assert!(text.contains(log));
+    text.replacen(log, &format!("{log}log_name = \"{name}\"\n"), 1)
+}
+
+/// `text` with the server's address `url`.
+fn with_url(text: &str, url: &str) -> String {
+    let from = "url = \"https://sign.example.com\"";
+    assert!(text.contains(from));
+    text.replacen(from, &format!("url = \"{url}\""), 1)
+}
+
+/// The origin of a checkpoint, once every one of `server`'s log keys has
+/// signed it.
+fn origin_of(server: &Server, note: &str) -> String {
+    Checkpoint::parse(opened_by_all(note, &log_verifiers(server)))
+        .unwrap()
+        .origin
+}
+
+/// What the server notes when the log's name isn't what its address gives.
+fn name_notice(setup: &Setup, name: &str, url: &str) -> String {
+    format!(
+        "the audit log {} is named \"{name}\", not after the server's address {url}: its name was \
+         fixed when its keys were made; that's harmless, since the name is a label and clients \
+         check the keys they pinned, but it can be made explicit with log_name = \"{name}\" in \
+         [server]",
+        setup.log_path().display()
+    )
+}
+
+/// The notes that speak of the log's name.
+fn name_notes(setup: &Setup) -> Vec<String> {
+    setup
+        .notes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|n| n.contains("is named") || n.contains("log_name"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn new_keys_are_named_after_log_name_or_else_the_address() {
+    for (name, text) in [
+        (
+            "audit.example.org",
+            with_log_name(&config_text(), "audit.example.org"),
+        ),
+        ("sign.example.com", config_text()),
+    ] {
+        let setup = Setup::new(&format!("tlog-name-{name}"));
+        let server = setup.start(&text).unwrap();
+        for key in server.log_keys() {
+            assert!(key.starts_with(&format!("{name}+")), "{key}");
+        }
+        assert!(
+            key_file_signers(&setup)
+                .iter()
+                .all(|signer| signer.name() == name)
+        );
+        // The checkpoint signed at start, and the one with a line.
+        assert_eq!(origin_of(&server, &server.log_checkpoint()), name);
+        let receipt = sign(&server, 1);
+        assert_eq!(origin_of(&server, &receipt.checkpoint), name);
+        // Keys made now are named as asked, so there's nothing to say.
+        assert_eq!(name_notes(&setup), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_log_name_other_than_the_keys_is_refused() {
+    let setup = Setup::new("tlog-name-changed");
+    let server = setup.start(&config_text()).unwrap();
+    sign(&server, 1);
+    drop(server);
+    let keys = std::fs::read_to_string(key_file(&setup)).unwrap();
+    let log = setup.log_text();
+
+    let err = setup
+        .start(&with_log_name(&config_text(), "audit.example.org"))
+        .err()
+        .unwrap()
+        .to_string();
+    for expected in [
+        format!("the audit log {}", setup.log_path().display()),
+        "is named \"sign.example.com\"".to_string(),
+        "`log_name` in [server] is \"audit.example.org\", so the server won't start".to_string(),
+        "a log's name can't change once its keys exist".to_string(),
+        "leave `log_name` out, set it to \"sign.example.com\", or start a new log".to_string(),
+    ] {
+        assert!(err.contains(&expected), "expected {expected:?} in: {err}");
+    }
+    // Nothing was changed.
+    assert_eq!(std::fs::read_to_string(key_file(&setup)).unwrap(), keys);
+    assert_eq!(setup.log_text(), log);
+
+    // The name the keys have starts quietly, even at another address.
+    for text in [
+        with_log_name(&config_text(), "sign.example.com"),
+        with_url(
+            &with_log_name(&config_text(), "sign.example.com"),
+            "https://signing.example.net",
+        ),
+    ] {
+        setup.notes.lock().unwrap().clear();
+        let server = setup.start(&text).unwrap();
+        assert!(server.log_keys()[0].starts_with("sign.example.com+"));
+        assert_eq!(name_notes(&setup), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_log_not_named_after_the_address_is_noted_once_at_start() {
+    let setup = Setup::new("tlog-name-moved");
+    drop(setup.start(&config_text()).unwrap());
+
+    setup.notes.lock().unwrap().clear();
+    let moved = with_url(&config_text(), "https://signing.example.net");
+    let server = setup.start(&moved).unwrap();
+    assert!(server.log_keys()[0].starts_with("sign.example.com+"));
+    assert_eq!(
+        name_notes(&setup),
+        [name_notice(
+            &setup,
+            "sign.example.com",
+            "https://signing.example.net"
+        )]
+    );
+    drop(server);
+
+    // Back at the address that named it, nothing is said.
+    setup.notes.lock().unwrap().clear();
+    drop(setup.start(&config_text()).unwrap());
+    assert_eq!(name_notes(&setup), Vec::<String>::new());
+}
+
+#[test]
+fn a_log_from_before_the_second_key_keeps_its_name() {
+    let name = "audit.example.org";
+    for log_name in [None, Some(name)] {
+        let setup = Setup::new(&format!("tlog-name-upgrade-{}", log_name.is_some()));
+        drop(setup.start(&with_log_name(&config_text(), name)).unwrap());
+        // As a log from before the second key.
+        let ed = key_file_signers(&setup).remove(0);
+        std::fs::write(key_file(&setup), format!("{}\n", *ed.to_text())).unwrap();
+        std::fs::write(checkpoint_file(&setup), checkpoint_named(&setup, name, &ed)).unwrap();
+
+        setup.notes.lock().unwrap().clear();
+        let text = match log_name {
+            None => config_text(),
+            Some(log_name) => with_log_name(&config_text(), log_name),
+        };
+        let server = setup.start(&text).unwrap();
+        let signers = key_file_signers(&setup);
+        assert_eq!(signers.len(), 2);
+        assert_eq!(*signers[0].to_text(), *ed.to_text());
+        assert_eq!(signers[1].algorithm(), Algorithm::MlDsa44);
+        assert_eq!(signers[1].name(), name);
+        let receipt = sign(&server, 1);
+        assert_eq!(origin_of(&server, &receipt.checkpoint), name);
+        // Without `log_name`, the address names it otherwise, which is said.
+        let expected = match log_name {
+            None => vec![name_notice(&setup, name, "https://sign.example.com")],
+            Some(_) => Vec::new(),
+        };
+        assert_eq!(name_notes(&setup), expected);
+    }
+}
+
+/// The log's checkpoint of its lines now, with the origin `name`, signed by
+/// `signer` alone.
+fn checkpoint_named(setup: &Setup, name: &str, signer: &Signer) -> String {
+    let mut tree = tlog::Tree::new();
+    for line in lines_of(setup) {
+        tree.push(tlog::leaf_hash(line.as_bytes()));
+    }
+    let checkpoint = Checkpoint {
+        origin: name.into(),
+        size: tree.size(),
+        root: tree.root(),
+    };
+    tlog::sign_note(&checkpoint.to_text(), &[signer], NOW).unwrap()
+}

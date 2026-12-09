@@ -403,6 +403,13 @@ fn check_ml_dsa_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Checks that `name` can be the name of a log's keys of every kind, for a
+/// name someone chooses before any key is made.
+pub fn check_key_name(name: &str) -> Result<(), Error> {
+    check_name(name)?;
+    check_ml_dsa_name(name)
+}
+
 /// A key's name: not empty, with no space of any kind and no `+`.
 fn check_name(name: &str) -> Result<(), Error> {
     if name.is_empty() || name.contains(char::is_whitespace) || name.contains('+') {

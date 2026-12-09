@@ -59,7 +59,7 @@ pub use audit::{LogCheck, check_log, verify};
 pub use identity::Principal;
 
 use anchors::{Anchor, Anchoring, FileAnchor, Queue};
-use audit::{Log, beside, hex};
+use audit::{Log, Naming, beside, hex};
 use config::{Settings, Strictness, resolved};
 use identity::Issuers;
 use keys::{Facts, Keys, lock};
@@ -430,7 +430,10 @@ impl Server {
         let anchoring_queue = queue.handle();
         let log = Arc::new(Log::open(
             &settings.log,
-            &settings.url,
+            Naming {
+                url: &settings.url,
+                log_name: settings.log_name.as_deref(),
+            },
             &anchors,
             queue,
             hooks.log.clone(),

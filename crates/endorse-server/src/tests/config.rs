@@ -121,6 +121,52 @@ fn the_servers_own_limit_is_checked() {
 }
 
 #[test]
+fn the_logs_name_is_checked() {
+    assert_eq!(parse(&config_text()).unwrap().log_name, None);
+    let with = |name: &str| {
+        changed(
+            "log = \"audit.jsonl\"\n",
+            &format!("log = \"audit.jsonl\"\nlog_name = \"{name}\"\n"),
+        )
+    };
+    for name in ["audit.example.org", "example.org/log", &"a".repeat(128)] {
+        assert_eq!(parse(&with(name)).unwrap().log_name.as_deref(), Some(name));
+    }
+    for (name, shown) in [
+        ("", "\"\""),
+        ("sign example", "\"sign example\""),
+        ("sign+example", "\"sign+example\""),
+        ("sign\\texample", "\"sign\\texample\""),
+        ("sign\\nexample", "\"sign\\nexample\""),
+    ] {
+        refused(
+            &with(name),
+            &format!(
+                "[server]: `log_name` can't name the log: {shown} can't be a key's name: it must \
+                 be one or more characters with no spaces and no +"
+            ),
+        );
+    }
+    // 128 characters, but too many bytes for an ML-DSA-44 key's name.
+    refused(
+        &with(&"é".repeat(128)),
+        "[server]: `log_name` can't name the log: the key's name is 256 bytes, but an ML-DSA-44 \
+         key's name is at most 255",
+    );
+    refused(
+        &with(&"a".repeat(129)),
+        "[server]: `log_name` is 129 characters long; it must be at most 128",
+    );
+    refused(
+        &changed(
+            "log = \"audit.jsonl\"\n",
+            "log = \"audit.jsonl\"\nlog_name = 1\n",
+        ),
+        "invalid type",
+    );
+}
+
+#[test]
 fn listeners_are_checked() {
     let listen = "[[listen]]\naddress = \"127.0.0.1:8080\"\ntls = \"off\"\n\
                   trusted_proxy = \"10.0.0.1\"\n";

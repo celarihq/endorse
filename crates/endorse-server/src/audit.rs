@@ -194,10 +194,10 @@ impl Log {
     /// Opens the log at `path`, making it and its keys if it isn't there.
     /// Checks its chain and the checkpoints `anchors` hold, builds its tree,
     /// and hands a checkpoint of it, signed at `now`, to `queue`. New keys
-    /// are named after `url`, without its scheme.
+    /// are named as `naming` says.
     pub fn open(
         path: &Path,
-        url: &str,
+        naming: Naming<'_>,
         anchors: &[Box<dyn Anchor>],
         queue: Queue,
         hooks: LogHooks,
@@ -226,7 +226,7 @@ impl Log {
         let prev = lines
             .last()
             .map_or_else(|| FIRST_PREV.to_string(), |l| hash(l));
-        let signers = open_keys(path, url, lines.len(), notes)?;
+        let signers = open_keys(path, naming, lines.len(), notes)?;
         let mut tree = Tree::new();
         for line in &lines {
             tree.push(tlog::leaf_hash(line));
@@ -597,14 +597,38 @@ impl Log {
     }
 }
 
+/// What names the log: `[server]`'s `url` and `log_name`.
+#[derive(Clone, Copy)]
+pub(crate) struct Naming<'a> {
+    /// The server's address, which names new keys when `log_name` doesn't.
+    pub url: &'a str,
+    pub log_name: Option<&'a str>,
+}
+
+impl Naming<'_> {
+    /// The name new keys get: `log_name`, else `url` without its scheme.
+    fn new_name(&self) -> &str {
+        self.log_name.unwrap_or_else(|| {
+            self.url
+                .split_once("://")
+                .map_or(self.url, |(_, rest)| rest)
+                .trim_end_matches('/')
+        })
+    }
+}
+
 /// The log's keys from `<log>.key`, Ed25519 first. With no such file, a log
-/// with no lines gets new keys, named after `url`; one with lines is
+/// with no lines gets new keys, named as `naming` says; one with lines is
 /// refused, since its checkpoints could no longer be checked or carried on.
 /// A file with only the Ed25519 key, from before logs had two, gains an
 /// ML-DSA-44 key by the same name.
+///
+/// Keys that exist keep their name, which is the log's: every checkpoint
+/// carries it, and clients pin keys by it. So a `log_name` that differs
+/// stops the server, and an address that no longer gives it is only noted.
 fn open_keys(
     log: &Path,
-    url: &str,
+    naming: Naming<'_>,
     lines: usize,
     notes: &dyn Fn(&str),
 ) -> Result<Vec<Signer>, Error> {
@@ -613,6 +637,30 @@ fn open_keys(
     match std::fs::read_to_string(&path).map(Zeroizing::new) {
         Ok(text) => {
             let mut signers = read_keys(&text, &shown.to_string())?;
+            let name = signers[0].name().to_string();
+            match naming.log_name {
+                // Checked before the key file can gain a key, so a server
+                // that won't start leaves it as it was.
+                Some(asked) if asked != name => {
+                    return Err(Error(format!(
+                        "the audit log {} is named {name:?}, as its keys {shown} are, but \
+                         `log_name` in [server] is {asked:?}, so the server won't start: a log's \
+                         name can't change once its keys exist; leave `log_name` out, set it to \
+                         {name:?}, or start a new log",
+                        log.display()
+                    )));
+                }
+                Some(_) => {}
+                None if naming.new_name() != name => notes(&format!(
+                    "the audit log {} is named {name:?}, not after the server's address {}: its \
+                     name was fixed when its keys were made; that's harmless, since the name is \
+                     a label and clients check the keys they pinned, but it can be made explicit \
+                     with log_name = {name:?} in [server]",
+                    log.display(),
+                    naming.url
+                )),
+                None => {}
+            }
             if signers.len() == 1 {
                 let ml_dsa = Signer::generate(signers[0].name(), Algorithm::MlDsa44)
                     .map_err(|e| Error(format!("making a key for the audit log: {e}")))?;
@@ -634,10 +682,7 @@ fn open_keys(
                     log.display()
                 )));
             }
-            let name = url
-                .split_once("://")
-                .map_or(url, |(_, rest)| rest)
-                .trim_end_matches('/');
+            let name = naming.new_name();
             let signers = [Algorithm::Ed25519, Algorithm::MlDsa44]
                 .into_iter()
                 .map(|algorithm| Signer::generate(name, algorithm))

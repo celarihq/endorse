@@ -8,6 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use endorse_config::Config;
+use endorse_core::tlog;
 use serde::Deserialize;
 use serde::de::{self, Visitor};
 
@@ -20,6 +21,8 @@ const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// Signatures in progress at once across all keys, unless `[server]` says.
 const DEFAULT_CONCURRENT: usize = 16;
 const MAX_CONCURRENT: usize = 256;
+/// The longest `log_name`, in characters.
+const MAX_LOG_NAME: usize = 128;
 
 /// The file as written. Every table refuses keys it doesn't know, so a
 /// setting this version doesn't enforce is an error with its line.
@@ -61,6 +64,7 @@ struct ServerModel {
     url: String,
     log: String,
     concurrent: Option<i64>,
+    log_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +174,9 @@ pub(crate) struct Settings {
     pub path: PathBuf,
     pub url: String,
     pub log: PathBuf,
+    /// The name the log's keys are made with, when it isn't to be taken
+    /// from `url`.
+    pub log_name: Option<String>,
     /// Signatures in progress at once across all keys.
     pub concurrent: usize,
     /// The files each checkpoint is copied to, besides `<log>.checkpoint`.
@@ -246,6 +253,26 @@ impl Settings {
                         ),
                     )
                 })?,
+        };
+        let log_name = match file.server.log_name {
+            None => None,
+            Some(name) => {
+                let length = name.chars().count();
+                if length > MAX_LOG_NAME {
+                    return Err(err(
+                        "[server]",
+                        format!(
+                            "`log_name` is {length} characters long; it must be at most \
+                             {MAX_LOG_NAME}"
+                        ),
+                    ));
+                }
+                // Held to what a key's name may be, for both kinds of key,
+                // here rather than at the first start.
+                tlog::check_key_name(&name)
+                    .map_err(|e| err("[server]", format!("`log_name` can't name the log: {e}")))?;
+                Some(name)
+            }
         };
 
         // [[anchors]]
@@ -705,6 +732,7 @@ impl Settings {
             path: path.to_path_buf(),
             url,
             log,
+            log_name,
             concurrent,
             anchors,
             listen,
