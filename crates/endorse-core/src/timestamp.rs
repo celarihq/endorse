@@ -370,10 +370,15 @@ fn check_status(info: Tlv<'_>) -> Result<(), Error> {
             text.push(String::from_utf8_lossy(s.any()?.content).into_owned());
         }
     }
+    // The server's own words: on one line, and marked, since a project's
+    // file may name the server and so choose what it says.
     let detail = if text.is_empty() {
         String::new()
     } else {
-        format!(": {}", text.join(" "))
+        format!(
+            ": {}",
+            crate::mark::written(&crate::one_line(&text.join(" ")))
+        )
     };
     Err(Error::Timestamp(format!(
         "the server refused the request (status {:?}){detail}",
@@ -647,6 +652,30 @@ pub fn counter_signature_attribute(token: &[u8]) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_servers_refusal_is_quoted_on_one_line_and_marked() {
+        // PKIStatusInfo: rejection (2), and the server's own words (UTF8String).
+        let words = crate::asn1::tlv(0x0c, b"no guess\n::here");
+        let info = crate::asn1::sequence(&[
+            &crate::asn1::small_integer(2),
+            &crate::asn1::sequence(&[&words]),
+        ]);
+        let Err(Error::Timestamp(message)) = check_status(read_single(&info).unwrap()) else {
+            panic!("refused");
+        };
+        let written: Vec<&str> = crate::mark::parts(&message)
+            .filter_map(|p| match p {
+                crate::mark::Part::Written(t) => Some(t),
+                crate::mark::Part::Other(_) => None,
+            })
+            .collect();
+        assert_eq!(written, ["no guess\\u{a}::here"]);
+        assert_eq!(
+            crate::mark::plain(&message),
+            "the server refused the request (status [2]): no guess\\u{a}::here"
+        );
+    }
 
     #[test]
     fn default_servers_are_plain_http() {

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use endorse_config::AsWritten;
 use endorse_config::{
     Config, Environment, Format, IfSigned, Profile, Provider, Resolved, TimestampSettings,
     UserConfig, process_var,
@@ -19,14 +20,15 @@ use endorse_core::DigestAlgorithm;
 use endorse_core::KeySource;
 use endorse_core::authenticode::{self, SignOptions};
 use endorse_core::backend::RustCrypto;
+use endorse_core::mark::written;
 use endorse_core::minisign;
 use endorse_core::remote::{Outcome, RemoteLog};
 use endorse_core::timestamp::{Rfc3161, Timestamper};
 use endorse_core::tlog;
 use endorse_keys::http::{Http, ServiceWeb};
 use endorse_keys::{
-    LoadedKey, Notes, Opened, complete_chain, limited, load_key_file, open_provider,
-    remote_options, session_cache, timestamp_client, unix_now,
+    LoadedKey, Notes, Opened, complete_chain, limited, load_key_file, open_profile, remote_options,
+    session_cache, timestamp_client, unix_now,
 };
 use zeroize::Zeroizing;
 
@@ -341,13 +343,19 @@ fn main() -> ExitCode {
     }
 }
 
+/// A configuration error's message, with the files' own text marked so
+/// that it is printed as written ([`endorse_core::mark`]).
+fn config_error(e: endorse_config::Error) -> String {
+    e.marked().to_string()
+}
+
 /// The configuration for this run, if any: --config, ENDORSE_CONFIG, or
 /// the nearest endorse.toml.
 fn load_config(cli: &Cli) -> Result<Option<Config>, String> {
     let from_env = process_var("ENDORSE_CONFIG").map(PathBuf::from);
     let cwd = std::env::current_dir().map_err(|e| format!("finding the current folder: {e}"))?;
     let user = match UserConfig::default_path(&process_var) {
-        Some(path) => UserConfig::load(&path).map_err(|e| e.to_string())?,
+        Some(path) => UserConfig::load(&path).map_err(config_error)?,
         None => None,
     };
     Config::discover(
@@ -356,7 +364,7 @@ fn load_config(cli: &Cli) -> Result<Option<Config>, String> {
         &cwd,
         user.as_ref(),
     )
-    .map_err(|e| e.to_string())
+    .map_err(config_error)
 }
 
 /// The profiles asked for, in order: from --profile (comma-separated, maybe
@@ -442,6 +450,8 @@ struct AuthenticodePlan {
     /// The profile it comes from, for messages; `None` with --key.
     profile: Option<String>,
     server: Option<SigningServer>,
+    /// The profile's settings as written, for messages; empty with --key.
+    written: AsWritten,
 }
 
 struct MinisignPlan {
@@ -452,6 +462,8 @@ struct MinisignPlan {
     /// The profile it comes from, for messages; `None` with --key.
     profile: Option<String>,
     server: Option<SigningServer>,
+    /// The profile's settings as written, for messages; empty with --key.
+    written: AsWritten,
 }
 
 /// The signing server a step's key is on, whose audit log records its
@@ -604,7 +616,7 @@ fn profile_steps<'c>(
     names: &[String],
 ) -> Result<Vec<Step<'c>>, String> {
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let profiles = config.steps(&names).map_err(|e| e.to_string())?;
+    let profiles = config.steps(&names).map_err(config_error)?;
     // A flow named once can still give several profiles.
     if profiles.len() > 1 && args.format.is_some() {
         return Err(
@@ -623,7 +635,7 @@ fn profile_steps<'c>(
         .map(Profile::name)
         .zip(formats.iter().copied())
         .collect();
-    endorse_config::check_flow(&flow).map_err(|e| e.to_string())?;
+    endorse_config::check_flow(&flow).map_err(config_error)?;
     refuse_flags(args, &formats)?;
     let mut authenticode_seen = false;
     Ok(profiles
@@ -870,6 +882,7 @@ fn plan_key(cli: &Cli, args: &SignArgs, step: &Step<'_>) -> Result<Plan, String>
                     },
                     profile: None,
                     server: None,
+                    written: AsWritten::default(),
                 }),
             })
         }
@@ -929,7 +942,7 @@ fn plan_profiles(
     for profile in &profiles {
         match profile.resolve(&env) {
             Ok(r) => resolved.push(r),
-            Err(e) => problems.push(e.to_string()),
+            Err(e) => problems.push(config_error(e)),
         }
     }
     if !problems.is_empty() {
@@ -939,14 +952,14 @@ fn plan_profiles(
     // Minisign's public key, read before any key is opened or agent started.
     let mut publics = Vec::with_capacity(resolved.len());
     for (r, format) in resolved.iter().zip(&formats) {
-        let public = match format {
-            Format::Authenticode => None,
-            Format::Minisign => args
-                .public_key
-                .as_deref()
-                .or(r.public_key.as_deref())
-                .map(read_public_key)
-                .transpose()?,
+        let public = match (format, &args.public_key, &r.public_key) {
+            (Format::Authenticode, ..) => None,
+            (Format::Minisign, Some(flag), _) => Some(read_public_key(flag)?),
+            // The profile's path is shown as its file wrote it.
+            (Format::Minisign, None, Some(path)) => {
+                Some(read_public_key(path).map_err(|e| redact::quoted(&e, &r.written))?)
+            }
+            (Format::Minisign, None, None) => None,
         };
         let through = match r.provider {
             Provider::Agent => Some("the agent"),
@@ -961,7 +974,7 @@ fn plan_profiles(
                 "profile \"{}\" signs through {through}, so this run never opens the minisign key \
                  and can't learn its key ID; set `public_key` in the profile to the key's .pub \
                  file, or pass --public-key",
-                r.name
+                written(&r.name)
             ));
         }
         publics.push(public);
@@ -991,12 +1004,15 @@ fn plan_profiles(
         }
     }
 
-    // Each key is checked before any is asked to sign.
+    // Each key is checked before any is asked to sign. The key's file or
+    // module is shown as the profile wrote it.
     for (key, r, _) in &authenticode {
-        check_signing_certificate(key.as_ref(), key_origin(&r.provider))?;
+        check_signing_certificate(key.as_ref(), key_origin(&r.provider))
+            .map_err(|e| redact::quoted(&e, &r.written))?;
     }
     if let Some((key, public, r)) = &minisign {
-        check_minisign_key(key.as_ref(), public, key_origin(&r.provider))?;
+        check_minisign_key(key.as_ref(), public, key_origin(&r.provider))
+            .map_err(|e| redact::quoted(&e, &r.written))?;
     }
     Ok(Plan {
         authenticode: authenticode
@@ -1015,6 +1031,7 @@ fn plan_profiles(
             },
             profile: Some(r.name.clone()),
             server: SigningServer::of(r),
+            written: r.written.clone(),
         }),
     })
 }
@@ -1040,9 +1057,9 @@ fn open_authenticode_key(
     if matches!(resolved.provider, Provider::Agent) {
         return Ok(Box::new(agent_key(config, profile, env, verbose)?));
     }
-    let login_code = || profile.login_code(env).map_err(|e| e.to_string());
+    let login_code = || profile.login_code(env).map_err(config_error);
     let say = |m: &str| eprintln!("{m}");
-    Ok(open_provider(&resolved.provider, &login_code, &Notes::new(&say, verbose))?.0)
+    Ok(open_profile(resolved, &login_code, &Notes::new(&say, verbose))?.0)
 }
 
 /// Opens a Minisign profile's key, through its agent if it has one, with
@@ -1066,25 +1083,30 @@ fn open_minisign_key(
             cert,
             password,
             concurrent,
-        } => match load_key_file(key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))? {
-            LoadedKey::Minisign(secret) => {
-                let public = public_file.unwrap_or_else(|| secret.public());
-                Ok((limited(Box::new(secret), *concurrent), public))
+        } => {
+            // The key's file is shown as the profile wrote it.
+            let quoted = |e: String| redact::quoted(&e, &resolved.written);
+            match load_key_file(key, cert.as_deref(), password.as_ref().map(|p| p.as_str()))
+                .map_err(quoted)?
+            {
+                LoadedKey::Minisign(secret) => {
+                    let public = public_file.unwrap_or_else(|| secret.public());
+                    Ok((limited(Box::new(secret), *concurrent), public))
+                }
+                LoadedKey::File(_) => Err(quoted(not_a_minisign_key(key))),
             }
-            LoadedKey::File(_) => Err(not_a_minisign_key(key)),
-        },
+        }
         Provider::Remote { .. } => {
             let public = public_file.ok_or("checked: a remote profile names its public key")?;
             let no_login = || Err("a signing server needs no login code".to_string());
             let say = |m: &str| eprintln!("{m}");
-            let (key, _) =
-                open_provider(&resolved.provider, &no_login, &Notes::new(&say, verbose))?;
+            let (key, _) = open_profile(resolved, &no_login, &Notes::new(&say, verbose))?;
             Ok((key, public))
         }
         _ => Err(format!(
             "Minisign signs with a minisign key file for now; profile \"{}\" doesn't use the file \
              provider",
-            resolved.name
+            written(&resolved.name)
         )),
     }
 }
@@ -1097,8 +1119,8 @@ fn check_minisign_key(
     origin: Option<&Path>,
 ) -> Result<(), String> {
     minisign::check_key(key, public).map_err(|e| match origin {
-        Some(path) => format!("{}: {e}", path.display()),
-        None => e.to_string(),
+        Some(path) => format!("{}: {}", path.display(), e.marked()),
+        None => e.marked(),
     })
 }
 
@@ -1149,6 +1171,7 @@ fn authenticode_plan(
         append,
         profile: profile.map(|p| p.name.clone()),
         server: profile.and_then(SigningServer::of),
+        written: profile.map(|p| p.written.clone()).unwrap_or_default(),
     }
 }
 
@@ -1160,8 +1183,8 @@ fn check_signing_certificate(key: &dyn KeySource, origin: Option<&Path>) -> Resu
     authenticode::signing_certificate(key)
         .map(|_| ())
         .map_err(|e| match origin {
-            Some(path) => format!("{}: {e}", path.display()),
-            None => e.to_string(),
+            Some(path) => format!("{}: {}", path.display(), e.marked()),
+            None => e.marked(),
         })
 }
 
@@ -1228,9 +1251,12 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
         // With several Authenticode steps, each line names its profile.
         let several = plan.authenticode.len() > 1;
         for a in plan.authenticode.iter().filter(|a| a.timestamp.enabled) {
-            let servers = a.timestamp.servers.join(", ");
+            // Each server as the files wrote it.
+            let servers = redact::quoted(&a.timestamp.servers.join(", "), &a.written);
             match &a.profile {
-                Some(name) if several => eprintln!("timestamp servers for \"{name}\": {servers}"),
+                Some(name) if several => {
+                    eprintln!("timestamp servers for \"{}\": {servers}", written(name))
+                }
                 _ => eprintln!("timestamp servers: {servers}"),
             }
         }
@@ -1246,13 +1272,20 @@ fn sign(cli: &Cli, args: &SignArgs) -> Result<(), String> {
             continue;
         }
         let server = client.preflight().map_err(|e| match e {
-            endorse_core::Error::Timestamp(msg) => {
-                format!("no timestamp server answered, so nothing was signed: {msg}")
-            }
-            other => format!("checking the timestamp servers: {other}"),
+            endorse_core::Error::Timestamp(msg) => format!(
+                "no timestamp server answered, so nothing was signed: {}",
+                redact::quoted(&msg, &a.written)
+            ),
+            other => format!(
+                "checking the timestamp servers: {}",
+                redact::quoted(&other.marked(), &a.written)
+            ),
         })?;
         if cli.verbose {
-            eprintln!("timestamp server answering: {server}");
+            eprintln!(
+                "timestamp server answering: {}",
+                redact::quoted(&server, &a.written)
+            );
         }
         checked.push(&a.timestamp);
     }
@@ -1286,7 +1319,7 @@ fn show_usage(args: &SignArgs, plan: &Plan) {
             continue;
         };
         match (profile, &args.key) {
-            (Some(name), _) => eprintln!("{name}: {usage}"),
+            (Some(name), _) => eprintln!("{}: {usage}", written(name)),
             (None, Some(path)) => eprintln!("{}: {usage}", path.display()),
             (None, None) => eprintln!("the key: {usage}"),
         }
@@ -1463,27 +1496,28 @@ fn show_checkpoints(cli: &Cli, plan: &Plan) {
         }
     }
     for (server, note, _) in latest {
+        // The profile's file wrote the URL.
+        let url = written(&server.url);
         // The signatures are good, and stay; only the checkpoint, which
         // the server wrote, isn't shown.
         if tlog::check_printable(&note).is_err() {
             eprintln!(
-                "{} recorded these signatures in its audit log, but its checkpoint isn't one \
-                 endorse can show, so it isn't printed",
-                server.url
+                "{url} recorded these signatures in its audit log, but its checkpoint isn't one \
+                 endorse can show, so it isn't printed"
             );
             continue;
         }
         eprintln!(
-            "{} recorded these signatures in its audit log; keep this checkpoint to check the \
-             log against later:",
-            server.url
+            "{url} recorded these signatures in its audit log; keep this checkpoint to check the \
+             log against later:"
         );
-        eprint!("{note}");
+        // The server wrote it, and it is printed as it is, to be kept.
+        eprint!("{}", written(&note));
         if cli.verbose && !server.log_key {
             eprintln!(
                 "the checkpoint's signatures weren't checked, since profile \"{}\" has no \
-                 `log_key`; `endorse log show` prints it, from GET {}/v1/log",
-                server.profile, server.url
+                 `log_key`; `endorse log show` prints it, from GET {url}/v1/log",
+                written(&server.profile)
             );
         }
     }
@@ -1521,7 +1555,12 @@ fn sign_one(run: &Run<'_>, file: &Path, todo: ToDo, said: &mut Vec<String>) -> R
         timestampers,
         authenticode_in_run,
     } = *run;
-    let failed = |e: endorse_core::Error| format!("{}: {e}", file.display());
+    // An error from a step's key or timestamp servers shows its profile's
+    // settings as written; the file's name is the run's own.
+    let failed_with = |e: endorse_core::Error, w: &AsWritten| {
+        format!("{}: {}", file.display(), redact::quoted(&e.marked(), w))
+    };
+    let failed = |e: endorse_core::Error| format!("{}: {}", file.display(), e.marked());
     // The signed file: replacing the input, or at -o. A Minisign signature
     // signs its final bytes and goes beside it.
     let artifact = artifact(args, authenticode_in_run, file);
@@ -1551,7 +1590,7 @@ fn sign_one(run: &Run<'_>, file: &Path, todo: ToDo, said: &mut Vec<String>) -> R
             &a.options,
             *timestamper,
         )
-        .map_err(failed)?;
+        .map_err(|e| failed_with(e, &a.written))?;
         signed = Some(staged);
         reports.push((a, report));
     }
@@ -1569,7 +1608,7 @@ fn sign_one(run: &Run<'_>, file: &Path, todo: ToDo, said: &mut Vec<String>) -> R
                 &m.public,
                 &m.options,
             )
-            .map_err(failed)?;
+            .map_err(|e| failed_with(e, &m.written))?;
             Some((staged, m.public.key_id_hex()))
         }
         None => None,
@@ -1595,13 +1634,15 @@ fn sign_one(run: &Run<'_>, file: &Path, todo: ToDo, said: &mut Vec<String>) -> R
                     "signed"
                 };
                 let with = match &a.profile {
-                    Some(name) if several => format!(" with \"{name}\""),
+                    Some(name) if several => format!(" with \"{}\"", written(name)),
                     _ => String::new(),
                 };
                 said.push(match &report.timestamp_server {
-                    Some(server) => {
-                        format!("{done} {}{with} (timestamp: {server})", artifact.display())
-                    }
+                    Some(server) => format!(
+                        "{done} {}{with} (timestamp: {})",
+                        artifact.display(),
+                        redact::quoted(server, &a.written)
+                    ),
                     None => format!("{done} {}{with} (no timestamp)", artifact.display()),
                 });
             }
@@ -1688,7 +1729,7 @@ fn agent_profile(cli: &Cli, command: &str) -> Result<(Config, String), String> {
     let config = load_config(cli)?.ok_or("no endorse.toml, so no profile for an agent")?;
     let name = config
         .profile(named.as_deref())
-        .map_err(|e| e.to_string())?
+        .map_err(config_error)?
         .name()
         .to_string();
     Ok((config, name))
@@ -1699,10 +1740,11 @@ fn subject(cert: &x509_cert::Certificate) -> String {
 }
 
 /// The agent's key, by its certificate's subject, or by its type when it
-/// has no certificate.
+/// has no certificate. Whoever issued the certificate wrote the subject,
+/// so it is marked.
 fn describe_agent_key(info: &agent::Info) -> String {
     match info.chain.first() {
-        Some(cert) => subject(cert),
+        Some(cert) => written(&subject(cert)),
         None => format!("an {} key with no certificate", info.algorithm),
     }
 }
@@ -1764,7 +1806,7 @@ fn ensure_agent(
     let line = line.trim_end();
     if line == "ready" {
         if verbose {
-            eprintln!("started an agent for profile \"{name}\"");
+            eprintln!("started an agent for profile \"{}\"", written(name));
         }
         return Ok(path);
     }
@@ -1773,10 +1815,12 @@ fn ensure_agent(
     if agent::running(&path) {
         return Ok(path);
     }
-    Err(line
-        .strip_prefix("error\t")
-        .unwrap_or("the agent didn't start")
-        .to_string())
+    // The agent took the values it filled in out of its message itself;
+    // it comes without marks, so here it is all taken as written.
+    Err(match line.strip_prefix("error\t") {
+        Some(message) => written(message),
+        None => "the agent didn't start".to_string(),
+    })
 }
 
 /// Logs in through the agent: the profile's inputs are gathered here,
@@ -1787,7 +1831,7 @@ fn login_through_agent(
     profile: &endorse_config::Profile<'_>,
     env: &Environment<'_>,
 ) -> Result<(), String> {
-    let inputs = profile.input_values(env).map_err(|e| e.to_string())?;
+    let inputs = profile.input_values(env).map_err(config_error)?;
     agent::open(
         path,
         name,
@@ -1807,12 +1851,18 @@ fn agent_key(
     let path = ensure_agent(config, name, AGENT_IDLE, verbose)?;
     if let Some(key) = agent::AgentKey::connect(&path, name)? {
         if verbose {
-            eprintln!("signing through the agent for profile \"{name}\"");
+            eprintln!(
+                "signing through the agent for profile \"{}\"",
+                written(name)
+            );
         }
         return Ok(key);
     }
     if verbose {
-        eprintln!("logging in through the agent for profile \"{name}\"");
+        eprintln!(
+            "logging in through the agent for profile \"{}\"",
+            written(name)
+        );
     }
     login_through_agent(&path, name, profile, env)?;
     agent::AgentKey::connect(&path, name)?.ok_or_else(|| "the agent's login didn't hold".into())
@@ -1820,16 +1870,18 @@ fn agent_key(
 
 fn agent_start(cli: &Cli, args: &AgentStartArgs) -> Result<(), String> {
     let (config, name) = agent_profile(cli, "agent start")?;
-    let profile = config.profile(Some(&name)).map_err(|e| e.to_string())?;
+    let profile = config.profile(Some(&name)).map_err(config_error)?;
+    // The profile's name, as its file wrote it.
+    let shown = written(&name);
     if !profile.uses_agent() {
         eprintln!(
-            "note: profile \"{name}\" doesn't have `session = \"agent\"`, so `endorse sign` won't use this agent"
+            "note: profile \"{shown}\" doesn't have `session = \"agent\"`, so `endorse sign` won't use this agent"
         );
     }
     let path = ensure_agent(&config, &name, args.idle, false)?;
     if let Some(info) = agent::info(&path, &name)? {
         eprintln!(
-            "the agent for profile \"{name}\" is already logged in: {}",
+            "the agent for profile \"{shown}\" is already logged in: {}",
             describe_agent_key(&info)
         );
         return Ok(());
@@ -1846,7 +1898,7 @@ fn agent_start(cli: &Cli, args: &AgentStartArgs) -> Result<(), String> {
     login_through_agent(&path, &name, &profile, &env)?;
     let info = agent::info(&path, &name)?.ok_or("the agent's login didn't hold")?;
     eprintln!(
-        "logged in through the agent for profile \"{name}\": {}",
+        "logged in through the agent for profile \"{shown}\": {}",
         describe_agent_key(&info)
     );
     match info.expires_at {
@@ -1923,7 +1975,7 @@ fn agent_serve(cli: &Cli, args: &AgentServeArgs) -> Result<(), String> {
     };
     report("ready");
     let mut open = |inputs: &[(String, Zeroizing<String>)]| -> Result<Opened, String> {
-        let profile = config.profile(Some(&name)).map_err(|e| e.to_string())?;
+        let profile = config.profile(Some(&name)).map_err(config_error)?;
         for (n, v) in inputs {
             redact::note(&format!("${{input.{n}}}"), v);
         }
@@ -1938,10 +1990,10 @@ fn agent_serve(cli: &Cli, args: &AgentServeArgs) -> Result<(), String> {
             prompter: None,
             overrides: &overrides,
         };
-        let resolved = profile.resolve_key(&env).map_err(|e| e.to_string())?;
-        let login_code = || profile.login_code(&env).map_err(|e| e.to_string());
-        open_provider(
-            &resolved.provider,
+        let resolved = profile.resolve_key(&env).map_err(config_error)?;
+        let login_code = || profile.login_code(&env).map_err(config_error);
+        open_profile(
+            &resolved,
             &login_code,
             &Notes::new(&|m| eprintln!("{m}"), false),
         )
@@ -1952,10 +2004,11 @@ fn agent_serve(cli: &Cli, args: &AgentServeArgs) -> Result<(), String> {
 fn agent_stop(cli: &Cli) -> Result<(), String> {
     let (config, name) = agent_profile(cli, "agent stop")?;
     let path = agent::socket_path(config.path(), &name)?;
+    let shown = written(&name);
     if agent::stop(&path, &name)? {
-        eprintln!("stopped the agent for profile \"{name}\"");
+        eprintln!("stopped the agent for profile \"{shown}\"");
     } else {
-        eprintln!("no agent was running for profile \"{name}\"");
+        eprintln!("no agent was running for profile \"{shown}\"");
     }
     Ok(())
 }
@@ -1963,14 +2016,15 @@ fn agent_stop(cli: &Cli) -> Result<(), String> {
 fn agent_status(cli: &Cli) -> Result<(), String> {
     let (config, name) = agent_profile(cli, "agent status")?;
     let path = agent::socket_path(config.path(), &name)?;
+    let shown = written(&name);
     let Some(info) = agent::info(&path, &name)? else {
         eprintln!(
-            "the agent for profile \"{name}\" is running, but nobody has logged in through it yet"
+            "the agent for profile \"{shown}\" is running, but nobody has logged in through it yet"
         );
         return Ok(());
     };
     eprintln!(
-        "agent for profile \"{name}\": {}",
+        "agent for profile \"{shown}\": {}",
         describe_agent_key(&info)
     );
     eprintln!(
@@ -1987,9 +2041,7 @@ fn agent_status(cli: &Cli) -> Result<(), String> {
 fn logout(cli: &Cli) -> Result<(), String> {
     let named = profile_name(cli, "logout")?;
     let config = load_config(cli)?.ok_or("no endorse.toml, so no profile to log out of")?;
-    let profile = config
-        .profile(named.as_deref())
-        .map_err(|e| e.to_string())?;
+    let profile = config.profile(named.as_deref()).map_err(config_error)?;
     let overrides = BTreeMap::new();
     let prompter = prompt::Terminal;
     let env = Environment {
@@ -1999,9 +2051,7 @@ fn logout(cli: &Cli) -> Result<(), String> {
         prompter: Some(&prompter),
         overrides: &overrides,
     };
-    let resolved = profile
-        .resolve_without_code(&env)
-        .map_err(|e| e.to_string())?;
+    let resolved = profile.resolve_without_code(&env).map_err(config_error)?;
     let Provider::Certum {
         endpoint,
         email,
@@ -2011,26 +2061,39 @@ fn logout(cli: &Cli) -> Result<(), String> {
     else {
         return Err(format!(
             "profile \"{}\" isn't a certum profile; only those keep a session",
-            resolved.name
+            written(&resolved.name)
         ));
     };
     let endpoint = endpoint
         .clone()
         .unwrap_or_else(|| endorse_core::certum::ENDPOINT.to_string());
     let name = session_cache::entry_name(&endpoint, email, client_id);
+    // The account as the profile wrote it, not as it was filled in.
+    let shown = redact::quoted(email, &resolved.written);
     match session_cache::delete(&name)? {
-        true => eprintln!("forgot the saved Certum session for {email}"),
-        false => eprintln!("there was no saved Certum session for {email}"),
+        true => eprintln!("forgot the saved Certum session for {shown}"),
+        false => eprintln!("there was no saved Certum session for {shown}"),
     }
     Ok(())
 }
 
 /// The audit log of the signing server a remote profile signs through.
 struct ServerLog {
-    /// The server's URL, as messages give it.
+    /// The server's URL, as messages give it: as the profile's file wrote
+    /// it, marked.
     url: String,
+    /// The profile's name, marked.
     profile: String,
+    /// The profile's settings as written.
+    written: AsWritten,
     log: RemoteLog<ServiceWeb>,
+}
+
+impl ServerLog {
+    /// An error from the server's log, for a message.
+    fn quote(&self, e: &endorse_core::Error) -> String {
+        redact::quoted(&e.marked(), &self.written)
+    }
 }
 
 /// The chosen profile's signing server's log, for `endorse log`. Only the
@@ -2041,17 +2104,17 @@ fn server_log(cli: &Cli, command: &str, input: &[(String, String)]) -> Result<Se
     let named = profile_name(cli, command)?;
     let config =
         load_config(cli)?.ok_or("no endorse.toml, so no profile whose signing server to ask")?;
-    let profile = config
-        .profile(named.as_deref())
-        .map_err(|e| e.to_string())?;
+    let profile = config.profile(named.as_deref()).map_err(config_error)?;
     if profile.provider() != "remote" {
         return Err(format!(
             "profile \"{}\" signs with the {} provider, not through a signing server, so it has \
              no audit log to check",
-            profile.name(),
-            profile.provider()
+            written(profile.name()),
+            written(profile.provider())
         ));
     }
+    // Only what the files wrote plainly: nothing else is resolved here.
+    let as_written = profile.written_plainly();
     let overrides: BTreeMap<String, String> = input.iter().cloned().collect();
     let prompter = prompt::Terminal;
     let env = Environment {
@@ -2061,17 +2124,19 @@ fn server_log(cli: &Cli, command: &str, input: &[(String, String)]) -> Result<Se
         prompter: Some(&prompter),
         overrides: &overrides,
     };
-    let provider = profile.resolve_provider(&env).map_err(|e| e.to_string())?;
+    let provider = profile.resolve_provider(&env).map_err(config_error)?;
     let Provider::Remote { server, .. } = &provider else {
         return Err("checked: a remote profile resolves to a signing server".into());
     };
-    let options = remote_options(&provider)?;
+    let quote = |e: String| redact::quoted(&e, &as_written);
+    let options = remote_options(&provider).map_err(quote)?;
     // ServiceWeb follows no redirects, so neither the token nor a header
     // goes anywhere but the server.
-    let log = RemoteLog::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
+    let log = RemoteLog::open(ServiceWeb::new(), &options).map_err(|e| quote(e.marked()))?;
     Ok(ServerLog {
-        url: server.clone(),
-        profile: profile.name().to_string(),
+        url: written(server),
+        profile: written(profile.name()),
+        written: as_written.clone(),
         log,
     })
 }
@@ -2088,7 +2153,7 @@ fn lines(n: u64) -> String {
 /// checkpoint, both to standard output, as they'd be kept.
 fn log_show(cli: &Cli, args: &LogShowArgs) -> Result<(), String> {
     let server = server_log(cli, "log show", &args.input)?;
-    let state = server.log.show().map_err(|e| e.to_string())?;
+    let state = server.log.show().map_err(|e| server.quote(&e))?;
     printable_checkpoint(&server, &state.note)?;
     eprintln!("{}'s audit log", server.url);
     if !state.signature_checked {
@@ -2115,9 +2180,11 @@ fn log_show(cli: &Cli, args: &LogShowArgs) -> Result<(), String> {
             server.profile
         );
     }
-    print!("{}", log_key_setting(&state.keys));
+    // The server wrote its keys' names and its checkpoint, which are
+    // printed as they are, to be kept.
+    print!("{}", written(&log_key_setting(&state.keys)));
     println!();
-    print!("{}", state.note);
+    print!("{}", written(&state.note));
     Ok(())
 }
 
@@ -2197,7 +2264,7 @@ fn log_check(cli: &Cli, args: &LogCheckArgs) -> Result<bool, String> {
         match std::fs::read_to_string(&args.file) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && args.update => {
-                let state = server.log.show().map_err(|e| e.to_string())?;
+                let state = server.log.show().map_err(|e| server.quote(&e))?;
                 printable_checkpoint(&server, &state.note)?;
                 replace_file(&args.file, &state.note)?;
                 println!(
@@ -2228,7 +2295,7 @@ fn log_check(cli: &Cli, args: &LogCheckArgs) -> Result<bool, String> {
     // A file whose line breaks an editor or a checkout turned into CRLF
     // holds the same note.
     let saved = saved.replace("\r\n", "\n");
-    let check = server.log.check(&saved).map_err(|e| e.to_string())?;
+    let check = server.log.check(&saved).map_err(|e| server.quote(&e))?;
     let (had, has) = (check.saved.size, check.current.size);
     let held = match check.outcome {
         Outcome::Grown => {
@@ -2320,6 +2387,8 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
     // flow's settings are its first Authenticode profile's.
     let named = profile_name(cli, "timestamp")?;
     let mut settings = TimestampSettings::default();
+    // The servers as the files wrote them, for messages.
+    let mut servers = AsWritten::default();
     if let Some(config) = load_config(cli)? {
         let names: Vec<&str> = named.as_deref().into_iter().collect();
         let profile = match config.steps(&names) {
@@ -2327,7 +2396,7 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
             Ok(steps) => steps
                 .into_iter()
                 .find(|p| p.format() == Format::Authenticode),
-            Err(e) if named.is_some() => return Err(e.to_string()),
+            Err(e) if named.is_some() => return Err(config_error(e)),
             Err(_) => None,
         };
         if let Some(profile) = profile {
@@ -2340,7 +2409,7 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
                 prompter: Some(&prompter),
                 overrides: &overrides,
             };
-            settings = profile.timestamp(&env).map_err(|e| e.to_string())?;
+            (settings, servers) = profile.timestamp_as_written(&env).map_err(config_error)?;
         }
     } else if let Some(name) = named {
         return Err(format!(
@@ -2364,11 +2433,21 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
             let (file, output) = (&args.files[i], &outputs[i]);
             let report =
                 endorse_core::timestamp_file::<RustCrypto>(file, output, &tsa, settings.digest)
-                    .map_err(|e| format!("{}: {e}", file.display()))?;
+                    .map_err(|e| {
+                        format!(
+                            "{}: {}",
+                            file.display(),
+                            redact::quoted(&e.marked(), &servers)
+                        )
+                    })?;
             if cli.verbose
                 && let Some(server) = report.timestamp_server
             {
-                said.push(format!("timestamped {} ({server})", output.display()));
+                said.push(format!(
+                    "timestamped {} ({})",
+                    output.display(),
+                    redact::quoted(&server, &servers)
+                ));
             }
             // A new timestamp always changes the file.
             if minisig_path(output).exists() {

@@ -65,24 +65,34 @@ impl Error {
     }
 }
 
+impl Error {
+    /// The message for a person, with the text a server wrote still
+    /// between its marks ([`crate::mark`]), for a program that prints it
+    /// through `endorse_keys::redact`. [`Display`](fmt::Display) gives the
+    /// same message without them, so nothing else ever carries a mark.
+    pub fn marked(&self) -> String {
+        match self {
+            Self::Io { context, source } => format!("{context}: {source}"),
+            Self::Pe(msg) => format!("not a signable PE file: {msg}"),
+            Self::Msi(msg) => format!("not a signable MSI file: {msg}"),
+            Self::Unsupported(msg) => msg.clone(),
+            Self::Key(msg) => msg.clone(),
+            Self::DigestLength { expected, actual } => {
+                format!("digest is {actual} bytes, expected {expected}")
+            }
+            Self::Provider(msg) => msg.clone(),
+            Self::BadSignature(msg) => format!("signature check failed: {msg}"),
+            Self::Encoding(msg) => format!("encoding the signature failed: {msg}"),
+            Self::Malformed(msg) => format!("malformed data: {msg}"),
+            Self::Timestamp(msg) => format!("timestamping failed: {msg}"),
+            Self::Token(msg) => format!("token refused: {msg}"),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io { context, source } => write!(f, "{context}: {source}"),
-            Self::Pe(msg) => write!(f, "not a signable PE file: {msg}"),
-            Self::Msi(msg) => write!(f, "not a signable MSI file: {msg}"),
-            Self::Unsupported(msg) => f.write_str(msg),
-            Self::Key(msg) => f.write_str(msg),
-            Self::DigestLength { expected, actual } => {
-                write!(f, "digest is {actual} bytes, expected {expected}")
-            }
-            Self::Provider(msg) => f.write_str(msg),
-            Self::BadSignature(msg) => write!(f, "signature check failed: {msg}"),
-            Self::Encoding(msg) => write!(f, "encoding the signature failed: {msg}"),
-            Self::Malformed(msg) => write!(f, "malformed data: {msg}"),
-            Self::Timestamp(msg) => write!(f, "timestamping failed: {msg}"),
-            Self::Token(msg) => write!(f, "token refused: {msg}"),
-        }
+        f.write_str(&crate::mark::plain(&self.marked()))
     }
 }
 

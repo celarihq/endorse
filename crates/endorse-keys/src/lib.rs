@@ -12,8 +12,8 @@ pub mod redact;
 pub mod session_cache;
 
 pub use open::{
-    LoadedKey, Opened, complete_chain, limited, load_key_file, open_provider, remote_options,
-    timestamp_client, unix_now,
+    LoadedKey, Opened, complete_chain, limited, load_key_file, open_profile, open_provider,
+    remote_options, timestamp_client, unix_now,
 };
 
 /// Where messages about opening a key go. The CLI prints them, hiding

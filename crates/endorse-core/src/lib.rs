@@ -21,6 +21,7 @@ mod chain;
 mod error;
 #[cfg(feature = "rustcrypto")]
 pub mod file_key;
+pub mod mark;
 #[cfg(feature = "minisign")]
 pub mod minisign;
 #[cfg(feature = "msi")]

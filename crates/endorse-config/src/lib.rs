@@ -57,6 +57,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use endorse_core::DigestAlgorithm;
+use endorse_core::mark::written;
 use zeroize::Zeroizing;
 
 use model::{
@@ -96,16 +97,66 @@ fn provider_timestamp_server(provider: &str) -> Option<&'static str> {
 }
 
 /// A problem with the configuration, worded for the person reading it.
+///
+/// The text a file wrote is marked in it ([`endorse_core::mark`]), so that
+/// a program printing [`marked`](Error::marked) through
+/// `endorse_keys::redact` shows it as written. [`Display`](fmt::Display)
+/// gives the same message without the marks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(String);
 
+impl Error {
+    /// The message, with the files' own text between marks: for a message
+    /// that is printed through `endorse_keys::redact`, and nothing else.
+    pub fn marked(&self) -> &str {
+        &self.0
+    }
+
+    /// This error with all of its message marked, apart from each of `keep`
+    /// (the paths of the files, which the run was given, not the files'
+    /// text): for an error from reading and checking a file, which is made
+    /// of the file's text and fixed words alone.
+    fn written_but(self, keep: &[String]) -> Self {
+        let mut out = String::new();
+        let mut from = 0;
+        let mut at = 0;
+        let text = self.0.as_str();
+        while at < text.len() {
+            let found = keep
+                .iter()
+                .filter(|k| !k.is_empty() && text[at..].starts_with(k.as_str()))
+                .max_by_key(|k| k.len());
+            match found {
+                Some(k) => {
+                    out.push_str(&written(&text[from..at]));
+                    out.push_str(k);
+                    at += k.len();
+                    from = at;
+                }
+                None => at += text[at..].chars().next().map_or(1, char::len_utf8),
+            }
+        }
+        out.push_str(&written(&text[from..]));
+        Self(out)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&endorse_core::mark::plain(&self.0))
     }
 }
 
 impl std::error::Error for Error {}
+
+/// Each of `names` marked, joined by ", ".
+fn written_list<'n>(names: impl IntoIterator<Item = &'n str>) -> String {
+    names
+        .into_iter()
+        .map(written)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// A user's own file, outside any project: per-machine settings that
 /// override single settings of the same-named profile in every project.
@@ -181,8 +232,13 @@ impl UserConfig {
         }
     }
 
-    /// Parses `text` as if read from `path`.
+    /// Parses `text` as if read from `path`. An error is made of the file's
+    /// text and fixed words, and is marked whole but for the path.
     pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
+        Self::parse_unmarked(text, path).map_err(|e| e.written_but(&[path.display().to_string()]))
+    }
+
+    fn parse_unmarked(text: &str, path: &Path) -> Result<Self, Error> {
         let err = |e: toml::de::Error| Error(format!("{}: {e}", path.display()));
         // Typed first, so a typo gets its line number.
         let typed: model::UserFileModel = toml::from_str(text).map_err(err)?;
@@ -260,15 +316,15 @@ fn check_header_name(name: &str) -> Result<(), String> {
 
 /// A profile's `server`, without a slash at the end: `https://`, or
 /// `http://` to this machine (`localhost`, `127.0.0.1` or `[::1]`), with
-/// no placeholders, user, query or fragment.
-fn server_url(written: &str) -> Result<String, String> {
-    let plain = plain_text(written)
-        .filter(|p| p == written)
-        .ok_or_else(|| {
-            format!("`server` is {written:?}; it takes no placeholders, only the server's URL")
-        })?;
+/// no placeholders, user, query or fragment. Errors quote the setting as
+/// the file wrote it, marked.
+fn server_url(text: &str) -> Result<String, String> {
+    let shown = written(&format!("{text:?}"));
+    let plain = plain_text(text).filter(|p| p == text).ok_or_else(|| {
+        format!("`server` is {shown}; it takes no placeholders, only the server's URL")
+    })?;
     let url = plain.strip_suffix('/').unwrap_or(&plain);
-    let bad = |why: &str| format!("`server` is {written:?}; {why}");
+    let bad = |why: &str| format!("`server` is {shown}; {why}");
     let (scheme, rest) = url
         .split_once("://")
         .ok_or_else(|| bad("give the server's URL, such as https://sign.example.com"))?;
@@ -584,24 +640,27 @@ fn is_azure_endpoint(endpoint: &str) -> bool {
 }
 
 fn certum_endpoint_refused(user: &str, profile: &str) -> String {
+    let profile = written(profile);
     format!(
         "`endpoint` is only allowed in your own file ({user}), under [profiles.{profile}]: the \
          Certum login and its secrets are sent there, so a repository mustn't be able to choose it"
     )
 }
 
-/// `written` is the setting as it is in the file. When `filled` (it has
-/// placeholders, and what they gave was refused), that value isn't shown:
-/// an error mustn't print the environment.
-fn azure_endpoint_refused(written: &str, filled: bool, user: &str, profile: &str) -> String {
+/// `text` is the setting as it is in the file, which is what's shown. When
+/// `filled` (it has placeholders, and what they gave was refused), that
+/// value isn't shown: an error mustn't print the environment.
+fn azure_endpoint_refused(text: &str, filled: bool, user: &str, profile: &str) -> String {
+    let shown = written(&format!("{text:?}"));
+    let profile = written(profile);
     let what = if filled {
         format!(
-            "`endpoint` is {written:?}, and what that gives isn't Azure's own service; a \
+            "`endpoint` is {shown}, and what that gives isn't Azure's own service; a \
              project's file may only name https://REGION.codesigning.azure.net"
         )
     } else {
         format!(
-            "`endpoint` is {written:?}; a project's file may only name Azure's own service, \
+            "`endpoint` is {shown}; a project's file may only name Azure's own service, \
              https://REGION.codesigning.azure.net"
         )
     };
@@ -664,11 +723,21 @@ impl Config {
     /// As [`Config::parse`], with the settings of `user`'s same-named
     /// profiles put over this file's. Profiles this file doesn't have are
     /// ignored: they're for other projects.
+    ///
+    /// Nothing here reads a variable, an input or a command's output, so an
+    /// error is made of the files' text and fixed words alone, and is
+    /// marked whole but for the files' paths.
     pub fn parse_with_user(
         text: &str,
         path: &Path,
         user: Option<&UserConfig>,
     ) -> Result<Self, Error> {
+        let mut keep = vec![path.display().to_string()];
+        keep.extend(user.map(|u| u.path.display().to_string()));
+        Self::parse_unmarked(text, path, user).map_err(|e| e.written_but(&keep))
+    }
+
+    fn parse_unmarked(text: &str, path: &Path, user: Option<&UserConfig>) -> Result<Self, Error> {
         let err = |e: toml::de::Error| Error(format!("{}: {e}", path.display()));
         let user_file = match user {
             Some(u) => u.path.display().to_string(),
@@ -739,6 +808,11 @@ impl Config {
     /// PKCS#11 module and choose any endpoint. Everything else is checked as
     /// usual. `path` locates relative paths and names the file in errors.
     pub fn from_trusted_table(table: toml::Table, path: &Path) -> Result<Self, Error> {
+        Self::trusted_unmarked(table, path)
+            .map_err(|e| e.written_but(&[path.display().to_string()]))
+    }
+
+    fn trusted_unmarked(table: toml::Table, path: &Path) -> Result<Self, Error> {
         let model: FileModel = toml::Value::Table(table)
             .try_into()
             .map_err(|e| Error(format!("{}: {e}", path.display())))?;
@@ -869,13 +943,13 @@ impl Config {
                         [] => Err(self.error("no profiles defined".to_string())),
                         _ if flows.is_empty() => Err(self.error(format!(
                             "several profiles ({}); choose one with --profile or set `default`",
-                            profiles.join(", ")
+                            written_list(profiles)
                         ))),
                         _ => Err(self.error(format!(
                             "several profiles ({}) and flows ({}); choose one with --profile or \
                              set `default`",
-                            profiles.join(", "),
-                            flows.join(", ")
+                            written_list(profiles),
+                            written_list(flows)
                         ))),
                     };
                 }
@@ -898,12 +972,15 @@ impl Config {
         if steps.len() == 1 {
             return Ok(steps.remove(0));
         }
-        let flow = name.or(self.model.default.as_deref()).unwrap_or_default();
-        let profiles: Vec<&str> = steps.iter().map(Profile::name).collect();
+        // A name the run gave is its own; `default` is the file's text.
+        let flow = match name {
+            Some(name) => name.to_string(),
+            None => written(self.model.default.as_deref().unwrap_or_default()),
+        };
         Err(self.error(format!(
             "flow \"{flow}\" signs with several profiles ({}); this command works with one \
              profile, so name one of them with --profile",
-            profiles.join(", ")
+            written_list(steps.iter().map(Profile::name))
         )))
     }
 
@@ -912,6 +989,8 @@ impl Config {
         if let Some(profile) = self.named_profile(name) {
             return Ok(vec![profile]);
         }
+        // `name` is the run's own here: `default` and the only profile
+        // were checked to be there when the file was read.
         let Some(entries) = self.model.flows.get(name) else {
             let profiles = list_or_none(&self.profile_names());
             return Err(self.error(if self.model.flows.is_empty() {
@@ -919,7 +998,7 @@ impl Config {
             } else {
                 format!(
                     "no profile or flow \"{name}\"; profiles: {profiles}; flows: {}",
-                    self.flow_names().join(", ")
+                    written_list(self.flow_names())
                 )
             }));
         };
@@ -929,7 +1008,9 @@ impl Config {
             .map(|entry| {
                 self.named_profile(entry).ok_or_else(|| {
                     self.error(format!(
-                        "flow \"{name}\" lists \"{entry}\", which isn't a profile"
+                        "flow \"{}\" lists \"{}\", which isn't a profile",
+                        written(name),
+                        written(entry)
                     ))
                 })
             })
@@ -971,12 +1052,12 @@ fn dir_of(path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// `names` joined by ", ", or "none".
+/// `names`, which a file wrote, each marked and joined by ", ", or "none".
 fn list_or_none(names: &[&str]) -> String {
     if names.is_empty() {
         "none".to_string()
     } else {
-        names.join(", ")
+        written_list(names.iter().copied())
     }
 }
 
@@ -1358,11 +1439,14 @@ impl Format {
 /// would be written to the same file. It is also run on each flow in the
 /// file when the file is read.
 pub fn check_flow(steps: &[(&str, Format)]) -> Result<(), Error> {
-    for (j, &(later, later_format)) in steps.iter().enumerate() {
-        for &(earlier, earlier_format) in &steps[..j] {
+    for (j, &(later_name, later_format)) in steps.iter().enumerate() {
+        // The names are a file's text, and its messages mark them.
+        let later = written(later_name);
+        for &(earlier_name, earlier_format) in &steps[..j] {
+            let earlier = written(earlier_name);
             if earlier_format == later_format {
                 match later_format {
-                    Format::Authenticode if earlier == later => {
+                    Format::Authenticode if earlier_name == later_name => {
                         return Err(Error(format!(
                             "profile \"{later}\" is named twice; a run signs with each profile \
                              once"
@@ -1370,7 +1454,7 @@ pub fn check_flow(steps: &[(&str, Format)]) -> Result<(), Error> {
                     }
                     Format::Authenticode => {}
                     Format::Minisign => {
-                        let which = if earlier == later {
+                        let which = if earlier_name == later_name {
                             format!("profile \"{later}\" is named twice")
                         } else {
                             format!(
@@ -1458,6 +1542,59 @@ impl fmt::Display for IfSigned {
     }
 }
 
+/// How a profile's settings read in the messages that quote them: as its
+/// files wrote them, never as they were filled in. A program hands it to
+/// `endorse_keys::redact::quoted` with a message about the profile's key or
+/// timestamp servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AsWritten {
+    /// Text the files wrote, as the program uses it: the profile's name,
+    /// and each setting written with no placeholder (`$$` as `$`), a
+    /// relative path both as written and joined to the project's folder.
+    /// Wherever a message quotes one, it is marked. Settings that hold
+    /// secrets (`password`, `pin`, `client_secret`, `otp`, `seed`, the
+    /// PKCS#11 `env` and a server's token and headers) aren't here.
+    pub plain: Vec<String>,
+    /// Each setting a message shows that was written with placeholders
+    /// (a path, a timestamp server, a Certum `email`): what it was filled
+    /// in to, and in its place the setting as written, marked. A path
+    /// written as one placeholder is shown as that placeholder; any other
+    /// is joined to the project's folder.
+    pub filled: Vec<(String, String)>,
+}
+
+impl AsWritten {
+    /// Adds what `other` holds.
+    pub fn extend(&mut self, other: &AsWritten) {
+        self.plain.extend(other.plain.iter().cloned());
+        self.filled.extend(other.filled.iter().cloned());
+    }
+
+    /// A path setting written as `text`, which a program uses as `used`.
+    fn path(&mut self, text: &str, used: &Path, dir: &Path) {
+        let shown = used.display().to_string();
+        match template::parse(text) {
+            Ok(parts) if parts.iter().all(|p| matches!(p, Part::Text(_))) => {
+                self.plain.push(shown);
+                self.plain.extend(plain_text(text));
+            }
+            Ok(parts) if parts.len() == 1 => self.filled.push((shown, written(text))),
+            _ => self
+                .filled
+                .push((shown, written(&dir.join(text).display().to_string()))),
+        }
+    }
+
+    /// A setting other than a path, written as `text` and filled in to
+    /// `used`.
+    fn value(&mut self, text: &str, used: &str) {
+        match plain_text(text) {
+            Some(plain) => self.plain.push(plain),
+            None => self.filled.push((used.to_string(), written(text))),
+        }
+    }
+}
+
 /// A profile with every value resolved.
 #[derive(Debug)]
 pub struct Resolved {
@@ -1475,6 +1612,9 @@ pub struct Resolved {
     pub public_key: Option<PathBuf>,
     /// Minisign: the trusted comment; the default when `None`.
     pub trusted_comment: Option<String>,
+    /// The profile's settings as written, its timestamp servers among them,
+    /// for messages about its key and its servers.
+    pub written: AsWritten,
 }
 
 /// Asks the person for a value at a terminal.
@@ -1524,7 +1664,7 @@ impl<'a> Profile<'a> {
         Error(format!(
             "{}: profile \"{}\"{with}: {msg}",
             self.config.path.display(),
-            self.name
+            written(self.name)
         ))
     }
 
@@ -2170,10 +2310,13 @@ impl<'a> Profile<'a> {
                     })?;
                 // A relative path would be taken inside the repository,
                 // which would hand it the choice of library again.
-                let module = values.expand("module", module)?.to_string();
+                let template = module;
+                let module = values.expand("module", template)?.to_string();
                 if !Path::new(&module).is_absolute() {
+                    // The setting as written, not what it was filled in to.
                     return Err(self.error(format!(
-                        "`module` is {module:?}; give the library's full path"
+                        "`module` is {}; give the library's full path",
+                        written(&format!("{template:?}"))
                     )));
                 }
                 let (key_label, key_id) = match &m.key {
@@ -2280,10 +2423,10 @@ impl<'a> Profile<'a> {
                 if self.config.project_endpoints.contains(self.name)
                     && !is_azure_endpoint(&endpoint)
                 {
-                    let written = m.endpoint.as_deref().unwrap_or_default();
+                    let as_written = m.endpoint.as_deref().unwrap_or_default();
                     return Err(self.error(azure_endpoint_refused(
-                        written,
-                        plain_text(written).is_none(),
+                        as_written,
+                        plain_text(as_written).is_none(),
                         &self.config.user_file,
                         self.name,
                     )));
@@ -2298,11 +2441,11 @@ impl<'a> Profile<'a> {
                 }
             }
             "remote" => {
-                let written = m
+                let as_written = m
                     .server
                     .as_deref()
                     .unwrap_or_else(|| unreachable!("checked: the remote provider needs a server"));
-                let server = server_url(written).map_err(|e| self.error(e))?;
+                let server = server_url(as_written).map_err(|e| self.error(e))?;
                 let key = match &m.key {
                     Some(KeyModel::Text(name)) => name.clone(),
                     _ => self.name.to_string(),
@@ -2326,7 +2469,10 @@ impl<'a> Profile<'a> {
                         })
                         .transpose()?
                         .unwrap_or_default(),
-                    log_keys: self.pinned_log_keys().map_err(|e| self.error(e))?,
+                    // Made of the files' text (keys, the URL) alone.
+                    log_keys: self
+                        .pinned_log_keys()
+                        .map_err(|e| self.error(written(&e)))?,
                 }
             }
             other => return Err(self.error(format!("unknown provider \"{other}\""))),
@@ -2343,6 +2489,10 @@ impl<'a> Profile<'a> {
                 .map(|v| values.expand(setting, v).map(|z| z.to_string()))
                 .transpose()
         };
+        let public_key = text("public_key", &m.public_key)?.map(|p| self.config.dir.join(p));
+        let (timestamp, servers) = self.timestamp_with(values)?;
+        let mut written = self.as_written(&provider, public_key.as_deref());
+        written.extend(&servers);
         Ok(Resolved {
             name: self.name.to_string(),
             format: self.format(),
@@ -2351,15 +2501,108 @@ impl<'a> Profile<'a> {
             digest: m.digest.as_deref().and_then(DigestAlgorithm::from_name),
             description: text("description", &m.description)?,
             url: text("url", &m.url)?,
-            timestamp: self.timestamp_with(values)?,
-            public_key: text("public_key", &m.public_key)?.map(|p| self.config.dir.join(p)),
+            timestamp,
+            public_key,
             trusted_comment: text("trusted_comment", &m.trusted_comment)?,
+            written,
         })
+    }
+
+    /// The text the files wrote for this profile that the program uses as
+    /// it is ([`AsWritten::plain`]), before anything is resolved: for a
+    /// command that resolves only part of the profile, such as `endorse
+    /// log`. Paths written plainly are joined to the project's folder.
+    pub fn written_plainly(&self) -> AsWritten {
+        let m = self.model;
+        let mut out = AsWritten::default();
+        out.plain.push(self.name.to_string());
+        // Not the settings that hold secrets: should one be written plainly
+        // and quoted, it isn't one the net would have replaced either.
+        const SECRETS: &[&str] = &[
+            "password",
+            "pin",
+            "client_secret",
+            "env",
+            "servers.token",
+            "servers.headers",
+        ];
+        for (setting, text) in self.templated() {
+            if SECRETS.contains(&setting) {
+                continue;
+            }
+            if let Some(plain) = plain_text(text) {
+                if matches!(setting, "key" | "cert" | "public_key") {
+                    out.plain
+                        .push(self.config.dir.join(&plain).display().to_string());
+                }
+                out.plain.push(plain);
+            }
+        }
+        if let Some(server) = &m.server {
+            out.plain.push(server.clone());
+            out.plain
+                .extend(server.strip_suffix('/').map(str::to_string));
+        }
+        out
+    }
+
+    /// The profile's settings as written ([`AsWritten`]), with what the
+    /// paths and `email` were filled in to.
+    fn as_written(&self, provider: &Provider, public_key: Option<&Path>) -> AsWritten {
+        let m = self.model;
+        let dir = &self.config.dir;
+        let mut out = AsWritten::default();
+        let key_text = match &m.key {
+            Some(KeyModel::Text(t)) => Some(t.as_str()),
+            _ => None,
+        };
+        match provider {
+            Provider::File { key, cert, .. } => {
+                if let Some(text) = key_text {
+                    out.path(text, key, dir);
+                }
+                if let (Some(text), Some(cert)) = (&m.cert, cert) {
+                    out.path(text, cert, dir);
+                }
+            }
+            Provider::Pkcs11 { module, cert, .. } => {
+                if let Some(text) = m.module.as_ref().and_then(module_for_this_os) {
+                    out.path(text, module, dir);
+                }
+                if let (Some(text), Some(cert)) = (&m.cert, cert) {
+                    out.path(text, cert, dir);
+                }
+            }
+            Provider::Certum { cert, email, .. } => {
+                if let (Some(text), Some(cert)) = (&m.cert, cert) {
+                    out.path(text, cert, dir);
+                }
+                if let Some(text) = &m.email {
+                    out.value(text, email);
+                }
+            }
+            Provider::Agent | Provider::Azure { .. } | Provider::Remote { .. } => {}
+        }
+        if let (Some(text), Some(used)) = (&m.public_key, public_key) {
+            out.path(text, used, dir);
+        }
+        // Everything else written plainly, as the files wrote it.
+        out.extend(&self.written_plainly());
+        out
     }
 
     /// Resolves only the timestamp settings, for `endorse timestamp`,
     /// which needs no key and so no key inputs.
     pub fn timestamp(&self, env: &Environment<'_>) -> Result<TimestampSettings, Error> {
+        self.timestamp_as_written(env).map(|(settings, _)| settings)
+    }
+
+    /// As [`timestamp`](Self::timestamp), with the servers as the files
+    /// wrote them, for messages that name a server.
+    pub fn timestamp_as_written(
+        &self,
+        env: &Environment<'_>,
+    ) -> Result<(TimestampSettings, AsWritten), Error> {
         let values = Values::new(self, env);
         if let Some(TimestampModel::On(t)) = &self.model.timestamp {
             values.prefetch(t.urls.iter().map(String::as_str), std::iter::empty())?;
@@ -2380,22 +2623,31 @@ impl<'a> Profile<'a> {
         values.expand(setting, value)
     }
 
-    fn timestamp_with(&self, values: &Values<'_, '_>) -> Result<TimestampSettings, Error> {
+    /// The timestamp settings, and the servers as the files wrote them.
+    fn timestamp_with(
+        &self,
+        values: &Values<'_, '_>,
+    ) -> Result<(TimestampSettings, AsWritten), Error> {
         let unwritten = model::TimestampTable::default();
         let t = match &self.model.timestamp {
             Some(TimestampModel::Off) => {
-                return Ok(TimestampSettings {
-                    enabled: false,
-                    ..TimestampSettings::default()
-                });
+                return Ok((
+                    TimestampSettings {
+                        enabled: false,
+                        ..TimestampSettings::default()
+                    },
+                    AsWritten::default(),
+                ));
             }
             Some(TimestampModel::On(t)) => t,
             None => &unwritten,
         };
         // The profile's own servers.
         let mut servers: Vec<String> = Vec::new();
-        for url in &t.urls {
-            let url = values.expand("timestamp.urls", url)?;
+        let mut written = AsWritten::default();
+        for text in &t.urls {
+            let url = values.expand("timestamp.urls", text)?;
+            written.value(text, &url);
             add_server(&mut servers, &url);
         }
         if servers.is_empty() {
@@ -2412,6 +2664,8 @@ impl<'a> Profile<'a> {
                 }
                 if let Some(other) = self.config.named_profile(other) {
                     for server in other.servers_for_others() {
+                        // Another profile's servers are written plainly.
+                        written.plain.push(server.clone());
                         add_server(&mut servers, &server);
                     }
                 }
@@ -2420,7 +2674,7 @@ impl<'a> Profile<'a> {
                 add_server(&mut servers, &server);
             }
         }
-        Ok(TimestampSettings {
+        let settings = TimestampSettings {
             enabled: true,
             servers,
             retries: t.retries,
@@ -2429,7 +2683,8 @@ impl<'a> Profile<'a> {
             concurrent: t.concurrent,
             retry_wait: checked_duration(t.retry_wait.as_deref()),
             max_wait: checked_duration(t.max_wait.as_deref()),
-        })
+        };
+        Ok((settings, written))
     }
 
     /// The provider's pacing settings, checked when the file was read.
@@ -2491,7 +2746,7 @@ impl<'p, 'e> Values<'p, 'e> {
         let mut missing = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for value in deferred {
-            for part in template::parse(value).map_err(|e| self.profile.error(e))? {
+            for part in template::parse(value).map_err(|e| self.profile.error(written(&e)))? {
                 match part {
                     Part::Input(name) if seen.insert(format!("input.{name}")) => {
                         if let Err(e) = self.available(&name) {
@@ -2501,14 +2756,14 @@ impl<'p, 'e> Values<'p, 'e> {
                     Part::Env(var)
                         if seen.insert(format!("env.{var}")) && (self.env.var)(&var).is_none() =>
                     {
-                        missing.push(format!("set {var}"));
+                        missing.push(format!("set {}", written(&var)));
                     }
                     _ => {}
                 }
             }
         }
         for value in values {
-            for part in template::parse(value).map_err(|e| self.profile.error(e))? {
+            for part in template::parse(value).map_err(|e| self.profile.error(written(&e)))? {
                 match part {
                     Part::Input(name) if seen.insert(format!("input.{name}")) => {
                         if let Err(e) = self.input(&name) {
@@ -2518,7 +2773,7 @@ impl<'p, 'e> Values<'p, 'e> {
                     Part::Env(var)
                         if seen.insert(format!("env.{var}")) && (self.env.var)(&var).is_none() =>
                     {
-                        missing.push(format!("set {var}"));
+                        missing.push(format!("set {}", written(&var)));
                     }
                     _ => {}
                 }
@@ -2563,7 +2818,7 @@ impl<'p, 'e> Values<'p, 'e> {
         } else if let Some(v) = spec.env.as_deref().and_then(|e| (self.env.var)(e)) {
             v
         } else if let Some(argv) = &spec.command {
-            let v = run_command(argv).map_err(|e| format!("input \"{name}\": {e}"))?;
+            let v = run_command(argv).map_err(|e| format!("input \"{}\": {e}", written(name)))?;
             (self.env.note)(&format!("${{input.{name}}}"), &v);
             self.inputs.borrow_mut().insert(name.to_string(), v);
             return Ok(());
@@ -2571,7 +2826,7 @@ impl<'p, 'e> Values<'p, 'e> {
             match (&spec.prompt, self.env.prompter) {
                 (Some(question), Some(prompter)) if self.env.interactive => prompter
                     .ask(question, spec.secret)
-                    .map_err(|e| format!("input \"{name}\": {e}"))?,
+                    .map_err(|e| format!("input \"{}\": {e}", written(name)))?,
                 _ => return Err(missing_input(name, spec)),
             }
         };
@@ -2584,7 +2839,7 @@ impl<'p, 'e> Values<'p, 'e> {
     /// Fills in a value's placeholders. Everything it uses was prefetched.
     fn expand(&self, setting: &str, value: &str) -> Result<Zeroizing<String>, Error> {
         let mut out = Zeroizing::new(String::new());
-        for part in template::parse(value).map_err(|e| self.profile.error(e))? {
+        for part in template::parse(value).map_err(|e| self.profile.error(written(&e)))? {
             match part {
                 Part::Text(t) => out.push_str(&t),
                 Part::Input(name) => {
@@ -2594,7 +2849,7 @@ impl<'p, 'e> Values<'p, 'e> {
                 Part::Env(var) => {
                     let v = (self.env.var)(&var).ok_or_else(|| {
                         self.profile
-                            .error(format!("`{setting}` uses ${{env.{var}}}; set {var}"))
+                            .error(format!("`{setting}` uses {}", missing_var(&var)))
                     })?;
                     out.push_str(&v);
                 }
@@ -2611,39 +2866,52 @@ fn run_command(argv: &[String]) -> Result<Zeroizing<String>, String> {
     let (program, args) = argv
         .split_first()
         .ok_or("`command` needs at least the program")?;
+    // Your own file wrote the program's name.
+    let shown = written(program);
     let out = std::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .output()
-        .map_err(|e| format!("running `{program}`: {e}"))?;
+        .map_err(|e| format!("running `{shown}`: {e}"))?;
     let stdout = Zeroizing::new(out.stdout);
     if !out.status.success() {
-        return Err(format!("`{program}` failed ({})", out.status));
+        return Err(format!("`{shown}` failed ({})", out.status));
     }
-    let text =
-        std::str::from_utf8(&stdout).map_err(|_| format!("`{program}` printed non-UTF-8"))?;
+    let text = std::str::from_utf8(&stdout).map_err(|_| format!("`{shown}` printed non-UTF-8"))?;
     let text = text
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
         .unwrap_or(text);
     if text.is_empty() {
-        return Err(format!("`{program}` printed nothing"));
+        return Err(format!("`{shown}` printed nothing"));
     }
     Ok(Zeroizing::new(text.to_string()))
 }
 
-/// What to do about input `name` having no value.
+/// What to do about input `name` having no value. The names are the
+/// files' text, and are marked.
 fn missing_input(name: &str, spec: &InputModel) -> String {
-    match (&spec.env, &spec.prompt) {
-        (Some(var), Some(_)) => {
-            format!("input \"{name}\": set {var} (there's no prompt without a terminal, or in CI)")
-        }
-        (Some(var), None) => format!("input \"{name}\": set {var}"),
-        (None, _) => format!(
+    let name = written(name);
+    match &spec.env {
+        Some(var) if spec.prompt.is_some() => format!(
+            "input \"{name}\": set {} (there's no prompt without a terminal, or in CI)",
+            written(var)
+        ),
+        Some(var) => format!("input \"{name}\": set {}", written(var)),
+        None => format!(
             "input \"{name}\": it can only be asked for at a terminal; pass --input {name}=VALUE"
         ),
     }
+}
+
+/// `${env.NAME}; set NAME`, for a variable a setting uses that isn't set.
+fn missing_var(var: &str) -> String {
+    format!(
+        "{}; set {}",
+        written(&format!("${{env.{var}}}")),
+        written(var)
+    )
 }
 
 #[cfg(test)]

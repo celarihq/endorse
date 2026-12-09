@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use endorse_config::{
-    AzureLogin, CodeSource, Pacing, Provider, SessionMode, TimestampSettings, TokenChoice,
-    UserConfig, process_var,
+    AzureLogin, CodeSource, Pacing, Provider, Resolved, SessionMode, TimestampSettings,
+    TokenChoice, UserConfig, process_var,
 };
 use endorse_core::KeySource;
 use endorse_core::aia::{self, WithChain};
@@ -112,8 +112,32 @@ fn load_certificates(path: &Path) -> Result<Vec<x509_cert::Certificate>, String>
 pub type Opened = (Box<dyn KeySource>, Option<u64>);
 
 /// `login_code` gives a Certum profile's one-time code or seed, and is
-/// called only if a login is needed.
+/// called only if a login is needed. An error is plain text, with no
+/// marks: see [`open_profile`] for one that shows the profile's settings
+/// as written.
 pub fn open_provider(
+    provider: &Provider,
+    login_code: &dyn Fn() -> Result<Zeroizing<String>, String>,
+    notes: &Notes<'_>,
+) -> Result<Opened, String> {
+    open(provider, login_code, notes).map_err(|e| endorse_core::mark::plain(&e))
+}
+
+/// Opens the key `resolved` names, as [`open_provider`] does. An error is
+/// for printing through [`redact`](crate::redact): what a server wrote is
+/// marked, and so is each place it quotes the profile's settings, which it
+/// shows as the files wrote them ([`redact::quoted`](crate::redact::quoted)).
+pub fn open_profile(
+    resolved: &Resolved,
+    login_code: &dyn Fn() -> Result<Zeroizing<String>, String>,
+    notes: &Notes<'_>,
+) -> Result<Opened, String> {
+    open(&resolved.provider, login_code, notes)
+        .map_err(|e| crate::redact::quoted(&e, &resolved.written))
+}
+
+/// As [`open_provider`], with the text a server wrote still marked.
+fn open(
     provider: &Provider,
     login_code: &dyn Fn() -> Result<Zeroizing<String>, String>,
     notes: &Notes<'_>,
@@ -194,7 +218,8 @@ pub fn open_provider(
             };
             Ok((
                 Box::new(
-                    Pkcs11Key::open(&options).map_err(|e| format!("{}: {e}", module.display()))?,
+                    Pkcs11Key::open(&options)
+                        .map_err(|e| format!("{}: {}", module.display(), e.marked()))?,
                 ),
                 None,
             ))
@@ -254,7 +279,7 @@ pub fn open_provider(
                 (None, _) => None,
             };
             let key = CertumKey::open_with(ServiceWeb::new(), &options, saved, std::thread::sleep)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.marked())?;
             if let (Some(name), Some(store)) = (&cache, store) {
                 let minutes = key.session().expires_at.saturating_sub(unix_now()) / 60;
                 if key.resumed() {
@@ -327,7 +352,7 @@ pub fn open_provider(
                 authority: endorse_core::azure::AUTHORITY.to_string(),
                 limits: paced(endorse_core::azure::LIMITS, pacing),
             };
-            let key = AzureKey::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
+            let key = AzureKey::open(ServiceWeb::new(), &options).map_err(|e| e.marked())?;
             let expires_at = key.expires_at();
             Ok((Box::new(key), Some(expires_at)))
         }
@@ -335,7 +360,7 @@ pub fn open_provider(
             let options = remote_options(provider)?;
             // ServiceWeb follows no redirects, so neither the token nor a
             // header goes anywhere but the server.
-            let key = RemoteKey::open(ServiceWeb::new(), &options).map_err(|e| e.to_string())?;
+            let key = RemoteKey::open(ServiceWeb::new(), &options).map_err(|e| e.marked())?;
             Ok((Box::new(key), None))
         }
     }
@@ -504,7 +529,11 @@ pub fn timestamp_client(settings: &TimestampSettings) -> Rfc3161<RustCrypto, Htt
 pub fn complete_chain(key: Box<dyn KeySource>, notes: &Notes<'_>) -> Box<dyn KeySource> {
     let done = aia::complete::<RustCrypto>(key.certificates().to_vec(), &Http::new());
     for url in &done.fetched {
-        notes.detail(&format!("fetched an issuer certificate from {url}"));
+        // The certificate named it: someone else's text.
+        notes.detail(&format!(
+            "fetched an issuer certificate from {}",
+            endorse_core::mark::written(url)
+        ));
     }
     if let Some(problem) = &done.problem {
         notes.say(&format!(

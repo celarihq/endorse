@@ -625,7 +625,7 @@ impl Agent<'_, '_> {
             Err(e) => return failed(e),
         };
         if let Err(e) = request::check::<RustCrypto>(&request, scheme, h.key.as_ref()) {
-            return failed(&e.to_string());
+            return failed(&e.marked());
         }
         match h.key.sign_request(scheme, &request) {
             Ok(signature) => {
@@ -633,7 +633,7 @@ impl Agent<'_, '_> {
                 out.extend_from_slice(&signature);
                 out
             }
-            Err(e) => failed(&e.to_string()),
+            Err(e) => failed(&e.marked()),
         }
     }
 
@@ -685,7 +685,10 @@ enum Reply {
 }
 
 fn not_running(profile: &str) -> String {
-    format!("no agent is running for profile \"{profile}\"")
+    format!(
+        "no agent is running for profile \"{}\"",
+        endorse_core::mark::written(profile)
+    )
 }
 
 fn connect(path: &Path, profile: &str) -> Result<UnixStream, String> {
@@ -711,7 +714,13 @@ fn call(stream: &mut UnixStream, request: &[u8]) -> Result<Reply, String> {
     match reply.split_first() {
         Some((&OK, rest)) => Ok(Reply::Ok(rest.to_vec())),
         Some((&EMPTY, [])) => Ok(Reply::Empty),
-        Some((&FAILED, message)) => Err(String::from_utf8_lossy(message).into_owned()),
+        // The agent took the values it filled in out of its message itself
+        // ([`failed`]), and the marks around its files' text went with
+        // them; so all of it is taken as written here, and this process's
+        // own record isn't compared with the files' text it quotes.
+        Some((&FAILED, message)) => Err(endorse_core::mark::written(&String::from_utf8_lossy(
+            message,
+        ))),
         _ => Err("the agent's reply isn't understood".into()),
     }
 }
@@ -847,7 +856,7 @@ impl KeySource for AgentKey {
                 "the agent's login ended while signing; run again to log in".into(),
             )),
             // An agent from before requests were checked knows no op 6.
-            Err(e) if e == "unknown request" => Err(Error::Provider(
+            Err(e) if endorse_core::mark::plain(&e) == "unknown request" => Err(Error::Provider(
                 "the running agent is from an older endorse; stop it with `endorse agent stop` \
                  and run again"
                     .into(),

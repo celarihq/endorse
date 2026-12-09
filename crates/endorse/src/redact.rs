@@ -3,7 +3,7 @@
 //! [`text`], by way of this module's `println!`, `eprintln!`, `print!` and
 //! `eprint!`, which replace the standard ones in this crate.
 
-pub use endorse_keys::redact::{note, text, var};
+pub use endorse_keys::redact::{note, quoted, text, var};
 
 // The standard printing macros, through `text`. Declared before the other
 // modules in main.rs, so these are the ones the whole crate uses. The

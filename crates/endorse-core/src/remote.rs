@@ -45,6 +45,7 @@ use serde_json::{Map, Value, json};
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
+use crate::mark::written;
 use crate::request::Request as SignRequest;
 use crate::tlog::{self, Checkpoint, Hash, Verifier};
 use crate::web::{Method, Request, Response, Web, percent_encode};
@@ -212,7 +213,7 @@ impl<W: Web> RemoteKey<W> {
         let names: Vec<String> = keys
             .iter()
             .filter_map(|k| k.get("name").and_then(Value::as_str))
-            .map(one_line)
+            .map(|name| written(&one_line(name)))
             .collect();
         let Some(entry) = keys
             .iter()
@@ -447,7 +448,7 @@ impl<W: Web> Client<W> {
         let message: String = message.chars().take(MAX_MESSAGE).collect();
         Error::Provider(format!(
             "the signing server: {}",
-            one_line(&self.hide_secrets(&message))
+            written(&one_line(&self.hide_secrets(&message)))
         ))
     }
 
@@ -613,21 +614,21 @@ impl<W: Web> RemoteKey<W> {
 
         let text = if self.log_keys.is_empty() {
             tlog::split_note(note)
-                .map_err(|e| not_proved(&format!("its checkpoint: {e}")))?
+                .map_err(|e| not_proved(&format!("its checkpoint: {}", written(&e.to_string()))))?
                 .0
         } else {
             tlog::open_note_by_all(note, &self.log_keys.iter().collect::<Vec<_>>())
-                .map_err(|e| not_proved(&format!("its checkpoint: {e}")))?
+                .map_err(|e| not_proved(&format!("its checkpoint: {}", written(&e.to_string()))))?
         };
-        let checkpoint =
-            Checkpoint::parse(text).map_err(|e| not_proved(&format!("its checkpoint: {e}")))?;
+        let checkpoint = Checkpoint::parse(text)
+            .map_err(|e| not_proved(&format!("its checkpoint: {}", written(&e.to_string()))))?;
         if let Some(key) = self.log_keys.first()
             && checkpoint.origin != key.name()
         {
             return Err(not_proved(&format!(
-                "its checkpoint is for the log {:?}, not {:?} as the profile's `log_key` says",
-                checkpoint.origin,
-                key.name()
+                "its checkpoint is for the log {}, not {} as the profile's `log_key` says",
+                written(&format!("{:?}", checkpoint.origin)),
+                written(&format!("{:?}", key.name()))
             )));
         }
         if checkpoint.size != size {
@@ -994,7 +995,7 @@ impl<W: Web> RemoteLog<W> {
                         "the signing server at {} gave a key for its audit log that endorse \
                          can't read: {}",
                         client.server,
-                        one_line(&e.to_string())
+                        written(&one_line(&e.to_string()))
                     ))
                 })
             })
@@ -1005,13 +1006,16 @@ impl<W: Web> RemoteLog<W> {
                 "the signing server at {} gave keys for its audit log with different names, \"{}\" \
                  and \"{}\", where a log has one",
                 client.server,
-                one_line(name),
-                one_line(other.name())
+                written(&one_line(name)),
+                written(&one_line(other.name()))
             )));
         }
         for pinned in &self.log_keys {
             if !keys.contains(pinned) {
-                let stated: Vec<String> = keys.iter().map(|k| one_line(&k.describe())).collect();
+                let stated: Vec<String> = keys
+                    .iter()
+                    .map(|k| written(&one_line(&k.describe())))
+                    .collect();
                 return Err(Error::Provider(format!(
                     "the signing server at {} gives {} as its audit log's keys, but the profile's \
                      `log_key` pins {}, which isn't among them: the server's log isn't the one \
@@ -1032,15 +1036,16 @@ impl<W: Web> RemoteLog<W> {
         let text = tlog::open_note_by_all(note, &keys.iter().collect::<Vec<_>>()).map_err(|e| {
             bad(format!(
                 "doesn't open with the keys it gave: {}",
-                one_line(&e.to_string())
+                written(&one_line(&e.to_string()))
             ))
         })?;
         let checkpoint =
             Checkpoint::parse(text).map_err(|e| bad(format!("endorse can't read: {e}")))?;
         if checkpoint.origin != name {
             return Err(bad(format!(
-                "is for the log {:?}, though its keys are named {name:?}",
-                checkpoint.origin,
+                "is for the log {}, though its keys are named {}",
+                written(&format!("{:?}", checkpoint.origin)),
+                written(&format!("{name:?}")),
             )));
         }
         let unpinned = keys
@@ -1098,8 +1103,9 @@ impl<W: Web> RemoteLog<W> {
             let current = self.read_current(note).map_err(|e| not_proved(&e))?;
             if current.origin != saved.origin {
                 return Err(not_proved(&format!(
-                    "its checkpoint is for the log {:?}, and the saved one for {:?}",
-                    current.origin, saved.origin
+                    "its checkpoint is for the log {}, and the saved one for {:?}",
+                    written(&format!("{:?}", current.origin)),
+                    saved.origin
                 )));
             }
             if current.size >= saved.size {
@@ -1139,8 +1145,9 @@ impl<W: Web> RemoteLog<W> {
         }
         if current.origin != saved.origin {
             return Err(not_proved(&format!(
-                "its checkpoint is for the log {:?}, and the saved one for {:?}",
-                current.origin, saved.origin
+                "its checkpoint is for the log {}, and the saved one for {:?}",
+                written(&format!("{:?}", current.origin)),
+                saved.origin
             )));
         }
         if current.size != size {
@@ -1199,13 +1206,13 @@ impl<W: Web> RemoteLog<W> {
     fn read_current(&self, note: &str) -> Result<Checkpoint, String> {
         let text = if self.log_keys.is_empty() {
             tlog::split_note(note)
-                .map_err(|e| format!("its checkpoint: {e}"))?
+                .map_err(|e| format!("its checkpoint: {}", written(&e.to_string())))?
                 .0
         } else {
             tlog::open_note_by_all(note, &self.log_keys.iter().collect::<Vec<_>>())
-                .map_err(|e| format!("its checkpoint: {e}"))?
+                .map_err(|e| format!("its checkpoint: {}", written(&e.to_string())))?
         };
-        Checkpoint::parse(text).map_err(|e| format!("its checkpoint: {e}"))
+        Checkpoint::parse(text).map_err(|e| format!("its checkpoint: {}", written(&e.to_string())))
     }
 }
 

@@ -79,7 +79,7 @@ pub fn complete<B: CryptoBackend>(chain: Vec<Certificate>, fetch: &dyn Fetch) ->
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 errors.push(format!(
                     "{}: only http and https are fetched",
-                    one_line(&url)
+                    crate::mark::written(&one_line(&url))
                 ));
                 continue;
             }
@@ -91,7 +91,7 @@ pub fn complete<B: CryptoBackend>(chain: Vec<Certificate>, fetch: &dyn Fetch) ->
                     found = Some((url, issuer));
                     break;
                 }
-                Err(e) => errors.push(format!("{}: {e}", one_line(&url))),
+                Err(e) => errors.push(format!("{}: {e}", crate::mark::written(&one_line(&url)))),
             }
         }
         let Some((url, issuer)) = found else {
@@ -168,11 +168,12 @@ impl KeySource for WithChain {
 }
 
 /// A certificate's subject for a message. Whoever made the certificate
-/// (a signing server, say) wrote it, so it goes through [`one_line`].
+/// (a signing server, say) wrote it, so it goes through [`one_line`], and
+/// is marked ([`crate::mark`]) as text someone else wrote.
 fn subject(cert: &Certificate) -> String {
     format!(
         "\"{}\"",
-        one_line(&cert.tbs_certificate().subject().to_string())
+        crate::mark::written(&one_line(&cert.tbs_certificate().subject().to_string()))
     )
 }
 

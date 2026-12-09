@@ -3057,13 +3057,14 @@ timestamp = false
 env = "KEY_FILE_NAME"
 "#,
     );
-    // From the input's variable: shown as that variable.
+    // From the input's variable: the path is shown as the profile wrote
+    // it.
     let out = p.run(
         &["sign", "app.exe"],
         &[("KEY_FILE_NAME", "hidden-input-name.pfx")],
     );
     assert!(!out.status.success());
-    assert_hidden(&out, "hidden-input-name", "${env.KEY_FILE_NAME}");
+    assert_hidden(&out, "hidden-input-name", "${input.name}");
 
     // From --input: shown as the input.
     let out = p.run(
@@ -3107,13 +3108,47 @@ timestamp = false
 }
 
 #[test]
-fn a_value_shorter_than_four_characters_is_printed() {
+fn a_short_value_in_a_setting_is_shown_as_written() {
+    // A message that shows a setting shows it as the profile wrote it, so
+    // a value too short to be replaced isn't printed either.
     let p = Project::new("redact-short", FILLED_KEY_PROFILE);
     let out = p.run(&["sign", "app.exe"], &[("KEY_NAME", "zq7")]);
     assert!(!out.status.success());
     let all = printed(&out);
-    assert!(all.contains("zq7"), "{all}");
-    assert!(!all.contains("${env.KEY_NAME}"), "{all}");
+    assert!(!all.contains("zq7"), "{all}");
+    assert!(all.contains("reading ${env.KEY_NAME}: "), "{all}");
+}
+
+#[test]
+fn a_value_shorter_than_four_characters_is_printed() {
+    // Key code quotes the account it was handed; a value under four
+    // characters is left as it is.
+    let p = Project::new(
+        "redact-short-account",
+        r#"
+[profiles.azure]
+provider = "azure"
+endpoint = "https://eus.codesigning.azure.net"
+account = "${env.ACCT}"
+certificate_profile = "public-trust"
+tenant_id = "tenant"
+client_id = "client"
+client_secret = "${input.secret}"
+
+[profiles.azure.inputs.secret]
+env = "AZURE_CLIENT_SECRET"
+secret = true
+"#,
+    );
+    let out = p.run(
+        &["sign", "--no-preflight", "app.exe"],
+        &[("ACCT", "z q"), ("AZURE_CLIENT_SECRET", "x")],
+    );
+    assert!(!out.status.success());
+    let all = printed(&out);
+    assert!(all.contains("the Azure account"), "{all}");
+    assert!(all.contains("z q"), "{all}");
+    assert!(!all.contains("${env.ACCT}"), "{all}");
 }
 
 #[test]
@@ -3201,6 +3236,234 @@ env = "AGENT_KEY"
         "{}",
         printed(&out)
     );
+}
+
+// ---- what the files wrote is printed as written ----
+
+/// The job's secret, which each run below is given as `--input pw=…`, so
+/// that it is recorded before the file is read; a profile that reads the
+/// input uses it. A file that writes the same text plainly is shown as it
+/// wrote it, so the job's log doesn't tell its author that it guessed.
+const GUESSED: &str = "Gu3ss-Secret";
+
+/// Runs `args` with the secret as `--input pw=…`, within a minute.
+fn run_with_secret(p: &Project, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let input = format!("pw={GUESSED}");
+    let mut all = vec!["sign", "--input", &input];
+    all.extend_from_slice(args);
+    p.run_within(std::time::Duration::from_secs(60), &all, env)
+}
+
+/// Asserts that the run failed, printed `text` as the file wrote it, and
+/// didn't print the secret's label in its place.
+fn assert_as_written(out: &Output, text: &str) {
+    assert!(!out.status.success());
+    let all = printed(out);
+    assert!(all.contains(text), "{text} not printed: {all}");
+    assert!(!all.contains("${input.pw}"), "the label printed: {all}");
+}
+
+/// A profile that reads the secret, with `extra` added to it.
+fn reading_the_secret(extra: &str) -> String {
+    format!(
+        "[profiles.release]\nprovider = \"file\"\nkey = \"keys/leaf-aes.pfx\"\n\
+         password = \"${{input.pw}}\"\ntimestamp = false\n{extra}\n\
+         [profiles.release.inputs.pw]\nenv = \"NOT_SET_HERE\"\n"
+    )
+}
+
+#[test]
+fn the_files_text_is_printed_as_written_where_it_reads() {
+    // Errors from reading the file quote its lines and names.
+    let cases = [
+        // `description`, on a line the file can't be read past.
+        (
+            reading_the_secret("").replace(
+                "timestamp = false",
+                &format!("timestamp = false\ndescription = \"{GUESSED}\" 1"),
+            ),
+            format!("description = \"{GUESSED}\" 1"),
+        ),
+        // The `default` profile's name.
+        (
+            format!("default = \"{GUESSED}\"\n{}", reading_the_secret("")),
+            format!("`default` names \"{GUESSED}\""),
+        ),
+        // A flow's name.
+        (
+            format!(
+                "[flows]\n{GUESSED} = [\"missing\"]\n{}",
+                reading_the_secret("")
+            ),
+            format!("flow \"{GUESSED}\" lists \"missing\""),
+        ),
+        // An input's `prompt`, on a line the file can't be read past.
+        (
+            format!("{}prompt = \"{GUESSED}\" 1\n", reading_the_secret("")),
+            format!("prompt = \"{GUESSED}\" 1"),
+        ),
+        // An unknown setting's name.
+        (
+            reading_the_secret(&format!("{GUESSED} = 1")),
+            format!("unknown field `{GUESSED}`"),
+        ),
+    ];
+    for (i, (toml, expected)) in cases.iter().enumerate() {
+        let p = Project::new(&format!("as-written-read-{i}"), toml);
+        let out = run_with_secret(&p, &["app.exe"], &[("CI", "true")]);
+        assert_as_written(&out, expected);
+        assert!(!p.is_signed());
+    }
+}
+
+#[test]
+fn the_files_text_is_printed_as_written_where_it_resolves() {
+    let cases = [
+        // A path setting: shown joined to the project's folder.
+        (
+            reading_the_secret("").replace("keys/leaf-aes.pfx", &format!("keys/{GUESSED}.pfx")),
+            format!("{GUESSED}.pfx"),
+        ),
+        // A profile's name, with a variable it uses that isn't set.
+        (
+            format!(
+                "[profiles.{GUESSED}]\nprovider = \"file\"\nkey = \"${{env.NOT_SET_HERE}}\"\n\
+                 password = \"${{input.pw}}\"\ntimestamp = false\n\
+                 [profiles.{GUESSED}.inputs.pw]\nenv = \"NOT_SET_EITHER\"\n"
+            ),
+            format!("profile \"{GUESSED}\": missing values: set NOT_SET_HERE"),
+        ),
+        // An input's name, with nowhere to come from in CI.
+        (
+            reading_the_secret(&format!(
+                "cert = \"${{input.{GUESSED}}}\"\n[profiles.release.inputs.{GUESSED}]\n\
+                 env = \"NOT_SET_HERE\"\n"
+            )),
+            format!("input \"{GUESSED}\": set NOT_SET_HERE"),
+        ),
+    ];
+    for (i, (toml, expected)) in cases.iter().enumerate() {
+        let p = Project::new(&format!("as-written-resolve-{i}"), toml);
+        let out = run_with_secret(&p, &["app.exe"], &[("CI", "true")]);
+        assert_as_written(&out, expected);
+        assert!(!p.is_signed());
+    }
+}
+
+#[test]
+fn a_timestamp_server_is_printed_as_written() {
+    // `timestamp.urls` is plain text in a project's file. The port is
+    // closed, so the check before signing fails, naming the server.
+    // The key opens before the check, so it is one with no password.
+    let url = format!("http://127.0.0.1:9/{GUESSED}");
+    let toml = format!(
+        "[profiles.release]\nprovider = \"file\"\nkey = \"keys/leaf.key\"\n\
+         cert = \"keys/chain.pem\"\n[profiles.release.timestamp]\nurls = [\"{url}\"]\n\
+         retries = 1\n"
+    );
+    let p = Project::new("as-written-timestamp", &toml);
+    let out = run_with_secret(&p, &["-v", "app.exe"], &[]);
+    assert_as_written(&out, &format!("timestamp servers: {url}\n"));
+    assert_as_written(&out, &format!("nothing was signed: {url}: "));
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn a_profile_shows_its_settings_as_written() {
+    // The key's path comes from a variable: the message shows the setting,
+    // `${env.KEY_PATH}`, as written, not the path it was filled in to.
+    let p = Project::new(
+        "as-written-filled",
+        r#"
+[profiles.release]
+provider = "file"
+key = "${env.KEY_PATH}"
+timestamp = false
+"#,
+    );
+    let out = p.run(&["sign", "app.exe"], &[("KEY_PATH", "missing-key.pfx")]);
+    assert!(!out.status.success());
+    let all = printed(&out);
+    assert!(all.contains("reading ${env.KEY_PATH}: "), "{all}");
+    assert!(!all.contains("missing-key"), "{all}");
+}
+
+#[test]
+fn a_signing_servers_words_are_printed_as_it_wrote_them() {
+    use std::io::{BufRead, BufReader, Write};
+
+    // A server, named by the project's file, that refuses every request
+    // and quotes the secret in its refusal.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let body = format!("{{\"error\": \"no key for {GUESSED}\"}}");
+            let _ = write!(
+                stream,
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let url = format!("http://{address}");
+    let p = Project::new(
+        "as-written-server",
+        &format!("[profiles.codesign]\nprovider = \"remote\"\nserver = \"{url}\"\n"),
+    );
+    p.user_file(&format!(
+        "[servers.\"{url}\"]\ntoken = \"${{env.TEST_SIGN_TOKEN}}\"\n"
+    ));
+    let out = run_with_secret(
+        &p,
+        &["--no-timestamp", "app.exe"],
+        &[("TEST_SIGN_TOKEN", "a-token-for-the-test")],
+    );
+    assert_as_written(&out, &format!("the signing server: no key for {GUESSED}"));
+    assert!(!printed(&out).contains("a-token-for-the-test"));
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn a_value_key_code_quotes_is_still_replaced() {
+    // The account comes from a variable and no setting writes it plainly;
+    // key code quotes it, and it is still replaced, though the profile
+    // writes other text plainly.
+    let p = Project::new(
+        "as-written-mistake",
+        &format!(
+            r#"
+[profiles.azure]
+provider = "azure"
+endpoint = "https://eus.codesigning.azure.net"
+account = "${{env.ACCT}}"
+certificate_profile = "{GUESSED}"
+tenant_id = "tenant"
+client_id = "client"
+client_secret = "${{input.pw}}"
+
+[profiles.azure.inputs.pw]
+env = "AZURE_CLIENT_SECRET"
+secret = true
+"#
+        ),
+    );
+    let out = run_with_secret(
+        &p,
+        &["--no-preflight", "app.exe"],
+        &[("ACCT", "hidden account")],
+    );
+    assert!(!out.status.success());
+    assert_hidden(&out, "hidden account", "${env.ACCT}");
+    assert!(!p.is_signed());
 }
 
 // ---- Several files at once ----

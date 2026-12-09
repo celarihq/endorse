@@ -1953,7 +1953,8 @@ fn the_module_must_be_a_full_path() {
     let err = resolve_plain(&cfg, "p", &[("LIB", "x.so")])
         .unwrap_err()
         .to_string();
-    assert!(err.contains("`module` is \"x.so\""), "{err}");
+    // Shown as written, not as filled in.
+    assert!(err.contains("`module` is \"${env.LIB}\""), "{err}");
 
     // A full one is used as it is, with the user's `env`.
     let full = if cfg!(windows) {
@@ -3572,4 +3573,91 @@ fn durations_read_as_the_agent_reads_them() {
     for bad in ["", "5d", "m", "-1m", "1.5s", "s5", "99999999999999999999h"] {
         assert!(parse_duration(bad).is_err(), "{bad:?}");
     }
+}
+
+/// The pieces of `message` that were marked as written.
+fn marked_pieces(message: &str) -> Vec<String> {
+    endorse_core::mark::parts(message)
+        .filter_map(|p| match p {
+            endorse_core::mark::Part::Written(t) => Some(t.to_string()),
+            endorse_core::mark::Part::Other(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_error_reading_the_file_is_marked_whole_but_for_its_path() {
+    let err = config("default = \"guess\"\n[profiles.p]\nprovider = \"file\"\nkey = \"k\"\n")
+        .unwrap_err();
+    let shown = err.to_string();
+    assert_eq!(
+        shown,
+        "/project/endorse.toml: `default` names \"guess\", which isn't a profile or a flow"
+    );
+    // The path, which the run was given, is outside the marks.
+    assert!(err.marked().starts_with("/project/endorse.toml"));
+    assert_eq!(
+        marked_pieces(err.marked()),
+        [": `default` names \"guess\", which isn't a profile or a flow"]
+    );
+    // So are the user file's path, and a typo's line.
+    let err = with_user(SAMPLE, "[profiles.release]\nprovider = \"guess\"\n").unwrap_err();
+    assert!(err.marked().starts_with("/project/endorse.toml"), "{err}");
+    assert!(
+        err.marked()
+            .contains("/home/me/.config/endorse/config.toml")
+    );
+    assert!(
+        !marked_pieces(err.marked())
+            .concat()
+            .contains("/home/me/.config/endorse/config.toml"),
+        "{err}"
+    );
+    let err = UserConfig::parse("guess = 1\n", Path::new("/home/me/u.toml")).unwrap_err();
+    assert!(err.marked().starts_with("/home/me/u.toml"));
+    assert!(marked_pieces(err.marked()).concat().contains("guess"));
+}
+
+#[test]
+fn an_error_resolving_marks_the_files_text_only() {
+    let cfg = config(&format!(
+        "[profiles.guess]\nprovider = \"file\"\nkey = \"${{env.KEY_VAR}}\"\n{}",
+        "password = \"${input.pw}\"\n[profiles.guess.inputs.pw]\nenv = \"PW_VAR\"\n"
+    ))
+    .unwrap();
+    let err = resolve_plain(&cfg, "guess", &[]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "/project/endorse.toml: profile \"guess\": missing values: set KEY_VAR; input \"pw\": \
+         set PW_VAR"
+    );
+    let pieces = marked_pieces(err.marked());
+    for piece in ["guess", "KEY_VAR", "pw", "PW_VAR"] {
+        assert!(pieces.iter().any(|p| p == piece), "{piece}: {pieces:?}");
+    }
+    assert!(!pieces.iter().any(|p| p.contains("missing values")));
+}
+
+#[test]
+fn a_resolved_profile_keeps_its_settings_as_written() {
+    let cfg = config(
+        "[profiles.p]\nprovider = \"file\"\nkey = \"${env.KEY_VAR}\"\ncert = \"chain.pem\"\n\
+         description = \"My App\"\n[profiles.p.timestamp]\nurls = [\"http://ts.example\"]\n",
+    )
+    .unwrap();
+    let r = resolve_plain(&cfg, "p", &[("KEY_VAR", "k.pfx")]).unwrap();
+    let w = &r.written;
+    let joined = Path::new("/project")
+        .join("chain.pem")
+        .display()
+        .to_string();
+    for plain in ["p", "chain.pem", &joined, "My App", "http://ts.example"] {
+        assert!(w.plain.iter().any(|p| p == plain), "{plain}: {w:?}");
+    }
+    // The key's path is shown as the placeholder it was written as.
+    let used = Path::new("/project").join("k.pfx").display().to_string();
+    let (_, shown) = w.filled.iter().find(|(u, _)| *u == used).unwrap();
+    assert_eq!(marked_pieces(shown), ["${env.KEY_VAR}"]);
+    // Nothing filled in is among the plain text.
+    assert!(!w.plain.iter().any(|p| p.contains("k.pfx")), "{w:?}");
 }
