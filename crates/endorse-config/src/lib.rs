@@ -32,7 +32,10 @@
 //! timestamp request. It may not give an input a `command`, set `module`
 //! or `env`, set a Certum `endpoint` or an Azure `endpoint` that isn't
 //! Microsoft's service, or use placeholders in `description`, `url`,
-//! `trusted_comment` or `timestamp.urls`, or have a `[servers]` table.
+//! `trusted_comment` or `timestamp.urls`, or have a `[servers]` table. A
+//! file it names (`key`, `cert`, `public_key`) must be a relative path with
+//! no placeholders, or one placeholder and nothing else, since Windows
+//! opens a network path by logging in to its host.
 //! Those belong in the user's own file ([`UserConfig`]). Every such rule is
 //! in one function, `check_project_file`, apart from the Azure endpoint,
 //! which is checked again once its placeholders are filled.
@@ -303,9 +306,10 @@ fn server_url(written: &str) -> Result<String, String> {
 /// reading a project's file must be safe in a job that holds signing
 /// credentials even when the repository's content isn't trusted (a pull
 /// request, say). So the file mustn't be able to make endorse run a program
-/// or load code, send a credential to a server of its choosing, or write an
-/// environment variable into a signature or a timestamp request. Everything
-/// refused here may be set in the user's own file, which `user` names.
+/// or load code, send a credential to a server of its choosing (a network
+/// path included), or write an environment variable into a signature or a
+/// timestamp request. Everything refused here may be set in the user's own
+/// file, which `user` names.
 ///
 /// An Azure `endpoint` with placeholders can't be checked until they're
 /// filled; [`Profile::resolve`] checks it then.
@@ -376,6 +380,36 @@ fn check_project_file(table: &toml::Table, path: &Path, user: &str) -> Result<()
             }
         }
 
+        // No file opened on another machine. Windows reaches a network
+        // path (`\\host\share\…`) by logging in to the host, and a
+        // placeholder inside the path would carry its value there.
+        // `key` names a file only for a key file: as a table it picks a
+        // token's key, and as text for another provider it is a token's
+        // label or a key's name on a server. A profile that leaves its
+        // provider to your own file is taken to mean a key file.
+        let key_is_a_file = matches!(
+            profile.get("provider").and_then(toml::Value::as_str),
+            None | Some("file")
+        );
+        for setting in ["key", "cert", "public_key"] {
+            if setting == "key" && !key_is_a_file {
+                continue;
+            }
+            if let Some(what) = profile
+                .get(setting)
+                .and_then(toml::Value::as_str)
+                .and_then(project_path_refused)
+            {
+                return refuse(format!(
+                    "`{setting}` {what}; in a project's file a path must be relative and plain \
+                     text, such as keys/signer.pfx, or one placeholder and nothing else, such as \
+                     ${{env.SIGNING_KEY}}, because endorse opens the file and a repository could \
+                     use the path to reach another machine or copy a value out. Set any other \
+                     path in your own file ({user})"
+                ));
+            }
+        }
+
         // No environment copied into what leaves the machine.
         for (setting, flag) in [
             ("description", "--description"),
@@ -409,6 +443,28 @@ fn check_project_file(table: &toml::Table, path: &Path, user: &str) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Why a project's file may not name the file at `value`, or `None` when it
+/// may: a relative path with no placeholders, or one placeholder and
+/// nothing else, whose value is the person's and is used as given. The
+/// text alone decides, the same on every system, so a file Windows would
+/// read from another machine is refused everywhere. `..` stays allowed: it
+/// can't leave this machine. A value that doesn't parse is left for
+/// [`Profile::check`] to report.
+fn project_path_refused(value: &str) -> Option<&'static str> {
+    match template::parse(value).ok()?.as_slice() {
+        [] | [Part::Input(_) | Part::Env(_)] => None,
+        [Part::Text(text)] => {
+            let b = text.as_bytes();
+            // `/x`, `\x`, and so `//host`, `\\host`, `\\?\` and `\\.\`;
+            // `C:\x`, `C:/x` and the drive-relative `C:x`.
+            let rooted = text.starts_with(['/', '\\'])
+                || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+            rooted.then_some("starts with a root, a drive or another machine")
+        }
+        _ => Some("has a placeholder and something else"),
+    }
 }
 
 /// The first `${env.NAME}` or `${input.name}` in `value`, as written. A
@@ -1423,6 +1479,11 @@ pub trait Prompter {
 
 /// Where input values come from in this run.
 pub struct Environment<'a> {
+    /// Told each value an input's `command` gives, with its label
+    /// (`${input.name}`), before anything could print it. The program sees
+    /// an input's other sources itself (its flags, its prompt, `var`), but
+    /// a command runs in here.
+    pub note: &'a dyn Fn(&str, &str),
     /// Reads an environment variable.
     pub var: &'a dyn Fn(&str) -> Option<String>,
     /// Whether prompting is allowed: a terminal, and not CI.
@@ -2460,6 +2521,7 @@ impl<'p, 'e> Values<'p, 'e> {
             v
         } else if let Some(argv) = &spec.command {
             let v = run_command(argv).map_err(|e| format!("input \"{name}\": {e}"))?;
+            (self.env.note)(&format!("${{input.{name}}}"), &v);
             self.inputs.borrow_mut().insert(name.to_string(), v);
             return Ok(());
         } else {

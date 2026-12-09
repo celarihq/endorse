@@ -918,6 +918,7 @@ fn plan_profiles(
     let overrides: BTreeMap<String, String> = args.input.iter().cloned().collect();
     let prompter = prompt::Terminal;
     let env = Environment {
+        note: &redact::note,
         var: &redact::var,
         interactive: prompt::interactive(),
         prompter: Some(&prompter),
@@ -1826,6 +1827,7 @@ fn agent_start(cli: &Cli, args: &AgentStartArgs) -> Result<(), String> {
     let overrides: BTreeMap<String, String> = args.input.iter().cloned().collect();
     let prompter = prompt::Terminal;
     let env = Environment {
+        note: &redact::note,
         var: &redact::var,
         interactive: prompt::interactive(),
         prompter: Some(&prompter),
@@ -1920,6 +1922,7 @@ fn agent_serve(cli: &Cli, args: &AgentServeArgs) -> Result<(), String> {
             .map(|(n, v)| (n.clone(), v.to_string()))
             .collect();
         let env = Environment {
+            note: &redact::note,
             var: &redact::var,
             interactive: false,
             prompter: None,
@@ -1980,6 +1983,7 @@ fn logout(cli: &Cli) -> Result<(), String> {
     let overrides = BTreeMap::new();
     let prompter = prompt::Terminal;
     let env = Environment {
+        note: &redact::note,
         var: &redact::var,
         interactive: prompt::interactive(),
         prompter: Some(&prompter),
@@ -2041,6 +2045,7 @@ fn server_log(cli: &Cli, command: &str, input: &[(String, String)]) -> Result<Se
     let overrides: BTreeMap<String, String> = input.iter().cloned().collect();
     let prompter = prompt::Terminal;
     let env = Environment {
+        note: &redact::note,
         var: &redact::var,
         interactive: prompt::interactive(),
         prompter: Some(&prompter),
@@ -2304,6 +2309,7 @@ fn timestamp(cli: &Cli, args: &TimestampCommandArgs) -> Result<(), String> {
             let overrides = BTreeMap::new();
             let prompter = prompt::Terminal;
             let env = Environment {
+                note: &redact::note,
                 var: &redact::var,
                 interactive: prompt::interactive(),
                 prompter: Some(&prompter),

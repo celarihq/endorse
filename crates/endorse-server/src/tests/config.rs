@@ -426,6 +426,7 @@ fn a_cloud_key_may_be_paced_but_not_its_timestamps() {
     let settings = parse(&paced).unwrap();
     let overrides = std::collections::BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &|_| None,
         interactive: false,
         prompter: None,

@@ -451,6 +451,7 @@ fn open_key(
         .map_err(|e| e.to_string())?;
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &redact::note,
         var: &redact::var,
         interactive: false,
         prompter: None,

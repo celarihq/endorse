@@ -178,6 +178,7 @@ fn each_provider_has_its_own_number_of_workers() {
         Settings::parse(&text, std::path::Path::new("/srv/endorse-server.toml")).unwrap();
     let overrides = std::collections::BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &|_| None,
         interactive: false,
         prompter: None,

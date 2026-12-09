@@ -534,6 +534,7 @@ mod tests {
         let config = Config::parse(toml, Path::new("/project/endorse.toml")).unwrap();
         let overrides = std::collections::BTreeMap::new();
         let env = Environment {
+            note: &|_, _| {},
             var: &|_| None,
             interactive: false,
             prompter: None,
@@ -559,6 +560,7 @@ mod tests {
         let config = Config::parse(toml, Path::new("/project/endorse.toml")).unwrap();
         let overrides = std::collections::BTreeMap::new();
         let env = Environment {
+            note: &|_, _| {},
             var: &|_| None,
             interactive: false,
             prompter: None,

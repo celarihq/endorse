@@ -58,6 +58,35 @@ impl Project {
 
     /// Runs endorse from `build/out`, so the config is found two levels up.
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command(args, env).output().unwrap()
+    }
+
+    /// As [`run`](Self::run), killed if it takes longer than `limit`.
+    fn run_within(
+        &self,
+        limit: std::time::Duration,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Output {
+        let mut child = self
+            .command(args, env)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > limit {
+                let _ = child.kill();
+                panic!("endorse still running after {limit:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_endorse"));
         cmd.current_dir(self.0.join("build").join("out")).args(args);
         for var in [
@@ -82,7 +111,7 @@ impl Project {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        cmd.output().unwrap()
+        cmd
     }
 
     fn is_signed(&self) -> bool {
@@ -3001,7 +3030,7 @@ fn assert_hidden(out: &Output, value: &str, label: &str) {
 const FILLED_KEY_PROFILE: &str = r#"
 [profiles.release]
 provider = "file"
-key = "keys/${env.KEY_NAME}"
+key = "${env.KEY_NAME}"
 timestamp = false
 "#;
 
@@ -3021,7 +3050,7 @@ fn a_key_path_from_an_input_is_not_printed() {
         r#"
 [profiles.release]
 provider = "file"
-key = "keys/${input.name}"
+key = "${input.name}"
 timestamp = false
 
 [profiles.release.inputs.name]
@@ -3043,6 +3072,37 @@ env = "KEY_FILE_NAME"
     );
     assert!(!out.status.success());
     assert_hidden(&out, "hidden-flag-name", "${input.name}");
+    assert!(!p.is_signed());
+}
+
+#[test]
+fn a_key_path_from_a_command_is_not_printed() {
+    // The missing key file's path is in the error, and the command's
+    // output is that path.
+    let p = Project::new(
+        "redact-command",
+        r#"
+[profiles.release]
+provider = "file"
+key = "${input.name}"
+timestamp = false
+"#,
+    );
+    let echo = if cfg!(windows) {
+        r#"["cmd", "/C", "echo hidden-command-name.pfx"]"#
+    } else {
+        r#"["sh", "-c", "echo hidden-command-name.pfx"]"#
+    };
+    p.user_file(&format!(
+        "[profiles.release.inputs.name]\ncommand = {echo}\n"
+    ));
+    let out = p.run_within(
+        std::time::Duration::from_secs(60),
+        &["sign", "app.exe"],
+        &[("CI", "true")],
+    );
+    assert!(!out.status.success());
+    assert_hidden(&out, "hidden-command-name", "${input.name}");
     assert!(!p.is_signed());
 }
 
@@ -3121,7 +3181,7 @@ fn the_agent_does_not_print_a_filled_value() {
         r#"
 [profiles.release]
 provider = "file"
-key = "keys/${input.name}"
+key = "${input.name}"
 session = "agent"
 timestamp = false
 

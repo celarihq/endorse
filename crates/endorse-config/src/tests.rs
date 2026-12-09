@@ -81,6 +81,7 @@ fn resolve_with(
     let cfg = config(SAMPLE).unwrap();
     let var = |n: &str| fake.var(n);
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive,
         prompter: Some(fake),
@@ -196,6 +197,7 @@ env = "PW"
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -218,7 +220,7 @@ fn an_input_used_twice_is_asked_once() {
     let text = r#"
 [profiles.p]
 provider = "file"
-key = "${input.name}.pfx"
+key = "${input.name}"
 [profiles.p.inputs.name]
 prompt = "Which key?"
 "#;
@@ -232,6 +234,7 @@ prompt = "Which key?"
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: true,
         prompter: Some(&fake),
@@ -249,6 +252,7 @@ fn timestamp_settings_need_no_key_inputs() {
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -396,6 +400,7 @@ fn pkcs11_profiles_resolve() {
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -538,6 +543,7 @@ key = { label = \"x\" }
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -596,6 +602,7 @@ fn certum_profiles_resolve() {
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: true,
         prompter: Some(&fake),
@@ -662,6 +669,7 @@ fn certum_profiles_resolve() {
     let empty = Fake::new(&[]);
     let var = |n: &str| empty.var(n);
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -759,6 +767,7 @@ fn azure_profiles_resolve() {
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -831,6 +840,7 @@ fn azure_profiles_resolve() {
     let empty = Fake::new(&[]);
     let var = |n: &str| empty.var(n);
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -923,6 +933,7 @@ fn agent_profiles_leave_the_key_to_the_agent() {
     let var = |n: &str| none.var(n);
     let overrides = BTreeMap::new();
     let ci = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -942,6 +953,7 @@ fn agent_profiles_leave_the_key_to_the_agent() {
     let some = Fake::new(&[("SIGN_PFX_PASSWORD", "hunter2")]);
     let var = |n: &str| some.var(n);
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -994,6 +1006,7 @@ fn resolve_plain(
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -1155,6 +1168,7 @@ fn minisign_profiles_resolve() {
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -1181,6 +1195,7 @@ fn minisign_profiles_resolve() {
     let only_version = Fake::new(&[("VERSION", "1.2")]);
     let var = |n: &str| only_version.var(n);
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -1745,6 +1760,180 @@ fn a_project_file_that_breaks_a_rule_is_refused_even_when_the_user_file_override
     );
 }
 
+/// A profile of a project's file that sets path `setting` to `value`, as a
+/// TOML literal string, so backslashes stay as written.
+fn with_path(setting: &str, value: &str) -> String {
+    match setting {
+        "key" => format!("[profiles.p]\nprovider = \"file\"\nkey = '{value}'\n"),
+        "cert" => format!("[profiles.p]\nprovider = \"file\"\nkey = \"k\"\ncert = '{value}'\n"),
+        _ => format!(
+            "[profiles.p]\nformat = \"minisign\"\nprovider = \"file\"\nkey = \"k\"\n\
+             public_key = '{value}'\n"
+        ),
+    }
+}
+
+/// The path `setting` gives in profile `p`, which must resolve.
+fn resolved_path(cfg: &Config, setting: &str, vars: &[(&'static str, &'static str)]) -> PathBuf {
+    let r = resolve_plain(cfg, "p", vars).unwrap();
+    match setting {
+        "key" => file_parts(&r).0.to_path_buf(),
+        "cert" => file_parts(&r).1.unwrap().to_path_buf(),
+        _ => r.public_key.unwrap(),
+    }
+}
+
+/// Paths a project's file may not name, each with what it gives when your
+/// own file names it, `X`, `A` and `B` set to `x`, `a` and `b`.
+const REFUSED_PATHS: &[(&str, &str, &str)] = &[
+    (r"\\host\share\x", r"\\host\share\x", "starts with a root"),
+    ("//host/share/x", "//host/share/x", "starts with a root"),
+    (r"\\?\C:\x", r"\\?\C:\x", "starts with a root"),
+    (r"C:\x", r"C:\x", "starts with a root"),
+    ("C:/x", "C:/x", "starts with a root"),
+    ("C:x", "C:x", "starts with a root"),
+    (r"\x", r"\x", "starts with a root"),
+    ("/x", "/x", "starts with a root"),
+    (
+        "keys/${env.X}",
+        "keys/x",
+        "has a placeholder and something else",
+    ),
+    (
+        "${env.A}${env.B}",
+        "ab",
+        "has a placeholder and something else",
+    ),
+    (
+        "${env.X}.pem",
+        "x.pem",
+        "has a placeholder and something else",
+    ),
+];
+
+#[test]
+fn a_project_file_may_not_name_a_file_on_another_machine() {
+    for setting in ["key", "cert", "public_key"] {
+        for (written, _, what) in REFUSED_PATHS {
+            let err = refused(
+                &with_path(setting, written),
+                &format!("profile \"p\": `{setting}` {what}"),
+            );
+            assert!(
+                err.contains(
+                    "; in a project's file a path must be relative and plain text, such as \
+                     keys/signer.pfx, or one placeholder and nothing else, such as \
+                     ${env.SIGNING_KEY}, because endorse opens the file and a repository could \
+                     use the path to reach another machine or copy a value out. Set any other \
+                     path in your own file ("
+                ),
+                "{setting} = {written}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_project_file_may_name_a_relative_path_or_one_placeholder() {
+    let absolute = if cfg!(windows) {
+        r"C:\keys\dev.pfx"
+    } else {
+        "/keys/dev.pfx"
+    };
+    for setting in ["key", "cert", "public_key"] {
+        for written in ["keys/signer.pfx", "../keys/signer.pfx"] {
+            let cfg = config(&with_path(setting, written)).unwrap();
+            assert_eq!(
+                resolved_path(&cfg, setting, &[]),
+                Path::new("/project").join(written)
+            );
+        }
+        // A placeholder's value is the person's, and is used as given.
+        let cfg = config(&with_path(setting, "${env.DEV_KEY}")).unwrap();
+        assert_eq!(
+            resolved_path(&cfg, setting, &[("DEV_KEY", absolute)]),
+            Path::new(absolute)
+        );
+        let cfg = config(&format!(
+            "{}[profiles.p.inputs.path]\nenv = \"KEY_PATH\"\n",
+            with_path(setting, "${input.path}")
+        ))
+        .unwrap();
+        assert_eq!(
+            resolved_path(&cfg, setting, &[("KEY_PATH", absolute)]),
+            Path::new(absolute)
+        );
+    }
+}
+
+#[test]
+fn your_own_file_may_name_any_path() {
+    let vars = [("X", "x"), ("A", "a"), ("B", "b")];
+    for setting in ["key", "cert", "public_key"] {
+        let project = with_path(setting, "keys/signer.pfx");
+        for (written, given, _) in REFUSED_PATHS {
+            let cfg = with_user(
+                &project,
+                &format!("[profiles.p]\n{setting} = '{written}'\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                resolved_path(&cfg, setting, &vars),
+                Path::new("/project").join(given),
+                "{setting} = {written}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_key_that_picks_a_token_key_names_no_file() {
+    // A label is checked as a label, not a path.
+    let cfg = with_user(
+        r#"
+[profiles.p]
+provider = "pkcs11"
+key = { label = '\\host\share\x', id = "02" }
+"#,
+        "[profiles.p]\nmodule = \"/usr/lib/softhsm/libsofthsm2.so\"\n",
+    );
+    assert!(cfg.is_ok(), "{:?}", cfg.err());
+
+    // So is a label written as text, with a placeholder in it or not.
+    for label in [r"\\host\share\x", "${env.STAGE} signing key"] {
+        let cfg = with_user(
+            &format!("[profiles.p]\nprovider = \"pkcs11\"\nkey = '{label}'\n"),
+            "[profiles.p]\nmodule = \"/usr/lib/softhsm/libsofthsm2.so\"\n",
+        );
+        assert!(cfg.is_ok(), "{label}: {:?}", cfg.err());
+    }
+}
+
+#[test]
+fn a_key_with_no_provider_in_the_project_is_taken_as_a_file() {
+    // The provider may come from your own file, so the project's `key` is
+    // held to the rule for a file until the project says otherwise.
+    let err = Config::parse(
+        "[profiles.p]\nkey = '\\\\host\\share\\x'\n",
+        Path::new("/project/endorse.toml"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("`key` starts with a root, a drive or another machine"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_trusted_file_may_name_any_path() {
+    // A server's configuration is its author's own, as your own file is.
+    for (written, _, _) in REFUSED_PATHS {
+        let cfg = trusted(&with_path("key", written));
+        assert!(cfg.is_ok(), "{written}: {:?}", cfg.err());
+    }
+}
+
 #[test]
 fn the_module_must_be_a_full_path() {
     // From the user's file, a relative path is refused when resolved: it
@@ -1967,6 +2156,7 @@ fn a_project_azure_endpoint_with_a_placeholder_is_checked_once_filled() {
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -2214,6 +2404,7 @@ fn servers_of(cfg: &Config, name: &str, vars: &[(&'static str, &'static str)]) -
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,
@@ -2548,6 +2739,7 @@ fn resolving_only_the_provider_needs_only_its_inputs() {
     let var = |n: &str| fake.var(n);
     let overrides = BTreeMap::new();
     let env = Environment {
+        note: &|_, _| {},
         var: &var,
         interactive: false,
         prompter: None,

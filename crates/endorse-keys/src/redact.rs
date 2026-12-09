@@ -2,20 +2,21 @@
 //!
 //! A project's `endorse.toml` is controlled by whoever can change the
 //! repository, so it could put a secret into a setting (`key =
-//! "keys/${env.SOME_SECRET}"`) and have an error message print it to a CI
+//! "${env.SOME_SECRET}"`) and have an error message print it to a CI
 //! log; a server's profiles can name variables too, and its messages reach
 //! callers, its log and whoever reads its output. Instead of checking every
 //! message, the values themselves are recorded as they are filled in: each
 //! variable read for a profile ([`var`]), each `--input` and each input an
-//! agent is handed ([`note`]), and each secret answer typed at a prompt.
-//! Everything a program shows goes through [`text`], which puts where a
-//! value came from (`${env.NAME}`, `${input.name}`, `[hidden]`) in its
-//! place. The record is the whole process's.
+//! agent is handed ([`note`]), each secret answer typed at a prompt, and
+//! the output of each input's `command`, which a program is handed
+//! through [`endorse_config::Environment::note`]. Everything a
+//! program shows goes through [`text`], which puts where a value came from
+//! (`${env.NAME}`, `${input.name}`, `[hidden]`) in its place. The record is
+//! the whole process's.
 //!
-//! Not covered: the output of an input's `command` (from the user's own
-//! file), which is never seen; values shorter than four characters, which
-//! are shown as they are, since replacing "1" or "eus" everywhere would
-//! mangle messages; and panic messages.
+//! Not covered: values shorter than four characters, which are shown as
+//! they are, since replacing "1" or "eus" everywhere would mangle messages;
+//! and panic messages.
 
 use std::sync::{Mutex, MutexGuard};
 
