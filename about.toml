@@ -1,0 +1,25 @@
+# What cargo-about reads to write THIRD-PARTY-NOTICES.txt, the licences of
+# the crates built into a program endorse ships (see the Dockerfile).
+
+# The licences a crate endorse depends on may have, in the order they're
+# chosen when a crate offers several. All allow use in a program under the
+# AGPL. A crate with none of these fails the build until it's looked at.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+
+# What is shipped today: the server's image.
+targets = ["x86_64-unknown-linux-gnu"]
+
+# Only what ends up in the program: not the crates that build it or test it.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# endorse's own crates are under the AGPL, whose text goes beside the
+# notices; they aren't third parties.
+private = { ignore = true }

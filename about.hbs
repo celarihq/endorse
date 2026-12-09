@@ -1,0 +1,17 @@
+Third-party software in endorse
+
+endorse is built with the crates listed below. Each is used under the
+licence shown above its name, and that licence's text follows the list of
+crates it covers. endorse's own licence is in the file LICENSE.
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

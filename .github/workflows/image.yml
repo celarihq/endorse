@@ -1,0 +1,76 @@
+name: image
+
+# A tag such as v0.1.0 builds the server's image and publishes it. A manual
+# run builds and tries it without publishing, to test a change to the
+# Dockerfile.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/endorse-server"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-${GITHUB_SHA::7}"
+          fi
+          docker build --pull \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$version" \
+            --tag "$image:$version" .
+          echo "image=$image" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_ENV"
+
+      - name: Try the image
+        run: |
+          said=$(docker run --rm "$image:$version" --version)
+          echo "$said"
+          # A tag's image is the version the tag names.
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$said" != "endorse-server $version" ]; then
+            echo "::error::the tag says $version, but the server says: $said"
+            exit 1
+          fi
+          # It doesn't run as root.
+          user=$(docker inspect --format '{{.Config.User}}' "$image:$version")
+          echo "runs as: $user"
+          case "$user" in ""|root|0|0:*) echo "::error::the image runs as root"; exit 1 ;; esac
+          # It carries its licence and the notices of what it's built with.
+          docker create --name tried "$image:$version" > /dev/null
+          docker cp tried:/usr/share/doc/endorse-server ./shipped
+          docker rm tried > /dev/null
+          test -s shipped/LICENSE
+          test -s shipped/THIRD-PARTY-NOTICES.txt
+          wc -l shipped/LICENSE shipped/THIRD-PARTY-NOTICES.txt
+          docker image inspect --format 'size: {{.Size}} bytes' "$image:$version"
+
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$image:$version"
+          docker logout ghcr.io
+          pushed=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$version")
+          echo "published $pushed"
+          echo "Published \`$pushed\`" >> "$GITHUB_STEP_SUMMARY"

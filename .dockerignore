@@ -1,0 +1,10 @@
+# Only what the build reads is sent to it.
+.git
+.github
+target
+docs
+*.md
+mise.toml
+mise.lock
+Dockerfile
+.dockerignore

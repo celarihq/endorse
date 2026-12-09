@@ -159,6 +159,40 @@ client_address_header = "CF-Connecting-IP"
 
 Nothing is recorded then when the header is missing, given more than once, or isn't an IP address. Every proxy between it and the server must pass the header on unchanged, and nothing else may reach the trusted proxy, or a client can set the header itself. `client_address_header` needs `trusted_proxy`.
 
+### In a container
+
+Each release has an image, `ghcr.io/celarihq/endorse-server`, tagged with its version. It holds the server and the libraries it needs and nothing else: no shell and no package manager. It runs as a user that isn't root (number 65532), and carries its licence and the licences of what it's built with in `/usr/share/doc/endorse-server`.
+
+```yaml
+services:
+  endorse-server:
+    image: ghcr.io/celarihq/endorse-server:0.1.0   # better: add the image's digest, @sha256:…
+    init: true              # so that stopping the container stops the server at once
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      SIGNER_PASSWORD: ${SIGNER_PASSWORD}
+    volumes:
+      - ./endorse-server.toml:/etc/endorse/endorse-server.toml:ro
+      - ./signer.pfx:/etc/endorse/signer.pfx:ro
+      - endorse-log:/var/lib/endorse                  # the audit log, its key and its checkpoint
+      - /mnt/backup/endorse:/var/lib/endorse-anchor   # a copy of each checkpoint, on another disk
+
+volumes:
+  endorse-log:
+```
+
+The image looks for its file at `/etc/endorse/endorse-server.toml`. Three things in that file differ from a server run by hand:
+
+- `log` names a file in a folder the container can write and that outlives it: `log = "/var/lib/endorse/audit.jsonl"`. The image has that folder, owned by its user, and a new volume mounted there takes that owner. A folder of your own mounted there, as for the anchor above, must be writable by user 65532.
+- `[[listen]]` can't use a loopback address, since the proxy is in another container: use `address = "0.0.0.0:8080"`, set `trusted_proxy` to the proxy's address, and let only the proxy's network reach the port. The server still warns that the address isn't loopback.
+- Paths to keys are the paths inside the container.
+
+`init: true` matters because the server doesn't handle the stop signal itself, and the first process in a container ignores a signal it doesn't handle; without it, `docker stop` waits ten seconds and then kills the server. Either way no line of the log is lost: a signature is released only once its line is on disk.
+
+A key on a token or an HSM hasn't been tried in a container.
+
 ## The audit log
 
 Everything signed or failed is a line of JSON in the audit log, and so is a refusal, up to a limit: each caller's first 10 refusals in a minute, and the first in a minute of those refused before the server knows who they are (no token, or one it doesn't accept). The rest are counted, and once the minute is over one line says how many there were, for what reasons, and, for those the server didn't know, from where. A line holds the time, the key and its certificate's serial number, the file's hash, the description and URL or trusted comment, who asked (issuer, subject and workloads) and from where. Each line holds the SHA-256 of the line before it, so `check-log` finds a line that was changed or taken out, unless every line after it was rewritten to match. Nothing is signed while the log can't be written, not even what was asked for before it broke: those items fail without the key being used. The log, its checkpoint file and each anchor file are made readable and writable by their owner only on Unix (mode 0600), as the key file is; a file that is already there keeps its mode. While the server runs it has the log to itself: on Unix it holds an exclusive lock on it, and on Windows no one else may open it to write. A second server started on the same log says another endorse-server has it open and doesn't start. `check-log` only reads, so it works while the server runs.
